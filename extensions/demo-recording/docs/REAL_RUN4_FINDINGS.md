@@ -17,3 +17,6 @@ R4-3 [ux, idea] (during the run) Voice over · scrolling and navigating elements
 
 R4-4 [ux, design] (during the run) Annotations (and all list-detail review tabs) · same problem on Annotations: we need one default pattern for the work area + long scrolling chapter/element list across Storyboard, Voice over, Annotations, and Recording. **Not acted on: stored for later.**
    Context when noted: completes the thread from R4-2 (Storyboard) and R4-3 (Voice over) — instead of solving scrolling and navigation piecemeal per tab, define one shared default layout and keyboard/navigation pattern for every screen that pairs a long chapter/element list with a work/detail area (modeled on what works well on the Recording tab, and folding in R3-18).
+
+R4-5 [ux, design] (during the run) Render tab · functional, but confusing and needs clarity/layout improvements. **Not acted on: stored for later.**
+   Context when noted: the user noted during Run 4 that the Render tab works functionally, but feels confusing and could be improved. When we grill Run 4 findings, capture the specific pain points (e.g. draft vs. final controls, version/variant list vs. preview, QA findings vs. accept/export actions, or information density).

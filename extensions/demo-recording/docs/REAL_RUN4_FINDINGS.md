@@ -40,6 +40,10 @@ R4-8 [idea, design] (end of the run) Recording · **in-flight minor storyboard b
    - **In-flight repair & bugfix storyboard:** resolve the obvious replacement on the live page, continue recording the take, and write a new **bugfix version** of the storyboard (keeping the approved version immutable, recording the exact step diff and linking the take to the bugfix version).
    - **End-of-run warning & follow-up:** display a clear warning when the take finishes, combine all in-flight fixes into findings (with evidence of old vs. new step), and offer to **re-run discovery / do a deeper fix** (or accept the bugfix storyboard and take).
 
+R4-9 [perf, idea] (end of the run) Pipeline · **wall-time profiling** and **parallel recording sessions** (next to S6 parallel discovery). **Not acted on: stored for later (items 31 and 33).**
+   Motivation: discovery and recording feel like the biggest wall-time sinks in a full demo run, so running recording sessions in parallel (just like S6 plans for discovery lanes) may be worth doing — e.g. recording independent scenes that have `deep_link` and no cross-scene state hazards across parallel browser workers and stitching them into one take.
+   Measure first: before planning and building S6 (item 32) and parallel recording (item 33), add lightweight wall-time profiling (item 31) across every pipeline stage (discovery, storyboard, recording per scene + encode, analysis, VO/TTS, edit, annotations, render, QA) to cross-check where wall-time actually goes.
+
 ## Status after run 4 (the order of work)
 
 | ID | Short | Plan item |
@@ -51,4 +55,5 @@ R4-8 [idea, design] (end of the run) Recording · **in-flight minor storyboard b
 | R4-4 | Annotations scrolling & navigation — one default pattern across review tabs | item 27 (planned) |
 | R4-5 | Render tab is functional but confusing | item 28 (planned) |
 | R4-8 | In-flight minor storyboard bugfix during recording + end-of-run warning | item 29 (planned) |
-| R4-7 | Combined manual storybook & live presenter companion (global hotkey + auto-proceed) | item 33 (later, before S8) |
+| R4-9 | Pipeline wall-time profiling (gate before S6) + parallel recording sessions | items 31 & 33 (later) |
+| R4-7 | Combined manual storybook & live presenter companion (global hotkey + auto-proceed) | item 35 (later, before S8) |

@@ -92,12 +92,13 @@ test(
       const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
       const errors: string[] = [];
       page.on("pageerror", (e) => errors.push(e.message));
-      // the way in: the project's name in the header, and the Project page
+      // the way in: the project switcher in the header (with its link to Manage projects), and the Project page
       await page.goto(`${panel.url}#/project`);
-      await page.waitForSelector("a.ds-brand-sub");
-      assert.equal(await page.locator("a.ds-brand-sub").getAttribute("href"), "#/projects");
+      await page.waitForSelector("[data-act=project-switcher]");
       assert.equal(await page.locator("[data-act=all-projects]").count(), 1);
-      await page.click("a.ds-brand-sub");
+      await page.click("[data-act=project-switcher]");
+      await page.waitForSelector("[data-act=manage-projects]");
+      await page.click("[data-act=manage-projects]");
       await page.waitForSelector("[data-projlist]");
       // the list: both projects, the active one marked and without "Switch to it"
       assert.deepEqual(
@@ -115,11 +116,20 @@ test(
         await page.locator("[data-project=second]").innerText(),
         /Other app · brief · [\d.]+ (KB|MB|B) · changed /,
       );
-      // switch: the other one becomes active, the header says so, it is remembered
+      // switch: warns because it affects the Director too; confirming switches and updates the header
       await page.locator("[data-project=second] [data-act=switch]").click();
+      await page.waitForSelector(".modal.dialog");
+      assert.match(
+        await page.locator(".modal.dialog").innerText(),
+        /switches the active project for the Director in pi as well/,
+      );
+      await page.click(".modal.dialog [data-confirm]");
       await page.waitForSelector("[data-project=second][data-active=true]");
       assert.equal(rt.activeProjectSlug, "second");
-      assert.equal(await page.locator("a.ds-brand-sub").innerText(), "second");
+      assert.equal(
+        (await page.locator("[data-act=project-switcher]").innerText()).trim(),
+        "second",
+      );
       assert.deepEqual(entries.at(-1), ["demo-recording.active", { project: "second" }]);
       // archive: a zip, the result under the list, the project stays
       await page.locator("[data-project=keycraft] [data-act=archive]").click();

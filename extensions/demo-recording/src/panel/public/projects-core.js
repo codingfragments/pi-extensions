@@ -37,3 +37,22 @@ export function deleteText(row) {
 /** The archive failed for size: offer the lean way (without the video files of draft renders) when that is what the error says. */
 export const canTryWithoutDrafts = (message) =>
   /try again without the draft renders/.test(String(message));
+
+/**
+ * Confirmation before switching the active demo project (R4-6): switching changes the active project for the Director in pi too, not only what this browser tab shows.
+ */
+export function switchProjectDialog(slug, current, directorWorking = false) {
+  const parts = [
+    `This switches the active project for the Director in pi as well${current ? ` (leaving "${current}")` : ""}.`,
+    directorWorking
+      ? "The Director is currently working on the active project. Wait for its turn to finish or stop it in the Activity drawer first if you do not want a switch mid-turn."
+      : "",
+    `No files are changed; the Director gets a quiet note to work on "${slug}" next.`,
+  ].filter(Boolean);
+  return {
+    title: `Switch active project to "${slug}"?`,
+    text: parts.join("\n\n"),
+    confirmLabel: "Switch project",
+    danger: !!directorWorking,
+  };
+}

@@ -1,4 +1,6 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from "/vendor/preact-htm.module.js";
+import { api } from "./core.js";
+import { errorToast } from "./dialog.js";
 import { DiscoveryStall } from "./discovery.js";
 import { STEPS, bandHiddenAt, bandKey, jobTitle, suggestions } from "./frame-state.js";
 // The control room's frame (UX2, D98–D101): the header with the stepper, the next-action band,
@@ -10,6 +12,7 @@ import { STEPS, bandHiddenAt, bandKey, jobTitle, suggestions } from "./frame-sta
 // not even on an error.
 import { showShortcuts } from "./keys.js";
 import { FramePreview, FullLogModal, Log, LogLineModal, ProgressRows, Safety } from "./live.js";
+import { switchProjectWithConfirm } from "./projects.js";
 import { formatRoute } from "./route.js";
 import { stepOf } from "./steps.js";
 
@@ -43,6 +46,18 @@ const closeOnEscape = (e) => {
 
 /** The next-action band: what needs you (or is blocked) and where to go. Navigation only, never an action. */
 export function NextBand({ band, hidden = false, onClose }) {
+  const moreMenu = useRef(null);
+  useEffect(() => {
+    const out = (e) => {
+      if (moreMenu.current?.open && !moreMenu.current.contains(e.target))
+        moreMenu.current.removeAttribute("open");
+    };
+    document.addEventListener("pointerdown", out);
+    return () => document.removeEventListener("pointerdown", out);
+  }, []);
+  useEffect(() => {
+    if (hidden && moreMenu.current?.open) moreMenu.current.removeAttribute("open");
+  }, [hidden]);
   if (!band) return null;
   const icon = { needs: "●", blocked: "!", done: "✓", idle: "○", working: "◔" }[band.tone];
   const iconTone = {
@@ -60,9 +75,9 @@ export function NextBand({ band, hidden = false, onClose }) {
     <span class="ds-grow"></span>
     ${
       band.more.length
-        ? html`<details class="ds-menu" onKeyDown=${closeOnEscape}>
+        ? html`<details class="ds-menu" data-band-more ref=${moreMenu} onKeyDown=${closeOnEscape}>
             <summary>${band.moreWord ? `${band.more.length} item${band.more.length === 1 ? "" : "s"} ${band.moreWord.replace("wait for", band.more.length === 1 ? "waits for" : "wait for")}` : `${band.more.length} other item${band.more.length === 1 ? "" : "s"} need${band.more.length === 1 ? "s" : ""} you`}</summary>
-            <ul>${band.more.map((m) => html`<li key=${m.tab}><a href=${formatRoute({ screen: m.tab })}>${m.text}</a></li>`)}</ul>
+            <ul onClick=${() => moreMenu.current?.removeAttribute("open")}>${band.more.map((m) => html`<li key=${m.tab}><a href=${formatRoute({ screen: m.tab })}>${m.text}</a></li>`)}</ul>
           </details>`
         : null
     }
@@ -107,8 +122,97 @@ const readClosed = () => {
   }
 };
 
+/**
+ * Header project switcher (R4-6): obvious dropdown in the header, lists all projects, warns before switching because it changes the active project for the Director too,
+ * and links to the Projects page for archiving/deleting. Replaces the old subtle link so the frame keeps the same control count when closed.
+ */
+function ProjectSwitcher({ slug, directorWorking }) {
+  const menu = useRef(null);
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const close = () => {
+    menu.current?.removeAttribute("open");
+    setOpen(false);
+  };
+
+  useEffect(() => {
+    const out = (e) => {
+      if (menu.current?.open && !menu.current.contains(e.target)) close();
+    };
+    document.addEventListener("pointerdown", out);
+    return () => document.removeEventListener("pointerdown", out);
+  }, []);
+
+  const load = async () => {
+    setLoading(true);
+    setErr(null);
+    try {
+      const d = await api("/api/projects");
+      setList(d.projects ?? []);
+    } catch (e) {
+      setErr(String(e.message ?? e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const onToggle = (e) => {
+    const isOpen = e.currentTarget.open;
+    setOpen(isOpen);
+    if (isOpen) void load();
+  };
+
+  const pick = async (target) => {
+    close();
+    setBusy(true);
+    try {
+      await switchProjectWithConfirm({ slug: target, current: slug, directorWorking });
+    } catch (e) {
+      errorToast(e, `switch ${target}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return html`<details class="ds-menu ds-menu--btn ds-proj-switch" data-proj-switcher ref=${menu} onToggle=${onToggle} onKeyDown=${(e) => e.key === "Escape" && close()}>
+    <summary class="ds-brand-sub ds-small" data-act="project-switcher" title="Switch demo project (also switches the Director)">
+      <span class="ds-proj-switch-name">${slug || "Projects"}</span>
+    </summary>
+    ${
+      open
+        ? html`<ul aria-label="Switch demo project">
+      <li class="ds-menu-head ds-xs ds-muted" data-director-note>Switching also changes the active project for the Director.</li>
+      ${
+        loading
+          ? html`<li class="ds-menu-head ds-small ds-muted">loading…</li>`
+          : err
+            ? html`<li class="ds-menu-head ds-small" style="color:var(--status-err)">${err}</li>`
+            : list?.length
+              ? list.map(
+                  (r) => html`<li key=${r.slug}>
+                    <button type="button" data-switch-project=${r.slug} disabled=${r.active || busy} aria-current=${r.active ? "true" : undefined} onClick=${() => pick(r.slug)}>
+                      <span class="ds-row-flex" style="justify-content:space-between;gap:var(--space-2)">
+                        <span><strong>${r.slug}</strong> <span class="ds-xs ds-muted">${r.appName}</span></span>
+                        ${r.active ? html`<span class="ds-badge" data-tone="accent">Active</span>` : null}
+                      </span>
+                    </button>
+                  </li>`,
+                )
+              : html`<li class="ds-menu-head ds-small ds-muted">No projects yet.</li>`
+      }
+      <li class="ds-menu-sep"><a href="#/projects" data-act="manage-projects" onClick=${close}>Manage projects (archive, delete)…</a></li>
+    </ul>`
+        : null
+    }
+  </details>`;
+}
+
 /** Header: the project, the five production stages with their state, Config and the theme. */
-export function Header({ slug, tab, states, news, band }) {
+export function Header({ slug, tab, states, news, band, directorWorking = false }) {
   // a message you closed stays closed (for this tab, also after a reload) until the band says something else; what needs you is still under Suggestions
   const [closed, setClosed] = useState(readClosed);
   const key = bandKey(band);
@@ -140,7 +244,7 @@ export function Header({ slug, tab, states, news, band }) {
   }, []);
   return html`<div class="ds-hwrap" ref=${wrap}>
     <header class="top ds-header">
-      <span class="ds-brand">demo-recording${slug ? html` <a class="ds-brand-sub ds-small" href="#/projects" title="Projects: switch, archive, delete">${slug}</a>` : html` <a class="ds-brand-sub ds-small" href="#/projects">Projects</a>`}</span>
+      <span class="ds-brand"><span class="ds-brand-title">demo-recording</span><${ProjectSwitcher} slug=${slug} directorWorking=${directorWorking} /></span>
       <a class="ds-step ds-step--plain" href="#/project" aria-current=${tab === "project" ? "page" : undefined}><span class="ds-step-label">Project</span></a>
       <nav class="steps" aria-label="Production stages" style="flex:1;min-inline-size:0">
         <ol class="ds-steps">

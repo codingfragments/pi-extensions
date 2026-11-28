@@ -3008,11 +3008,3 @@ button.ds-evidence {
 .ds-projrow[data-active="true"] {
   border-color: var(--accent);
 }
-a.ds-brand-sub {
-  color: var(--text-muted);
-  text-decoration: none;
-}
-a.ds-brand-sub:hover {
-  color: var(--text-strong);
-  text-decoration: underline;
-}

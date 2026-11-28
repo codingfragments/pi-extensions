@@ -92,10 +92,10 @@ Nothing the engine starts waits for ever. A browser call in **discovery** and a 
 
 ## Projects
 
-**Projects** (`#/projects`; click the project's name in the header, or "All projects" on the Project page) lists every project of the working folder: its name, app, phase, size on
+**Projects** (`#/projects`; open the **project switcher** dropdown beside `demo-recording` in the header to switch directly or click **Manage projects…**, or "All projects" on the Project page) lists every project of the working folder: its name, app, phase, size on
 disk and when it last changed, with the active one marked.
 
-- **Switch to it** makes it the active project: the Director gets its memory and is told, the choice is remembered in the pi session. Refused while a job of the active project
+- **Switch to it** (or pick another project in the header dropdown) asks for confirmation first because it also switches the active project for the Director in pi (and warns louder if the Director is mid-turn): the Director gets its memory and is told, the choice is remembered in the pi session. Refused while a job of the active project
   runs (its results would land in the wrong project) or a discovery session is open.
 - **Archive…** writes a zip, `<working folder>/archive/<project>-<date>.zip`, **reads it back and checks every file** against its source, and shows the result. The project stays.
   The zip holds the project and its app under their own paths (`projects/<name>/…`, `apps/<app>/…`), so unzipping it into the working folder puts it back. Left out: caches

@@ -601,6 +601,9 @@
   background: var(--surface-page);
 }
 .ds-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
   font-weight: var(--weight-strong);
   color: var(--text-strong);
   white-space: nowrap;
@@ -695,6 +698,10 @@
 }
 .ds-next-clip {
   min-block-size: 0;
+  /* visible while the band is shown so its "N items wait for you" menu can float out (R4-1); clipped only while hidden/collapsing */
+  overflow: visible;
+}
+.ds-next-wrap[data-hidden="true"] .ds-next-clip {
   overflow: hidden;
 }
 .ds-next-clip[inert] {
@@ -1197,8 +1204,11 @@ mark.ds-mark {
   .ds-steps li + li::before {
     inline-size: var(--space-2);
   }
-  .ds-brand-sub {
+  .ds-brand-title {
     display: none;
+  }
+  .ds-proj-switch > summary {
+    max-inline-size: 9rem;
   }
 }
 @container (max-width: 85rem) {
@@ -1433,6 +1443,26 @@ dialog.ds-dialog::backdrop {
 .ds-menu--up > ul {
   inset-block-start: auto;
   inset-block-end: calc(100% + var(--space-1));
+}
+/* header project switcher (R4-6): anchored to the start (left) edge of the header and stays reachable at narrow widths */
+.ds-proj-switch > summary {
+  padding: 0 var(--space-2);
+  max-inline-size: 13rem;
+}
+.ds-proj-switch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ds-proj-switch > ul {
+  inset-inline-start: 0;
+  inset-inline-end: auto;
+  min-inline-size: 17rem;
+  max-inline-size: 23rem;
+}
+.ds-menu > ul .ds-menu-sep {
+  margin-block-start: var(--space-1);
+  padding-block-start: var(--space-1);
+  border-block-start: 1px solid var(--border-subtle);
 }
 
 /* ---------- Version actions and History (UX3) ---------- */

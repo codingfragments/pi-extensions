@@ -3,9 +3,23 @@
 import { html, useState } from "/vendor/preact-htm.module.js";
 import { post, useApi } from "./core.js";
 import { ask, confirmAsk, errorToast, toast } from "./dialog.js";
-import { canTryWithoutDrafts, deleteText, sinceWords, sizeWords } from "./projects-core.js";
+import {
+  canTryWithoutDrafts,
+  deleteText,
+  sinceWords,
+  sizeWords,
+  switchProjectDialog,
+} from "./projects-core.js";
 
-export function Projects({ events }) {
+/** Switch the active project after warning that it affects the Director in pi too (R4-6). Returns true when switched. */
+export async function switchProjectWithConfirm({ slug, current, directorWorking = false }) {
+  if (!(await confirmAsk(switchProjectDialog(slug, current, directorWorking)))) return false;
+  await post("/api/project-switch", { slug });
+  toast(`Switched to ${slug} (the Director was told)`, { kind: "ok" });
+  return true;
+}
+
+export function Projects({ events, directorWorking = false }) {
   const { data, error, reload } = useApi("/api/projects", events, /^project\./);
   const [busy, setBusy] = useState(null);
   const [last, setLast] = useState(null);
@@ -114,10 +128,13 @@ export function Projects({ events }) {
               r.active
                 ? null
                 : html`<button class="ds-btn ds-btn--sm ds-btn--primary" type="button" data-act="switch" aria-busy=${busy === `switch:${r.slug}` ? "true" : undefined} onClick=${() =>
-                    run(r.slug, "switch", async () => {
-                      await post("/api/project-switch", { slug: r.slug });
-                      toast(`${r.slug} is the active project`, { kind: "ok" });
-                    })}>Switch to it</button>`
+                    run(r.slug, "switch", () =>
+                      switchProjectWithConfirm({
+                        slug: r.slug,
+                        current: data.active,
+                        directorWorking,
+                      }),
+                    )}>Switch to it</button>`
             }
             <button class="ds-btn ds-btn--sm" type="button" data-act="archive" aria-busy=${busy === `archive:${r.slug}` ? "true" : undefined} title="Writes a zip of the project into the archive folder and reads it back; the project stays" onClick=${() => archive(r)}>Archive…</button>
             <button class="ds-btn ds-btn--sm ds-btn--danger" type="button" data-act="delete" aria-busy=${busy === `delete:${r.slug}` ? "true" : undefined} title="Makes and checks a zip first, then removes the project" onClick=${() => remove(r)}>Delete…</button>

@@ -33,7 +33,7 @@ const SCREEN_BODY = {
   annotations: (p) => html`<${Annotations} events=${p.events} stages=${p.stages} />`,
   render: (p) => html`<${Render} events=${p.events} stages=${p.stages} />`,
   config: (p) => html`<${Config} events=${p.events} />`,
-  projects: (p) => html`<${Projects} events=${p.events} />`,
+  projects: (p) => html`<${Projects} events=${p.events} directorWorking=${p.directorWorking} />`,
 };
 
 /** The time, refreshed every 30 s while `on` (so "no news for N min" ages without an event). */
@@ -184,9 +184,13 @@ export function App() {
     () => stripState({ jobs, rows, status, dismissed, director }),
     [jobs, rows, status, dismissed, director],
   );
-  const body = (SCREEN_BODY[tab] ?? SCREEN_BODY.project)({ events, stages });
+  const body = (SCREEN_BODY[tab] ?? SCREEN_BODY.project)({
+    events,
+    stages,
+    directorWorking: !!director.working,
+  });
   return html`
-    <${Header} slug=${slug} tab=${tab} states=${states} news=${news} band=${band} />
+    <${Header} slug=${slug} tab=${tab} states=${states} news=${news} band=${band} directorWorking=${!!director.working} />
     <div class="ds-body">
     <main class=${tab}>
       ${notice ? html`<div class="ds-root ds-notice route-notice" role="note" data-tone="warn"><span class="ds-status" data-tone="warn" aria-hidden="true">!</span><div class="ds-grow">${notice}</div><button class="ds-btn ds-btn--sm" type="button" onClick=${() => setNotice(null)}>Dismiss</button></div>` : null}

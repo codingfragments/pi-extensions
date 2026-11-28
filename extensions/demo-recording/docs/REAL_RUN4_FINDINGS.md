@@ -32,3 +32,23 @@ R4-7 [idea, design] (during the run) Export / Live presenter mode · **combined 
      - **Global shortcut / hotkey progression** to step forward and back through cues/scenes while keyboard focus stays in the target application (note: a browser tab alone cannot register OS-wide global hotkeys when unfocused, so global shortcuts would need either a tiny native/menu-bar helper, a local shortcut daemon talking to the panel via WebSocket, or a companion desktop window).
      - **Auto-proceed on changes**: automatically advance cues/scenes when the target screen changes (e.g. URL/navigation/DOM change via a Playwright-attached or extension-assisted observer, or visual change detection).
    Placement note: the user expects this to be higher priority than S8 (native screen recording and manipulation), so place it ahead of S8 when we schedule Run 4 items.
+
+R4-8 [idea, design] (end of the run) Recording · **in-flight minor storyboard bugfix during recording** — when recording hits a minor target or navigation mismatch (e.g. a button label changed or a nav path needs a different locator, nothing that changes the scene's message or flow), try an obvious safe fix in-flight, finish the take, emit a bugfix version of the storyboard, and warn at the end. **Not acted on: stored for later (item 29).**
+   Motivation: re-running a partial discovery (like item 18's autoheal) feels too heavy for trivial UI/locator drift that does not affect the narrative or flow. Instead of aborting the take on scene N over a moved button, nudge the step in place so the recording finishes.
+   What is wanted:
+   - **Scope guard (minor only):** only locator/target/navigation tweaks that preserve the scene's goal, message, and flow, still behind the safety net (no mutating/destructive shortcuts, no skipping the point of the scene). Anything bigger still fails/stops as in item 18.
+   - **In-flight repair & bugfix storyboard:** resolve the obvious replacement on the live page, continue recording the take, and write a new **bugfix version** of the storyboard (keeping the approved version immutable, recording the exact step diff and linking the take to the bugfix version).
+   - **End-of-run warning & follow-up:** display a clear warning when the take finishes, combine all in-flight fixes into findings (with evidence of old vs. new step), and offer to **re-run discovery / do a deeper fix** (or accept the bugfix storyboard and take).
+
+## Status after run 4 (the order of work)
+
+| ID | Short | Plan item |
+|---|---|---|
+| R4-1 | Next-action band clips its dropdown ("X items wait for you") | item 26 (**next**) |
+| R4-6 | Project switcher discoverability in header + Director warning | item 26 (**next**) |
+| R4-2 | Storyboard viewer scrolling & navigation | item 27 (planned) |
+| R4-3 | Voice over scrolling & navigation (like Recording tab) | item 27 (planned; absorbs R3-18) |
+| R4-4 | Annotations scrolling & navigation — one default pattern across review tabs | item 27 (planned) |
+| R4-5 | Render tab is functional but confusing | item 28 (planned) |
+| R4-8 | In-flight minor storyboard bugfix during recording + end-of-run warning | item 29 (planned) |
+| R4-7 | Combined manual storybook & live presenter companion (global hotkey + auto-proceed) | item 33 (later, before S8) |

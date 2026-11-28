@@ -1,18 +1,17 @@
 # Running plan: what is done, what is next, what is later
 
 **The one place that says where we are and what comes next.** Everything else is detail behind it: the history in
-[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md), the findings in [REAL_RUN_FINDINGS.md](REAL_RUN_FINDINGS.md) and
-[REAL_RUN2_FINDINGS.md](REAL_RUN2_FINDINGS.md), the decisions in [VISION.md](VISION.md) and [PLAN_QA_CHANGE.md](PLAN_QA_CHANGE.md), the later
+[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md), the findings in [REAL_RUN_FINDINGS.md](REAL_RUN_FINDINGS.md),
+[REAL_RUN2_FINDINGS.md](REAL_RUN2_FINDINGS.md), [REAL_RUN3_FINDINGS.md](REAL_RUN3_FINDINGS.md) and
+[REAL_RUN4_FINDINGS.md](REAL_RUN4_FINDINGS.md), the decisions in [VISION.md](VISION.md) and [PLAN_QA_CHANGE.md](PLAN_QA_CHANGE.md), the later
 phases in detail in [ROADMAP.md](ROADMAP.md), the ideas not scheduled in [FUTURE_IDEAS.md](FUTURE_IDEAS.md). If this page and another disagree,
 this page is right and the other one is out of date: fix it.
 
-Last updated: 2026-10-22, after run 3. Last merged: #153 (the run 3 findings; PRs #146 to #152 built the discovery and recording safeguards, the survey, forget discovery and the band's close button). The suite: 811 tests passing, 4 skipped.
+Last updated: after run 4. Last merged: #181 (item 24, cancel from the panel). The suite: 903 tests passing, 4 skipped.
 
 ## 1. Where we are
 
-The engine, the panel and the first quality change are built and accepted: a real-app run (run 1) found 32 findings, P1 (the QA change) answered
-them, and a second real run (run 2) accepted P1 and produced 12 more findings, which were grilled into the order below. **Nothing is half-built on
-`main`.** Run 3 (item 16) is done: a full run on a real app that needs a login, the acceptance of S7; it left 25 findings in [REAL_RUN3_FINDINGS.md](REAL_RUN3_FINDINGS.md), of which items 16a to 16c and the band's close button are built and merged. **Item 17 (the launch crashes) is built; the next piece of work is item 18** (a failed take stops the Director), then items 19 to 24 in the order of the table (16a to 16c above are what was built during the run); the two largest, item 22 (the take hits the budget of the brief) and item 23 (the language of the voice-over and the storyboard), are written up as R3-25 and R3-24 and change how the Director plans and writes. Items 13 and 14 are done.
+The engine, the panel and the first quality change are built and accepted: runs 1 to 3 are done, and every run-3 follow-up (items 17 to 24: browser launch retries and pool, failed-take stop and autoheal, render progress and config, recording tab clarity, length budget, meaning-first narration and lint, cancel from the panel) is built and merged. **Nothing is half-built on `main`.** **Run 4 (item 25) is done** on a new application — overall good and reasonable — and produced 8 findings in [REAL_RUN4_FINDINGS.md](REAL_RUN4_FINDINGS.md) (R4-1 to R4-8). **Next is item 26** (panel quick fixes: banner dropdown clipping and header project switcher with Director warning), followed by the unified review workspace pattern (item 27, absorbing R3-18), Render tab clarity (item 28), and in-flight recording bugfixes (item 29); manual storybook & live presenter mode (item 33) is queued ahead of S8 native capture.
 
 ## 2. Done
 
@@ -63,11 +62,16 @@ M 2 to 4, L about 5 to 6): an order of magnitude, never a date. Σ is the runnin
 | 22 | **The budget in the recording** (R3-25) | one target length with a window from the tolerances (−15 % / +10 %, Config length.*) and the brief's "No shorter than" / "No longer than"; the FINAL projected for the Director at every storyboard write; scene `time:` and step `hold:` with recorder holds (6 s, a third of a scene); the take against the budget and the miss question; a length named in chat goes into the brief; the voice's measured speed (PR 1). Discovery sized to the budget and scope priced in minutes, the engine's depth-first and too-small checks and its own length finding, a voice-over over the ceiling asks to raise it or cut (PR 2) | R3-25 | done | 5 | 86 |
 | 23 | **The language of voice and storyboard** (R3-24) | BUILT: (the sample rewrite judged; the skill's "Meaning over reading the screen" and "Voice and register" rules with the run-3 examples, a "Meaning" voice direction, narration up to 2× the footage; the brief's Viewer's questions / Already knows / Compare with and the scenes' why / so_what / contrast, which the voice-over template is built on; discovery's `meaning` findings and research to explain meaning, cited; the "mostly reads the screen" lint, calibrated on run 3): meaning over reading the screen: the skill's rules and examples, a POC voice direction, persona questions in the brief, why/meaning/so_what per scene, discovery that records meaning, a "mostly reads the screen" lint | R3-24 | done | 5 | 91 |
 | 24 | **Cancel from the panel** (R3-15) | Cancel on every running engine job in the Activity drawer (a take and the voice ask first), Stop on the discovery session (keeps what it saw) and on the Director (aborts its turn, as Esc); the Director is told quietly; a cancel of something the agent started is never a turn | R3-15 | done | 3 | 94 |
-| 25 | **Run 4** | a full run on a new application to exercise items 17 to 24 end to end (the length budget, meaning-first narration, narrative fields, the lint, Cancel/Stop, the browser pool); its findings decide what comes next (your time) | | **next** | 2 | 96 |
-| 26 | **To discuss** (R3-18, R3-23) | the Voice over as one scrolling list; a stability check after navigation | R3-18, R3-23 | later | | |
-| 27 | **S6 Parallel discovery lanes** | opt-in, built on item 10's measured progress | F6 | later | 6 | 102 |
-| 28 | **The run-3 long tail** | progress for the take encode and the quality check (check after the first full GA); a Discard button for a take that did not finish; editing a scene's `time:` directly on the Storyboard tab; a QA check of the rendered final against the length budget | R3-21, R3-16, R3-25 | later | 5 | 107 |
-| 29 | **S8 Native capture** | optional | | later | | |
+| 25 | **Run 4** | a full run on a new application exercising items 17 to 24 end to end — overall good and reasonable; 8 findings in [REAL_RUN4_FINDINGS.md](REAL_RUN4_FINDINGS.md) (R4-1 to R4-8) | | done | 2 | 96 |
+| 26 | **Panel quick fixes** (R4-1, R4-6) | next-action band ("X items wait for you") no longer clips its opened menu; obvious project switcher in the panel header with a warning that switching affects the Director too | R4-1, R4-6 | **next** | 1 | 97 |
+| 27 | **Unified review workspace pattern** (R4-2, R4-3, R4-4, R3-18) | one default layout and navigation/scroll pattern for pairing a work area with a long scrolling chapter/elements list across Storyboard, Voice over, and Annotations (modeled on the Recording tab; absorbs R3-18; grill before building) | R4-2, R4-3, R4-4, R3-18 | planned | 4 | 101 |
+| 28 | **Render tab clarity** (R4-5) | simplify and clarify the Render tab layout and controls (functional today, but confusing; grill specific pain points before building) | R4-5 | planned | 2 | 103 |
+| 29 | **In-flight recording bugfixes** (R4-8) | detect obvious minor target/nav mismatches during recording (no change to message or flow), repair in-flight to finish the take, write a bugfix storyboard version, warn at the end with combined findings and offer to re-run discovery for a deeper fix | R4-8 | planned | 4 | 107 |
+| 30 | **To discuss: stability check after navigation** (R3-23) | adaptive DOM/busy settle check after navigation steps with per-step escape hatch | R3-23 | later | | |
+| 31 | **S6 Parallel discovery lanes** | opt-in, built on item 10's measured progress | F6 | later | 6 | 113 |
+| 32 | **The run-3 long tail** | progress for the take encode and the quality check (check after the first full GA); a Discard button for a take that did not finish; editing a scene's `time:` directly on the Storyboard tab; a QA check of the rendered final against the length budget | R3-21, R3-16, R3-25 | later | 5 | 118 |
+| 33 | **Manual storybook & live presenter mode** (R4-7) | export combined storyboard + narrative (screenshots, action/input prompts, abstract talk track for live delivery and on-the-fly edits), plus interactive companion screen/app with global hotkey progression and auto-proceed on changes | R4-7 | later | 6 | 124 |
+| 34 | **S8 Native capture** | optional | | later | | |
 
 What moved on the way: L1, L3 and L6 are absorbed into items 3, 4 and 9; the early checks and the discovery checks left the plan (long tail,
 section 6); the filmstrip and step-through (8) follow the recording review (7) because they reuse its chapter and frame component.
@@ -383,7 +387,7 @@ Details and slice sizes are in [ROADMAP.md](ROADMAP.md#w3-discovery); only the s
 - **P5 (12):** L4 the logo bug option explained (S), L5 zoom limits as settings (M). Compare (L6) moved to item 9.
 - **Run-3 prep (13) and E (14), decided with you (D146):** see section 4.
 - **S7 (15):** `/demo login`, a login probe, re-login on expiry, session checks before discovery and recording; needs the real app. **Run 3 (16):** a full run on that
-  more complicated app, every screen at 1400 and 900 px; its findings feed S6 and S8. **Run 4 (25):** a full run on a new application to test items 17 to 24 end to end. **S6 (27):** parallel discovery lanes, opt-in, one bar per lane. **The run-3 long tail (28):** the small things left over from items 20 to 22. **S8 (29):**
+  more complicated app, every screen at 1400 and 900 px; its findings feed S6 and S8. **Run 4 (25):** done on a new app; its findings became items 26 to 29 and 33. **S6 (31):** parallel discovery lanes, opt-in, one bar per lane. **The run-3 long tail (32):** the small things left over from items 20 to 22. **Manual storybook & live presenter mode (33):** combined human-deliverable export and interactive companion ahead of native capture. **S8 (34):**
   native capture, optional.
 
 ## 6. Long tail (not scheduled)
@@ -392,7 +396,7 @@ The thin **early checks** (P1d; described in [FUTURE_IDEAS.md](FUTURE_IDEAS.md#e
 a switch per phase, off by default), the **coherence review** (Q8), **extra QA checks** (Q9), **discovery checks** (QS-disc), **compare** for
 recording, annotations and render, a **stored suggestion history**, pending fixes **superseded** and **stale**, a **map node** for fix sets, a
 **setting for the draft after the voice**, and the two flaky tests ([KNOWN_ISSUES.md](KNOWN_ISSUES.md)). Each says in FUTURE_IDEAS what would make
-it worth building. (The progress for the take encode and the quality check moved into item 28 with the other run-3 leftovers.)
+it worth building. (The progress for the take encode and the quality check moved into item 32 with the other run-3 leftovers.)
 
 ## 7. Where the decisions are
 

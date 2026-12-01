@@ -581,6 +581,10 @@ test(
       );
       // Render: variants and the player, and the QA override on a blocked final
       await go("#/render/v1", ".ds-inspector[data-version='1']");
+      // Single-variant Variants starts collapsed (D-R4-28-5): open it to verify the variant row
+      await page
+        .locator(".ds-inspector details.ds-section > summary", { hasText: "Variants" })
+        .click();
       assert.match(await page.locator(".ds-inspector").innerText(), /Variants[\s\S]*neutral/);
       assert.ok((await page.locator(".ds-inspector video").count()) >= 1, "the player");
       const qa = page.locator(".ds-inspector .ds-section", { hasText: "Quality check" });
@@ -802,7 +806,7 @@ for (const theme of ["macchiato", "latte"] as const) {
         };
         for (const [route, must] of [
           ["#/voice", [/Approve script/, /Save new version/, /Versions/, /Mark reviewed/]],
-          ["#/render/v1", [/New render/, /Approve final/, /Delete files/, /Re-run QA/]],
+          ["#/render/v1", [/Custom render/, /Approve final/, /Delete files/, /Re-run QA/]],
           ["#/config", [/Reload files/, /Settings/, /Scopes/]],
         ] as [string, RegExp[]][]) {
           await go(route, ".ds-header, header.top");

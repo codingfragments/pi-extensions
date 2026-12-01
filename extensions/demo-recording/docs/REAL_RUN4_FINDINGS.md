@@ -19,8 +19,8 @@ R4-3 [ux, idea] (**addressed by item 27**) (during the run) Voice over · scroll
 R4-4 [ux, design] (**addressed by item 27**) (during the run) Annotations (and all list-detail review tabs) · same problem on Annotations: we need one default pattern for the work area + long scrolling chapter/element list across Storyboard, Voice over, Annotations, and Recording.
    Item 27 (built): Annotations uses `SplitWorkspace` / `useWorkspaceNav` (bounded sticky work area + scrolling left list, tab-wide `[` / `]` and `j` / `k`, auto-centered active row on step, keeping its preview-flanking `‹` / `›` buttons).
 
-R4-5 [ux, design] (during the run) Render tab · functional, but confusing and needs clarity/layout improvements. **Not acted on: stored for later.**
-   Context when noted: the user noted during Run 4 that the Render tab works functionally, but feels confusing and could be improved. When we grill Run 4 findings, capture the specific pain points (e.g. draft vs. final controls, version/variant list vs. preview, QA findings vs. accept/export actions, or information density).
+R4-5 [ux, design] (**addressed by item 28**) (during the run) Render tab · functional, but confusing and needs clarity/layout improvements.
+   Item 28 (built, D-R4-28-1 to -5): selected render moved to the top (directly under the header, above the **All renders** table); header now has a one-click Config-driven render button (`Render final · <brand>` / `Render draft · <brand>`, explaining why if final is blocked) plus a **`Custom render…`** button opening a modal dialog (never cluttering the page while reviewing); compact title-row dropdown switches renders immediately; single-variant `Variants` starts collapsed and redundant `done` badges are omitted; drafts stay folded once a final exists.
 
 R4-6 [ux, safety] (**addressed by item 26**) (during the run) Frame / Projects · project switcher discoverability and Director warning · wanted: allow switching the demo project clearly from the panel, with a warning/confirmation because switching changes the active project for the Director as well.
    Item 26 (built): replaced the subtle header link (which also hid below 80rem) with a visible `ProjectSwitcher` dropdown button (`<details class="ds-menu ds-menu--btn ds-proj-switch">`) that stays visible at both 1400 px and 900 px, shows a note that switching affects the Director, lists all projects, and links to `#/projects` for archive/delete. Both the header dropdown and `#/projects` now confirm with `switchProjectDialog` before calling `POST /api/project-switch` (explaining that the Director in pi switches too, and flagging danger when the Director is mid-turn).
@@ -54,7 +54,7 @@ R4-9 [perf, idea] (end of the run) Pipeline · **wall-time profiling** and **par
 | R4-2 | Storyboard viewer scrolling & navigation | item 27 (built) |
 | R4-3 | Voice over scrolling & navigation (like Recording tab) | item 27 (built; absorbs R3-18) |
 | R4-4 | Annotations scrolling & navigation — one default pattern across review tabs | item 27 (built) |
-| R4-5 | Render tab is functional but confusing | item 28 (**next**) |
-| R4-8 | In-flight minor storyboard bugfix during recording + end-of-run warning | item 29 (planned) |
+| R4-5 | Render tab is functional but confusing | item 28 (built) |
+| R4-8 | In-flight minor storyboard bugfix during recording + end-of-run warning | item 29 (**next**) |
 | R4-9 | Pipeline wall-time profiling (gate before S6) + parallel recording sessions | items 31 & 33 (later) |
 | R4-7 | Combined manual storybook & live presenter companion (global hotkey + auto-proceed) | item 35 (later, before S8) |

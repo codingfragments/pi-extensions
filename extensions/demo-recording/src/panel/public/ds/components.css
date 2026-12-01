@@ -479,15 +479,49 @@
   display: flex;
   flex-direction: column;
 }
-/* One scroll: the page (D145, which replaces the pin of D-R2-6). The detail is plain content: no sticky block, no scroll area of its own, so a wheel over
-   the main area scrolls the page exactly like a wheel over the list. The wrapper only groups the inspector and the action bar in the markup; it takes
-   no box, so the bar is a direct child of the detail cell and can stick to the bottom of the window across the cell's whole height (the cell is as tall
-   as the list). */
+/* Unified review workspace (item 27, R4-2/3/4, D-R4-27; supersedes D145 on the three list screens):
+   the left list scrolls with the page, while the right work area stays pinned just below the header and capped to the viewport between header
+   and strip. Its inner `.ds-detail-body` scrolls only when the selected item is taller than one screen; the step bar stays at the top and the
+   action bar stays at the bottom. */
 .ds-detail-pin {
-  display: contents;
+  position: sticky;
+  inset-block-start: calc(var(--hwrap-h, 7rem) + var(--space-2));
+  max-block-size: calc(100dvh - var(--hwrap-h, 7rem) - var(--strip-h, 2.5rem) - var(--space-4));
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
 }
-.ds-split-detail > .ds-actionbar,
+.ds-detail-body {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ds-stepbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-4);
+  border-block-end: 1px solid var(--border-subtle);
+  background: var(--surface-panel);
+}
+.ds-stepbar-pos {
+  font-variant-numeric: tabular-nums;
+}
+.ds-stepbar-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-inline-size: 18rem;
+}
 .ds-detail-pin > .ds-actionbar {
+  flex: 0 0 auto;
+  position: static;
+  margin-block-start: auto;
+}
+.ds-split-detail > .ds-actionbar {
   margin-block-start: auto;
 }
 .ds-split-bar {
@@ -505,6 +539,17 @@
   }
   .ds-split-bar {
     display: block;
+  }
+  .ds-detail-pin {
+    position: static;
+    max-block-size: none;
+  }
+  .ds-detail-body {
+    overflow-y: visible;
+  }
+  .ds-detail-pin > .ds-actionbar {
+    position: sticky;
+    inset-block-end: var(--strip-h);
   }
 }
 .ds-list {

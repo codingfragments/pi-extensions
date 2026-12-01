@@ -14,6 +14,7 @@ import { ConfPill, NarrowSelect } from "./inspector.js";
 import { createPreviewQueue } from "./preview-queue-core.js";
 import { formatRoute } from "./route.js";
 import { StageSummary, VersionActions, runVersionAction, useHistory } from "./version-ui.js";
+import { SplitWorkspace } from "./workspace-nav.js";
 
 const TYPES = ["zoom", "highlight", "spotlight", "callout", "chapter", "redact"];
 const ICON = {
@@ -529,11 +530,11 @@ function Inspector({ d, item, onEdit, onToggle, onOpen, resettable, readOnlyNote
     <${ConfReasons} c=${conf} />
     ${problem ? html`<p class="ds-small" style="color: var(--status-err)">Can't be placed: ${problem}</p>` : null}
     <div class="ds-stepper">
-      <button class="ds-btn ds-btn--icon" type="button" data-act="prev-annotation" disabled=${!step?.hasPrev} aria-label="Previous annotation" title="Previous annotation ([)" onClick=${() => step?.go(-1)}>‹</button>
+      <button class="ds-btn ds-btn--icon" type="button" data-act="prev-annotation" disabled=${!step?.hasPrev} aria-label="Previous annotation" title="Previous annotation ([ or K)" onClick=${() => step?.go(-1)}>‹</button>
       <div class="ds-shot ann-shot"><${Preview} version=${d.version} item=${item} onOpen=${onOpen} /></div>
-      <button class="ds-btn ds-btn--icon" type="button" data-act="next-annotation" disabled=${!step?.hasNext} aria-label="Next annotation" title="Next annotation (])" onClick=${() => step?.go(1)}>›</button>
+      <button class="ds-btn ds-btn--icon" type="button" data-act="next-annotation" disabled=${!step?.hasNext} aria-label="Next annotation" title="Next annotation (] or J)" onClick=${() => step?.go(1)}>›</button>
     </div>
-    ${step ? html`<p class="ds-small ds-muted ds-stepper-label" role="status" aria-live="polite" data-position>${step.index + 1} of ${step.total}${step.filtered ? ` shown (${step.all} in all)` : ""} · <kbd class="ds-kbd">[</kbd> / <kbd class="ds-kbd">]</kbd> step</p>` : null}
+    ${step ? html`<p class="ds-small ds-muted ds-stepper-label" role="status" aria-live="polite" data-position>${step.index + 1} of ${step.total}${step.filtered ? ` shown (${step.all} in all)` : ""} · <kbd class="ds-kbd">[</kbd> <kbd class="ds-kbd">]</kbd> or <kbd class="ds-kbd">J</kbd> <kbd class="ds-kbd">K</kbd> step</p>` : null}
     ${item.type === "callout" || item.type === "chapter" ? html`<${TextField} item=${item} onCommit=${(text) => onEdit({ op: "text", id: item.id, text })} />` : null}
     <div class="ds-stack">
       <span class="ds-label">When</span>
@@ -638,29 +639,7 @@ export function Annotations({ events }) {
     .filter((g) => g.total.length);
   const flat = groups.flatMap((g) => g.items);
   const item = flat.find((x) => x.id === route?.query?.item) ?? flat[0];
-  const at = flat.findIndex((x) => x.id === item?.id);
-  /** Previous / Next through the annotations as they are filtered and grouped; the selection follows. */
-  const step = {
-    index: at,
-    total: flat.length,
-    all: f.items.length,
-    filtered: shown.length < f.items.length,
-    hasPrev: at > 0,
-    hasNext: at >= 0 && at < flat.length - 1,
-    go: (delta) => {
-      const to = flat[at + delta];
-      if (to) select(to.id);
-    },
-  };
-  const onStepKey = (e) => {
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.target.closest?.("input, textarea, select, [contenteditable]")) return;
-    if (document.querySelector(".modal-backdrop")) return;
-    if (e.key === "[" || e.key === "]") {
-      e.preventDefault();
-      step.go(e.key === "]" ? 1 : -1);
-    }
-  };
+  const filtered = shown.length < f.items.length;
   const select = (id) =>
     goTo(
       { screen: "annotations", ...(version ? { version } : {}), query: { item: id } },
@@ -746,60 +725,61 @@ export function Annotations({ events }) {
       <${Resuggest} data=${d} onDone=${(v) => (typeof v === "number" ? setVersion(v) : reload())} />
     </section>
     <${Notices} d=${d} ed=${ed} setVersion=${setVersion} />
-    <div class="ds-root ds-workspace">
-      <div class="ds-split" onKeyDown=${onStepKey}>
-        <${NarrowSelect} label="Annotation" value=${item?.id} onChange=${select}
-          options=${flat.map((it) => [it.id, `${it.scene} · ${rowTitle(it)}${it.enabled ? "" : " (off)"}`])} />
-        <section class="ds-split-list" aria-label="Annotations">
-          <div class="ds-list-head"><span><strong style="color: var(--text-strong)">${f.items.length} annotations</strong> · ${f.items.filter((x) => x.enabled).length} on${shown.length < f.items.length ? ` · ${shown.length} shown` : ""}</span></div>
-          ${
-            flat.length
-              ? html`<ul class="ds-list">
-            ${groups.map(
-              (g) => html`<li class="ds-list-group" key=${`g-${g.sc.id}`}>
-                <span class="ds-mono">${g.sc.id}</span> · ${g.sc.title} <span class="ds-muted">· ${g.total.filter((x) => x.enabled).length}/${g.total.length} on</span>
-              </li>
-              ${g.items.map((it) => {
-                const c = confOf(d.confidence, it.id);
-                const res = d.resolved[it.id];
-                const problem = res && "problem" in res;
-                return html`<li class="ds-rowwrap" key=${it.id} data-off=${it.enabled ? undefined : "true"}>
-                  <button class="ds-switch" type="button" role="switch" aria-checked=${it.enabled} aria-label=${`${it.enabled ? "In the render" : "Not rendered"}: ${rowTitle(it)}`} data-act="row-enabled" data-id=${it.id} onClick=${() => onToggle(it)}>
-                    <span class="ds-switch-track" aria-hidden="true"></span>
-                  </button>
-                  <button class="ds-item" type="button" data-key=${it.id} aria-current=${item?.id === it.id ? "true" : undefined} onClick=${() => select(it.id)}>
-                    <span class="ds-status" aria-hidden="true">${ICON[it.type]}</span>
-                    <span><span class="ds-item-title" title=${rowTitle(it)}>${rowTitle(it)}</span><span class="ds-item-meta">${it.id} · ${anchorLabel(it.anchor)}${res && !problem ? ` · ${sec(res.startMs)}` : ""}</span>
-                      <span class="ds-row-flex" style="margin-block-start: var(--space-1)">
-                        ${isPrivacy(it) ? html`<span class="ds-badge" data-tone="info"><span class="ds-badge-ico" aria-hidden="true">◆</span>Privacy</span>` : null}
-                        ${touched(it) ? html`<span class="ds-badge" data-tone="accent"><span class="ds-badge-ico" aria-hidden="true">✎</span>Yours</span>` : null}
-                        ${problem ? html`<span class="ds-badge" data-tone="err"><span class="ds-badge-ico" aria-hidden="true">!</span>Can't place</span>` : null}
-                        ${c && c.level !== "high" ? html`<${ConfPill} c=${c} />` : null}
-                      </span>
+    <${SplitWorkspace}
+      keys=${flat.map((it) => it.id)}
+      current=${item?.id}
+      onSelect=${select}
+      noun="annotation"
+      listLabel="Annotations"
+      detailLabel="Selected annotation"
+      showStepBar=${false}
+      narrow=${html`<${NarrowSelect} label="Annotation" value=${item?.id} onChange=${select}
+        options=${flat.map((it) => [it.id, `${it.scene} · ${rowTitle(it)}${it.enabled ? "" : " (off)"}`])} />`}
+      list=${html`<div class="ds-list-head"><span><strong style="color: var(--text-strong)">${f.items.length} annotations</strong> · ${f.items.filter((x) => x.enabled).length} on${filtered ? ` · ${shown.length} shown` : ""}</span></div>
+        ${
+          flat.length
+            ? html`<ul class="ds-list">
+          ${groups.map(
+            (g) => html`<li class="ds-list-group" key=${`g-${g.sc.id}`}>
+              <span class="ds-mono">${g.sc.id}</span> · ${g.sc.title} <span class="ds-muted">· ${g.total.filter((x) => x.enabled).length}/${g.total.length} on</span>
+            </li>
+            ${g.items.map((it) => {
+              const c = confOf(d.confidence, it.id);
+              const res = d.resolved[it.id];
+              const problem = res && "problem" in res;
+              return html`<li class="ds-rowwrap" key=${it.id} data-off=${it.enabled ? undefined : "true"}>
+                <button class="ds-switch" type="button" role="switch" aria-checked=${it.enabled} aria-label=${`${it.enabled ? "In the render" : "Not rendered"}: ${rowTitle(it)}`} data-act="row-enabled" data-id=${it.id} onClick=${() => onToggle(it)}>
+                  <span class="ds-switch-track" aria-hidden="true"></span>
+                </button>
+                <button class="ds-item" type="button" data-key=${it.id} aria-current=${item?.id === it.id ? "true" : undefined} onClick=${() => select(it.id)}>
+                  <span class="ds-status" aria-hidden="true">${ICON[it.type]}</span>
+                  <span><span class="ds-item-title" title=${rowTitle(it)}>${rowTitle(it)}</span><span class="ds-item-meta">${it.id} · ${anchorLabel(it.anchor)}${res && !problem ? ` · ${sec(res.startMs)}` : ""}</span>
+                    <span class="ds-row-flex" style="margin-block-start: var(--space-1)">
+                      ${isPrivacy(it) ? html`<span class="ds-badge" data-tone="info"><span class="ds-badge-ico" aria-hidden="true">◆</span>Privacy</span>` : null}
+                      ${touched(it) ? html`<span class="ds-badge" data-tone="accent"><span class="ds-badge-ico" aria-hidden="true">✎</span>Yours</span>` : null}
+                      ${problem ? html`<span class="ds-badge" data-tone="err"><span class="ds-badge-ico" aria-hidden="true">!</span>Can't place</span>` : null}
+                      ${c && c.level !== "high" ? html`<${ConfPill} c=${c} />` : null}
                     </span>
-                  </button>
-                </li>`;
-              })}`,
-            )}
-          </ul>`
-              : html`<p class="ds-small ds-muted" style="padding: var(--space-3)">No annotation matches the filters.</p>`
-          }
-        </section>
-        <section class="ds-split-detail" aria-label="Selected annotation">
-          <div class="ds-detail-pin">
-          ${item ? html`<${Inspector} key=${`${d.version}-${item.id}`} d=${d} item=${item} onEdit=${ed.edit} onToggle=${onToggle} onOpen=${setLightbox} resettable=${resettable.has(item.id)} step=${step} />` : null}
-          <div class="ds-actionbar">
-            <span class="ds-savestate" data-state=${ed.save.status} role="status"><span class="ds-status" data-tone=${tone || undefined} aria-hidden="true">${icon}</span>${saveText(ed.save, d.draft)}</span>
-            ${ed.save.status === "failed" ? html`<button class="ds-btn ds-btn--sm" type="button" onClick=${ed.retry}>Retry</button>` : null}
-            ${d.draft ? html`<button class="ds-btn ds-btn--ghost" type="button" data-act="discard" onClick=${onDiscard}>Discard draft</button>` : null}
-            <span class="ds-grow"></span>
-            <button class="ds-btn ds-btn--primary" type="button" data-act="save-version" aria-disabled=${canSave ? undefined : "true"} aria-describedby="why-save-ann"
-              onClick=${() => canSave && onSave()}>Save new version</button>
-            ${canSave ? null : html`<span class="ds-why" id="why-save-ann" style="flex-basis: 100%; text-align: end">${ed.save.status === "conflict" ? "Resolve the conflict above first." : "Change an annotation first: there is nothing to save."}</span>`}
-          </div>
-          </div>
-        </section>
-      </div>
-    </div>
+                  </span>
+                </button>
+              </li>`;
+            })}`,
+          )}
+        </ul>`
+            : html`<p class="ds-small ds-muted" style="padding: var(--space-3)">No annotation matches the filters.</p>`
+        }`}
+      detail=${(step) =>
+        item
+          ? html`<${Inspector} key=${`${d.version}-${item.id}`} d=${d} item=${item} onEdit=${ed.edit} onToggle=${onToggle} onOpen=${setLightbox} resettable=${resettable.has(item.id)} step=${{ ...step, all: f.items.length, filtered }} />`
+          : null}
+      actionBar=${html`<div class="ds-actionbar">
+        <span class="ds-savestate" data-state=${ed.save.status} role="status"><span class="ds-status" data-tone=${tone || undefined} aria-hidden="true">${icon}</span>${saveText(ed.save, d.draft)}</span>
+        ${ed.save.status === "failed" ? html`<button class="ds-btn ds-btn--sm" type="button" onClick=${ed.retry}>Retry</button>` : null}
+        ${d.draft ? html`<button class="ds-btn ds-btn--ghost" type="button" data-act="discard" onClick=${onDiscard}>Discard draft</button>` : null}
+        <span class="ds-grow"></span>
+        <button class="ds-btn ds-btn--primary" type="button" data-act="save-version" aria-disabled=${canSave ? undefined : "true"} aria-describedby="why-save-ann"
+          onClick=${() => canSave && onSave()}>Save new version</button>
+        ${canSave ? null : html`<span class="ds-why" id="why-save-ann" style="flex-basis: 100%; text-align: end">${ed.save.status === "conflict" ? "Resolve the conflict above first." : "Change an annotation first: there is nothing to save."}</span>`}
+      </div>`} />
     ${lightbox ? html`<${Lightbox} open=${lightbox} onClose=${() => setLightbox(null)} />` : null}`;
 }

@@ -205,16 +205,16 @@ Zooms, highlights, spotlights, callouts, chapter titles and privacy redactions, 
 
 ## Render
 
-The runs (finals and drafts) as a table, the delivered final first, the drafts folded under one line.
+The selected (or delivered) render sits first right below the header — with a compact run-switcher dropdown beside its title — and the **All renders** history table sits underneath (finals first, drafts folded under one line once a final exists).
 
 ![Render: runs, player, quality check, decision bar](images/guide/08-render.jpg)
 
 | Part | What it does |
 |---|---|
-| **New render…** (header) | kind (draft or final), annotation version, brands, annotation types, subtitles, logo bug; **Render now** uses what the summary says |
-| **Runs** | Run, Based on, QA, Files, Created; chips All, Finals, Drafts, QA problems |
+| **Render final / draft** + **Custom render…** (header) | one-click default button showing what Config (`render.*`) will render (falling back to a draft with the reason if final is blocked); **Custom render…** opens a modal dialog for picking Draft/Final, annotation version and types, brands, subtitles, and logo bug without cluttering the screen |
+| **Title switcher & All renders** | a compact dropdown beside the render heading jumps directly to any version; the **All renders** table below compares Run, Based on, QA, Files, and Created with chips All, Finals, Drafts, QA problems (drafts folded once a final exists) |
 | **Player** | a **Full video / Scenes** switch, one chip per scene and the video, about two fifths of the width, on the left of the quality check. It stays **pinned just below the header while you scroll the findings** and scrolls away only after the last one (in a narrow window the video is smaller and pinned the same way). A draft has no quality check, so its player is single and wide, and not pinned |
-| **Variants** | below, full width: the table of the variants with downloads, zip, folder |
+| **Variants** | below, full width (folded by default when there is only one variant): the table of the variants with downloads, zip, folder |
 | **Quality check** | the items found (**Hard stops** first, then **Needs your eyes** and **Worth a look**, with a ▶ time link and fixes; **Fix / Leave** and **Ignore…** on any finding that is a judgement call, **Export anyway…** for a leaking redaction) and, in plain words, the checks that found nothing |
 | **Fixes** | one line under the findings that says where the loop stands, and **Suggested fixes…** / **Open suggested fixes**, which opens the loop **as a window** (Esc, × and Close only close it; Cancel this ask is its own button; nothing is lost): the findings you flagged, your context, **Ask the Director**, the proposals (one per stage, the earliest first, with why, what it answers and what applying costs), Accept / Reject / Edit the wording / a note per proposal, and **Ask the Director to rethink** with more context, and **Apply N accepted proposals** (the Director writes ONE new draft at the earliest stage, nothing is rendered or synthesized; later stages become pending fixes, shown as "N pending fixes for this stage" on that stage's screen, where you can drop one) |
 | **The bar** | what approving does; **Show in map**, **Download** (the video, transcript, callouts, poster, a zip of the variant, its folder), **Delete files…** and the approve / withdraw buttons. A reason is said once if two buttons are blocked for the same reason |

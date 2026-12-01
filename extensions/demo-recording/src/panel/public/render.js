@@ -5,10 +5,11 @@ import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js"
 // players with the transcript, subtitled versions, scenes, downloads, open
 // folder, accept (finals), delete (files go, the record stays), legacy renders.
 import { IgnoredList, ignoreFinding, openChecks } from "./checks.js";
-import { api, media, post, useApi, useHashRoute, useRouteVersion } from "./core.js";
-import { confirmAsk, errorToast } from "./dialog.js";
+import { Modal, api, media, post, useApi, useHashRoute, useRouteVersion } from "./core.js";
+import { confirmAsk, errorToast, toast } from "./dialog.js";
 import { FixesPanel, FlagChips, FlagToolbar, useFixes } from "./fixes.js";
 import { logoBugNote } from "./logo-bug-core.js";
+import { quickRenderPlan, runOptionLabel } from "./render-core.js";
 import { formatRoute } from "./route.js";
 import { StageSummary, VersionActions, runVersionAction, useHistory } from "./version-ui.js";
 
@@ -596,7 +597,7 @@ function DownloadMenu({ r, rows, cur }) {
   </details>`;
 }
 
-function RunInspector({ r, row, events, viewed, reload }) {
+function RunInspector({ r, row, events, viewed, reload, allRuns = [], onSelect }) {
   const [seek, setSeek] = useState(null);
   const [sel, setSel] = useState(null);
   const rows = flavorRows(r);
@@ -655,10 +656,17 @@ function RunInspector({ r, row, events, viewed, reload }) {
   const qaTone =
     r.qa?.status === "blocked" || r.qa?.status === "error" ? "err" : r.qa ? "ok" : "warn";
   return html`<div class="ds-stack ds-inspector" id=${`render-${r.version}`} data-version=${r.version}>
-    <div class="ds-row-flex">
+    <div class="ds-row-flex render-hero-head">
       <h2>${r.kind === "final" ? "Final" : "Draft"} render v${r.version}</h2>
+      ${
+        allRuns.length > 1 && onSelect
+          ? html`<select class="ds-select ds-select--sm render-pick" data-act="pick-render" aria-label="Switch render" value=${String(r.version)} onChange=${(e) => onSelect(Number(e.target.value))}>
+              ${allRuns.map((x) => html`<option key=${x.version} value=${String(x.version)}>${runOptionLabel(x)}</option>`)}
+            </select>`
+          : null
+      }
       ${r.kind === "draft" && r.basedOn.annotations === undefined ? html`<span class="ds-badge" data-tone="info" title="Made by the voice step, before there are annotations: the annotated draft and the final come later.">no annotations</span>` : null}
-      <span class="ds-badge" data-tone=${r.status === "done" ? "neutral" : r.status === "running" ? "info" : "err"}>${r.status}</span>
+      ${r.status !== "done" ? html`<span class="ds-badge" data-tone=${r.status === "running" ? "info" : "err"}>${r.status}</span>` : null}
       ${r.accepted ? html`<span class="ds-badge" data-tone="ok"><span class="ds-badge-ico" aria-hidden="true">✓</span>Approved · deliverable</span>` : null}
       ${row?.inLine && !r.accepted ? html`<span class="ds-badge" data-tone="accent"><span class="ds-badge-ico" aria-hidden="true">▶</span>In production line</span>` : null}
       ${gone ? html`<span class="ds-badge" data-tone="warn"><span class="ds-badge-ico" aria-hidden="true">!</span>${r.deleted ? `Files deleted ${when(r.deleted)}` : "Files pruned"}</span>` : null}
@@ -673,7 +681,7 @@ function RunInspector({ r, row, events, viewed, reload }) {
       }
       ${finalDone ? html`<${RunSection} title="Quality check" state=${qa} tone=${qaTone}><${QaSection} r=${r} onSeek=${(t) => setSeek({ t, n: Date.now() })} reload=${reload} events=${events} /></${RunSection}>` : null}
     </div>
-    ${r.variants.length ? html`<${RunSection} title="Variants" state=${`${r.variants.length} variant${r.variants.length === 1 ? "" : "s"} · ${mb(bytesOf(r))}`}><${FlavorVariants} r=${r} rows=${rows} setSel=${setSel} cur=${cur} /></${RunSection}>` : null}
+    ${r.variants.length ? html`<${RunSection} title="Variants" state=${`${r.variants.length} variant${r.variants.length === 1 ? "" : "s"} · ${mb(bytesOf(r))}`} open=${r.variants.length > 1}><${FlavorVariants} r=${r} rows=${rows} setSel=${setSel} cur=${cur} /></${RunSection}>` : null}
     ${warnings.length ? html`<${RunSection} title="Warnings" state=${String(warnings.length)} tone="warn" open=${false}><ul class="ds-small">${warnings.map((w) => html`<li>${w}</li>`)}</ul></${RunSection}>` : null}
     <div class="ds-actionbar render-actionbar">
       <span class="ds-small ds-muted render-consequence" data-consequence>${consequence}</span>
@@ -722,6 +730,7 @@ export function Render({ events }) {
   const [showGone, setShowGone] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const [draftsOpen, setDraftsOpen] = useState(false);
+  const [quickBusy, setQuickBusy] = useState(false);
   if (error) return html`<section class="card error">${error}</section>`;
   if (!data) return html`<section class="card muted">loading…</section>`;
   if (!data.project) return html`<section class="card muted">No active project.</section>`;
@@ -735,6 +744,11 @@ export function Render({ events }) {
   );
   const older = pool.filter(goneDraft);
   // the delivered final first, then the other finals, then the drafts: what you hand over comes before what you checked with
+  const allOrdered = [
+    ...data.renders.filter((r) => r.accepted),
+    ...data.renders.filter((r) => !r.accepted && r.kind === "final"),
+    ...data.renders.filter((r) => !r.accepted && r.kind === "draft"),
+  ];
   const ordered = [
     ...pool.filter((r) => r.accepted),
     ...pool.filter((r) => !r.accepted && r.kind === "final"),
@@ -748,8 +762,22 @@ export function Render({ events }) {
   const draftRows = ordered.filter((r) => r.kind === "draft");
   const draftsShown = !foldDrafts || draftsOpen || current?.kind === "draft";
   const rows = ordered.filter((r) => r.kind === "final" || draftsShown);
-  const showNew = newOpen || data.renders.length === 0;
   const running = data.job?.status === "running";
+  const progress = events.filter((e) => e.type === "render.progress").at(-1);
+  const quick = quickRenderPlan(data);
+  const startQuick = async () => {
+    if (running || quickBusy || quick.disabled) return;
+    setQuickBusy(true);
+    try {
+      await post("/api/render", quick.body);
+      toast(`${quick.summary} started`, { kind: "ok" });
+      reload();
+    } catch (e) {
+      errorToast(e, quick.kind);
+    } finally {
+      setQuickBusy(false);
+    }
+  };
   const runRow = (r) => {
     const [tone, icon] = runTone(r);
     const gone = r.deleted || r.pruned;
@@ -768,16 +796,36 @@ export function Render({ events }) {
     <${StageSummary} stage="render" noVersions=${true} compact=${true} row=${routeVersion !== null && !current ? null : current ? rowOf(current) : null} rows=${hist.data?.rows}
       viewed=${routeVersion !== null && !data.renders.some((r) => r.version === routeVersion) ? routeVersion : (current?.version ?? null)} onUse=${(v) => runVersionAction({ stage: "render", version: v, intent: "use" }).then(reload)}
       meta=${html`<span>${finals.length} final · ${drafts.length} draft render(s)</span>`}>
-      <button class="ds-btn ds-btn--primary" type="button" data-act="new-render" aria-expanded=${showNew} aria-controls="new-render" onClick=${() => setNewOpen((o) => !o)}>${running ? "Rendering…" : "New render…"}</button>
+      <span class="ds-row-flex render-head-actions">
+        <button class="ds-btn ds-btn--primary" type="button" data-act="quick-render" disabled=${running || quickBusy || quick.disabled}
+          title=${quick.blockedFinalWhy ? `${quick.summary} (final blocked: ${quick.blockedFinalWhy})` : `${quick.summary} — background engine job from Config (no LLM, no TTS)`}
+          onClick=${startQuick}>${running ? "Rendering…" : quick.label}</button>
+        <button class="ds-btn" type="button" data-act="new-render" aria-haspopup="dialog" aria-expanded=${newOpen} onClick=${() => setNewOpen(true)}>Custom render…</button>
+      </span>
     </${StageSummary}>
-    ${showNew ? html`<div id="new-render"><${NewRender} data=${data} events=${events} onStarted=${reload} /></div>` : null}
-    ${data.renders.length ? null : html`<section class="card"><p class="muted">No renders yet. Every sync edit makes a draft; finals come from here once annotations are approved.</p></section>`}
+    ${
+      running
+        ? html`<div class="ds-notice" role="status" data-tone="info" data-render-running><span class="ds-status" data-tone="info" aria-hidden="true">◔</span><div class="ds-grow">🎞 ${progress?.data?.label ?? "rendering…"}</div><button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" onClick=${() => post("/api/render-cancel", {})}>Cancel</button></div>`
+        : null
+    }
+    ${data.job?.status === "failed" ? html`<div class="ds-notice" role="alert" data-tone="err"><span class="ds-status" data-tone="err" aria-hidden="true">!</span><div>Last render failed: ${data.job.error}</div></div>` : null}
+    ${
+      newOpen
+        ? html`<${Modal} title="Custom render" size="large" onClose=${() => setNewOpen(false)}>
+            <div id="new-render"><${NewRender} data=${data} events=${events} onStarted=${reload} /></div>
+          </${Modal}>`
+        : null
+    }
+    ${data.renders.length ? null : html`<section class="card ds-stack"><p class="muted">No renders yet. Every sync edit makes a draft; use <strong>${quick.label}</strong> above for the configured defaults, or <strong>Custom render…</strong> to pick Draft/Final, brands, subtitles, or annotation types.</p>${quick.blockedFinalWhy ? html`<p class="ds-small ds-muted">Final render: ${quick.blockedFinalWhy}</p>` : null}</section>`}
     ${
       data.renders.length
         ? html`<div class="ds-root ds-stack ds-runs-wrap">
-        <section class="ds-runs" aria-label="Renders">
+        <section class="ds-run-detail" aria-label="Selected render">
+          ${current ? html`<${RunInspector} key=${current.version} r=${current} row=${rowOf(current)} events=${events} viewed=${current.version === routeVersion} reload=${reload} allRuns=${allOrdered} onSelect=${select} />` : html`<p class="ds-small ds-muted" style="padding: var(--space-4)">Select a render below.</p>`}
+        </section>
+        <section class="ds-runs" aria-label="All renders">
           <div class="ds-list-head">
-            <span><strong style="color: var(--text-strong)">Renders</strong> <span class="ds-muted">${data.renders.length} · ${finals.length} final · ${drafts.length} draft</span></span>
+            <span><strong style="color: var(--text-strong)">All renders</strong> <span class="ds-muted">${data.renders.length} · ${finals.length} final · ${drafts.length} draft</span></span>
             <span class="ds-row-flex">
               ${[
                 ["all", "All"],
@@ -801,9 +849,6 @@ export function Render({ events }) {
             }
             ${older.length && !showGone ? html`<li><button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="show-older" onClick=${() => setShowGone(true)}>${older.length} older draft${older.length === 1 ? "" : "s"} without files</button></li>` : null}
           </ul>
-        </section>
-        <section class="ds-run-detail" aria-label="Selected render">
-          ${current ? html`<${RunInspector} key=${current.version} r=${current} row=${rowOf(current)} events=${events} viewed=${current.version === routeVersion} reload=${reload} />` : html`<p class="ds-small ds-muted" style="padding: var(--space-4)">Select a render.</p>`}
         </section>
     </div>`
         : null

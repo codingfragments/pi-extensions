@@ -2180,6 +2180,22 @@ video.ann-thumb {
 .ds-run-detail {
   min-inline-size: 0;
 }
+.render-head-actions {
+  flex-wrap: wrap;
+}
+.render-hero-head {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.render-pick {
+  inline-size: auto;
+  max-inline-size: 22rem;
+}
+.modal #new-render .render-new {
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
 
 /* ---------- Voice over: the picture at each anchor (UX19b) ---------- */
 .ds-anchors {

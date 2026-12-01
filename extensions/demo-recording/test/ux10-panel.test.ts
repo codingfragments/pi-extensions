@@ -144,8 +144,12 @@ test(
       await go("#/render", ".ds-runs .ds-run");
       assert.equal(await page.locator(".stage-summary .history-btn").count(), 0);
       assert.match(
+        await page.locator(".stage-summary [data-act=quick-render]").innerText(),
+        /Render (final|draft)/,
+      );
+      assert.match(
         await page.locator(".stage-summary [data-act=new-render]").innerText(),
-        /New render/,
+        /Custom render/,
       );
       assert.equal(await page.locator("#new-render").count(), 0, "the form is not the first thing");
       // one status in the header, the rest in the list and the detail
@@ -185,11 +189,11 @@ test(
         1,
         "one reason for the two blocked approve buttons",
       );
-      // New render opens on request and closes again
+      // Custom render opens in a modal on request and closes on Escape
       await page.click("[data-act=new-render]");
-      await page.waitForSelector("#new-render [data-act=render-now]");
-      await page.click("[data-act=new-render]");
-      assert.equal(await page.locator("#new-render").count(), 0);
+      await page.waitForSelector(".modal #new-render [data-act=render-now]");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("#new-render", { state: "detached" });
       assert.deepEqual(errors, []);
     } finally {
       await close();

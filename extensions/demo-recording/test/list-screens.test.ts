@@ -80,7 +80,7 @@ const SCREENS = [
 ] as const;
 
 test(
-  "list screens: 22rem list, wrapping text that never reaches the detail, one scroll: the detail moves with the page, the wheel works over it, the action bar sticks",
+  "list screens: 22rem list, wrapping text that never reaches the detail, unified bounded sticky work area (D-R4-27)",
   { skip: !browserType && "needs Playwright Chromium", timeout: 240_000 },
   async () => {
     process.env.DEMO_REC_NO_OPEN = "1";
@@ -136,58 +136,52 @@ test(
             `${where}: long titles wrap to 2 or 3 lines (${out.maxLines})`,
           );
 
-          // one scroll, the page's (D145): the detail is plain content, it moves with the page, and no part of the screen scrolls on its own
-          const inner = (await page.evaluate(`(() => [...document.querySelectorAll('.ds-split *')]
-            .filter((e) => !/^(TEXTAREA|SELECT|INPUT)$/.test(e.tagName) && /(auto|scroll)/.test(getComputedStyle(e).overflowY) && e.scrollHeight > e.clientHeight + 1)
-            .map((e) => e.className || e.tagName).slice(0, 5))()`)) as string[];
-          assert.deepEqual(inner, [], `${where}: nothing in the split scrolls on its own`);
-          const stickyKids =
-            (await page.evaluate(`(() => [...document.querySelectorAll('.ds-split-detail, .ds-split-detail *')]
-            .filter((e) => getComputedStyle(e).position === 'sticky' && !e.classList.contains('ds-actionbar') && !e.closest('.ds-actionbar'))
-            .map((e) => e.className || e.tagName).slice(0, 5))()`)) as string[];
-          assert.deepEqual(
-            stickyKids,
-            [],
-            `${where}: nothing in the detail is pinned (the action bar aside)`,
-          );
-          const detail = ".ds-split-detail .ds-inspector";
+          // unified bounded sticky work area (item 27, D-R4-27): `.ds-detail-pin` stays below the header as you scroll the long list,
+          // capped above the bottom strip, with its inner `.ds-detail-body` scrolling only if an item overflows
+          const pinPos = (await page.evaluate(
+            "getComputedStyle(document.querySelector('.ds-detail-pin')).position",
+          )) as string;
+          assert.equal(pinPos, "sticky", `${where}: .ds-detail-pin is sticky`);
+          const stripTop = (await page.evaluate(
+            "document.querySelector('.ds-strip').getBoundingClientRect().top",
+          )) as number;
           const splitTop =
             ((await box(".ds-split")).top as number) + ((await page.evaluate("scrollY")) as number);
-          const docTop = async () =>
-            (await box(detail)).top + ((await page.evaluate("scrollY")) as number);
-          const at0 = await docTop();
-          for (const y of [splitTop + 100, splitTop + 900, splitTop + 1900]) {
+          for (const y of [splitTop + 300, splitTop + 900]) {
             await page.evaluate(`window.scrollTo(0, ${y})`);
+            const pin = await box(".ds-detail-pin");
             assert.ok(
-              Math.abs((await docTop()) - at0) <= 2,
-              `${where} at scroll ${y}: the detail moves with the page, it does not follow it`,
+              pin.top >= head - 2 && pin.top <= head + 24,
+              `${where} at scroll ${y}: .ds-detail-pin stays pinned right under header (${pin.top} vs ${head})`,
+            );
+            assert.ok(
+              pin.bottom <= stripTop + 2,
+              `${where} at scroll ${y}: .ds-detail-pin never overlaps the strip (${pin.bottom} vs ${stripTop})`,
             );
           }
-          // the wheel over the main area scrolls the page, like over the list (R3-5): it was swallowed by the pinned block's own scroll
-          await page.evaluate(`window.scrollTo(0, ${splitTop + 100})`);
-          const mid = await box(".ds-split-detail");
-          const y0 = (await page.evaluate("scrollY")) as number;
-          await page.mouse.move(mid.right - 60, Math.min(Math.max(mid.top + 200, head + 120), 600));
-          for (let i = 0; i < 5; i++) await page.mouse.wheel(0, 200);
-          await page.waitForFunction(`scrollY > ${y0} + 400`);
-          // the action bar sticks to the bottom of the window across the whole height of the list, and ends with it
+          // the action bar stays visible inside the pinned work area, and releases with the list at the bottom
           if (s.name !== "storyboard") {
             await page.evaluate(`window.scrollTo(0, ${splitTop + 300})`);
             const bar = await box(".ds-split-detail .ds-actionbar");
             assert.ok(
-              bar.bottom <= 800 && bar.bottom >= 800 - 90,
-              `${where}: the action bar is at the bottom of the window (${bar.bottom})`,
+              bar.bottom <= stripTop + 2 && bar.top >= head,
+              `${where}: the action bar stays visible inside the pinned detail (${bar.top}..${bar.bottom})`,
             );
           }
           await page.evaluate(
             "document.documentElement.scrollTo(0, document.documentElement.scrollHeight)",
           );
           const split = await box(".ds-split");
+          const endPin = await box(".ds-detail-pin");
+          assert.ok(
+            endPin.bottom <= split.bottom + 2,
+            `${where}: the pinned work area ends with the list (${endPin.bottom} vs ${split.bottom})`,
+          );
           const endBar =
             s.name === "storyboard" ? null : await box(".ds-split-detail .ds-actionbar");
           if (endBar)
             assert.ok(
-              endBar.bottom <= split.bottom + 1,
+              endBar.bottom <= split.bottom + 2,
               `${where}: the action bar ends with the list (${endBar.bottom} vs ${split.bottom})`,
             );
           if (process.env.P3_SHOTS && s.name === "annotations" && width === 1400) {
@@ -197,11 +191,18 @@ test(
           await page.close();
         }
       }
-      // narrow: the list is a select, and the detail is the page
+      // narrow: the list is a select, and the detail unpins cleanly
       const narrow = await browser.newPage({ viewport: { width: 700, height: 800 } });
       await narrow.goto(`${panel.url}#/voice/v9`);
       await narrow.waitForSelector(".ds-split-bar select");
       assert.equal(await narrow.locator(".ds-split-list").isVisible(), false);
+      assert.equal(
+        await narrow.evaluate(
+          "getComputedStyle(document.querySelector('.ds-detail-pin')).position",
+        ),
+        "static",
+        "narrow viewport unpins the detail",
+      );
       await narrow.close();
     } finally {
       await browser.close();

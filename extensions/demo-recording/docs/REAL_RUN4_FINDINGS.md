@@ -10,14 +10,14 @@ R4-1 [bug, ux] (**addressed by item 26**) (during the run) Frame · next-action 
    Where it stands (read from the code): in `src/panel/public/frame.js`, the `<details class="ds-menu">` ("N items wait for you" / "N other items need you") sits inside `.ds-next-clip` (`src/panel/public/ds/components.css`), which had `overflow: hidden` permanently for the grid-row collapse transition (`data-hidden="true"`).
    Item 26 (built): `.ds-next-clip` now uses `overflow: visible` while the band is shown and `overflow: hidden` only under `.ds-next-wrap[data-hidden="true"]`, so the menu floats cleanly below the band; clicking outside, pressing Escape, clicking an item, or hiding the band closes the menu.
 
-R4-2 [ux, idea] (during the run) Storyboard viewer · scrolling and navigating scenes needs a better way. **Not acted on: stored for later.**
-   Context when noted: the user asked to find a better way to scroll and navigate in the storyboard viewer. Today (`src/panel/public/storyboard.js`) the Storyboard tab has a scene list on the left and the selected scene's screenshot and details side by side on the right (plain page scroll, no inner scroll or pin since R3-2 / D145), with no keyboard navigation between scenes (unlike the Recording tab's `[` / `]` or Annotations' Previous / Next). Needs a brief design check when we act on Run 4 findings (e.g. Previous / Next and keyboard shortcuts, sticky scene list or scrollable list of all scenes like R3-18, or sticky picture while steps scroll).
+R4-2 [ux, idea] (**addressed by item 27**) (during the run) Storyboard viewer · scrolling and navigating scenes needs a better way.
+   Item 27 (built, D-R4-27-1 to -5): shared `SplitWorkspace` + `WorkspaceStepBar` + `useWorkspaceNav` across Storyboard, Voice over, and Annotations (supersedes D145 on these three screens). The left list scrolls with the page while the right work area sticks just below the header (bounded between header and strip, with an inner scrollable `.ds-detail-body`, top Prev/Next + `N of M` bar, and pinned bottom action bar). Tab-wide `[` / `]` and `j` / `k` step items (never while typing or over a dialog) and smoothly center the active row in the left list; narrow viewports (`≤ 52rem`) unpin cleanly.
 
-R4-3 [ux, idea] (during the run) Voice over · scrolling and navigating elements needs a better way — the user likes the pattern built on the Recording tab (chapters rail, pinned main block with its header, and tab-wide keyboard navigation). **Not acted on: stored for later.**
-   Context when noted: raised right after R4-2 ("same for the voice over elements, i kinda like the one we did on the recording tab"). Connects to R3-18 (item 26, "To discuss": Voice over as one scrolling list with a position tracker on the left) and to R4-2 (Storyboard viewer): consider bringing a shared Recording-tab-style navigation and layout pattern to Storyboard and Voice over together when we grill Run 4 findings.
+R4-3 [ux, idea] (**addressed by item 27**) (during the run) Voice over · scrolling and navigating elements needs a better way — the user likes the pattern built on the Recording tab (chapters rail, pinned main block with its header, and tab-wide keyboard navigation).
+   Item 27 (built): Voice over uses the same `SplitWorkspace` pattern (absorbs R3-18: one unified pattern across all three review tabs).
 
-R4-4 [ux, design] (during the run) Annotations (and all list-detail review tabs) · same problem on Annotations: we need one default pattern for the work area + long scrolling chapter/element list across Storyboard, Voice over, Annotations, and Recording. **Not acted on: stored for later.**
-   Context when noted: completes the thread from R4-2 (Storyboard) and R4-3 (Voice over) — instead of solving scrolling and navigation piecemeal per tab, define one shared default layout and keyboard/navigation pattern for every screen that pairs a long chapter/element list with a work/detail area (modeled on what works well on the Recording tab, and folding in R3-18).
+R4-4 [ux, design] (**addressed by item 27**) (during the run) Annotations (and all list-detail review tabs) · same problem on Annotations: we need one default pattern for the work area + long scrolling chapter/element list across Storyboard, Voice over, Annotations, and Recording.
+   Item 27 (built): Annotations uses `SplitWorkspace` / `useWorkspaceNav` (bounded sticky work area + scrolling left list, tab-wide `[` / `]` and `j` / `k`, auto-centered active row on step, keeping its preview-flanking `‹` / `›` buttons).
 
 R4-5 [ux, design] (during the run) Render tab · functional, but confusing and needs clarity/layout improvements. **Not acted on: stored for later.**
    Context when noted: the user noted during Run 4 that the Render tab works functionally, but feels confusing and could be improved. When we grill Run 4 findings, capture the specific pain points (e.g. draft vs. final controls, version/variant list vs. preview, QA findings vs. accept/export actions, or information density).
@@ -51,10 +51,10 @@ R4-9 [perf, idea] (end of the run) Pipeline · **wall-time profiling** and **par
 |---|---|---|
 | R4-1 | Next-action band clips its dropdown ("X items wait for you") | item 26 (built) |
 | R4-6 | Project switcher discoverability in header + Director warning | item 26 (built) |
-| R4-2 | Storyboard viewer scrolling & navigation | item 27 (**next**) |
-| R4-3 | Voice over scrolling & navigation (like Recording tab) | item 27 (**next**; absorbs R3-18) |
-| R4-4 | Annotations scrolling & navigation — one default pattern across review tabs | item 27 (**next**) |
-| R4-5 | Render tab is functional but confusing | item 28 (planned) |
+| R4-2 | Storyboard viewer scrolling & navigation | item 27 (built) |
+| R4-3 | Voice over scrolling & navigation (like Recording tab) | item 27 (built; absorbs R3-18) |
+| R4-4 | Annotations scrolling & navigation — one default pattern across review tabs | item 27 (built) |
+| R4-5 | Render tab is functional but confusing | item 28 (**next**) |
 | R4-8 | In-flight minor storyboard bugfix during recording + end-of-run warning | item 29 (planned) |
 | R4-9 | Pipeline wall-time profiling (gate before S6) + parallel recording sessions | items 31 & 33 (later) |
 | R4-7 | Combined manual storybook & live presenter companion (global hotkey + auto-proceed) | item 35 (later, before S8) |

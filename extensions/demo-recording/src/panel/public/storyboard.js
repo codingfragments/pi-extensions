@@ -15,6 +15,7 @@ import {
 } from "./inspector.js";
 import { formatRoute } from "./route.js";
 import { StageSummary, VersionActions, runVersionAction, useHistory } from "./version-ui.js";
+import { SplitWorkspace } from "./workspace-nav.js";
 
 function targetLabel(t) {
   if (!t) return "";
@@ -231,35 +232,33 @@ export function Review({ events }) {
         ${readOnly || !data.confidence ? null : html`<button class="ds-btn ds-btn--ghost" title="mark every unmarked high-confidence scene reviewed — you see the list first" onClick=${() => setApproveOpen(true)}>Mark high-confidence reviewed…</button>`}
       </${NeedsEyes}>
     </section>
-    <div class="ds-root ds-workspace">
-      <div class="ds-split">
-        <${NarrowSelect} label="Scene" value=${scene?.id} onChange=${select}
-          options=${ordered.map((s) => [s.id, `${scenes.indexOf(s) + 1}. ${s.title}`])} />
-        <section class="ds-split-list" aria-label="Scenes">
-          <div class="ds-list-head"><span><strong style="color: var(--text-strong)">${scenes.length} scenes</strong> · ${marked} marked</span></div>
-          <ul class="ds-list">
-            ${ordered.map((s) => {
-              const rv = data.review?.scenes?.[s.id];
-              const c = confOf(data.confidence, s.id);
-              const dk = diffKind(s.id);
-              return html`<${ListRow} key=${s.id} itemKey=${s.id} title=${`${scenes.indexOf(s) + 1}. ${s.title}`} review=${rv} current=${scene?.id === s.id} onSelect=${select}
-                meta=${`${s.id}${sceneMs(s.id)?.ms ? ` · ~${dur(sceneMs(s.id).ms)}${sceneMs(s.id).timeMs !== undefined ? ` of ${dur(sceneMs(s.id).timeMs)}` : ""}` : ""} · ${rv ? STATE_WORD[rv.status] : "not reviewed"}${c?.approvedIn !== undefined ? ` · unchanged since v${c.approvedIn}` : ""}`}
-                badges=${html`${dk ? html`<span class="ds-badge" data-tone="info"><span class="ds-badge-ico" aria-hidden="true">${dk === "new" ? "+" : "~"}</span>${dk === "new" ? "New" : "Changed"}</span>` : null}${c && c.level !== "high" ? html`<${ConfPill} c=${c} />` : null}`} />`;
-            })}
-          </ul>
-        </section>
-        <section class="ds-split-detail" aria-label="Selected scene">
-          <div class="ds-detail-pin">
-          ${
-            scene
-              ? html`<${SceneInspector} key=${`${data.version}-${scene.id}`} scene=${scene} index=${scenes.indexOf(scene)} review=${data.review}
-                  diffKind=${diffKind(scene.id)} readOnly=${readOnly} onReview=${onReview} conf=${confOf(data.confidence, scene.id)} ms=${sceneMs(scene.id)} />`
-              : null
-          }
-          </div>
-        </section>
-      </div>
-    </div>
+    <${SplitWorkspace}
+      keys=${ordered.map((s) => s.id)}
+      current=${scene?.id}
+      onSelect=${select}
+      noun="scene"
+      listLabel="Scenes"
+      detailLabel="Selected scene"
+      stepLabel=${scene ? scene.id : ""}
+      narrow=${html`<${NarrowSelect} label="Scene" value=${scene?.id} onChange=${select}
+        options=${ordered.map((s) => [s.id, `${scenes.indexOf(s) + 1}. ${s.title}`])} />`}
+      list=${html`<div class="ds-list-head"><span><strong style="color: var(--text-strong)">${scenes.length} scenes</strong> · ${marked} marked</span></div>
+        <ul class="ds-list">
+          ${ordered.map((s) => {
+            const rv = data.review?.scenes?.[s.id];
+            const c = confOf(data.confidence, s.id);
+            const dk = diffKind(s.id);
+            return html`<${ListRow} key=${s.id} itemKey=${s.id} title=${`${scenes.indexOf(s) + 1}. ${s.title}`} review=${rv} current=${scene?.id === s.id} onSelect=${select}
+              meta=${`${s.id}${sceneMs(s.id)?.ms ? ` · ~${dur(sceneMs(s.id).ms)}${sceneMs(s.id).timeMs !== undefined ? ` of ${dur(sceneMs(s.id).timeMs)}` : ""}` : ""} · ${rv ? STATE_WORD[rv.status] : "not reviewed"}${c?.approvedIn !== undefined ? ` · unchanged since v${c.approvedIn}` : ""}`}
+              badges=${html`${dk ? html`<span class="ds-badge" data-tone="info"><span class="ds-badge-ico" aria-hidden="true">${dk === "new" ? "+" : "~"}</span>${dk === "new" ? "New" : "Changed"}</span>` : null}${c && c.level !== "high" ? html`<${ConfPill} c=${c} />` : null}`} />`;
+          })}
+        </ul>`}
+      detail=${
+        scene
+          ? html`<${SceneInspector} key=${`${data.version}-${scene.id}`} scene=${scene} index=${scenes.indexOf(scene)} review=${data.review}
+              diffKind=${diffKind(scene.id)} readOnly=${readOnly} onReview=${onReview} conf=${confOf(data.confidence, scene.id)} ms=${sceneMs(scene.id)} />`
+          : null
+      } />
     ${
       approveOpen
         ? html`<${ApproveHighModal} artifact="storyboard" version=${data.version} onClose=${() => setApproveOpen(false)} onDone=${(

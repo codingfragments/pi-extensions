@@ -5,8 +5,8 @@ export const SHORTCUTS = [
   ["Tab · Shift+Tab", "Move between controls (a list is one stop)"],
   ["↑ ↓ · Home · End", "Move between the items of a list; Enter opens the one in focus"],
   [
-    "[ · ]",
-    "Previous / next chapter in the recording review, previous / next annotation in Annotations",
+    "[ · ] · J · K",
+    "Previous / next item in Storyboard, Voice over, and Annotations ([ · ] also steps chapters in Recording)",
   ],
   ["< · >", "Previous / next finding of the take in the recording review"],
   ["← · →", "Back / forward 10 seconds in the recording (Shift: 1 second)"],

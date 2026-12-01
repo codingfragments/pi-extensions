@@ -300,7 +300,7 @@ your tweaks (built-in brands are read-only), **Set as default** and **Default fo
   | `?` | show the shortcut sheet |
   | Tab, Shift+Tab | move between controls (a list is one stop) |
   | ↑ ↓, Home, End | move between the items of a list; Enter opens the one in focus |
-  | `[`, `]` | previous / next chapter in the recording review, previous / next annotation in Annotations (never in a text field) |
+  | `[`, `]`, `J`, `K` | previous / next item in Storyboard, Voice over, and Annotations (`[` / `]` also steps chapters in the recording review; never in a text field) |
   | `<`, `>` | previous / next finding of the take in the recording review (anywhere on the tab) |
   | `←`, `→` | back / forward 10 seconds in the recording, with Shift 1 second (anywhere on the tab) |
   | `N`, `+` | add a note at the current moment of the recording (anywhere on the tab) |
@@ -318,12 +318,9 @@ your tweaks (built-in brands are read-only), **Set as default** and **Default fo
 
   ![The light theme](images/guide/18-light.jpg)
 
-- **Long lists** (Voice over sections, Storyboard scenes, Annotations): the list is 22 rem wide, a row's text **wraps** (up to three lines, the whole
-  text on hover) and never runs into the detail. **The page is the only scroll** (D145): the detail is plain content next to the list, nothing is pinned and nothing
-  scrolls inside, so the wheel works the same over the list and over the main area. The screen's action bar (Save new version) sticks to the bottom
-  of the window while the list is on screen and ends with it. The Recording review works the same, with one exception: the player (video, chapter bar, Add note) sticks just
-  under the header while you read the chapters and write notes, and is released at the end; the chapters and the notes are columns of the page.
-  Render keeps its pinned player.
+- **Long lists** (Storyboard scenes, Voice over sections, Annotations — unified review workspace pattern, D-R4-27, superseding D145 on these three screens):
+  the left list is 22 rem wide, a row's text **wraps** (up to three lines, the whole text on hover), and grows with the page so you scroll through long lists naturally.
+  The right work area **sticks just below the header** and stays capped between header and strip so it never gets scrolled out of sight; when a single item is taller than one screen, its inner body scrolls cleanly while the Prev / Next bar stays pinned at the top and the action bar (`Save new version`) stays pinned at the bottom. Stepping with Prev / Next or `[` `]` / `J` `K` centers the active row in the left list. The Recording review uses the same mental model (chapters on the left, sticky player with its scene header on the right). Render keeps its pinned player.
 - **Small windows:** the layout follows the width of the workspace, not the window. Below about 52 rem the list becomes a select above
   the detail, secondary columns of a table fold away, and the header drops the stepper's labels.
 

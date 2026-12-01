@@ -23,6 +23,7 @@ import { formatRoute } from "./route.js";
 import { stageOf } from "./stages.js";
 import { StageSummary, VersionActions, runVersionAction, useHistory } from "./version-ui.js";
 import { voiceSteps } from "./voice-steps-core.js";
+import { SplitWorkspace } from "./workspace-nav.js";
 
 const KIND_LABEL = {
   intro: "intro · full video",
@@ -535,50 +536,48 @@ export function Voice({ events, stages }) {
           }} />`
     }
     <${DraftNotices} draft=${draft} bodies=${bodies} base=${data.version} latest=${latest} go=${go} />
-    <div class="ds-root ds-workspace">
-      <div class="ds-split">
-        <${NarrowSelect} label="Section" value=${section?.key} onChange=${select}
-          options=${ordered.map((s) => [s.key, `${s.key}${editedKeys.has(s.key) ? " (edited)" : ""}`])} />
-        <section class="ds-split-list" aria-label="Sections">
-          <div class="ds-list-head">
-            <span><strong style="color: var(--text-strong)">${data.sections.length} sections</strong> · ${Object.keys(data.review?.scenes ?? {}).length} marked${editedKeys.size ? ` · ${editedKeys.size} edited` : ""}</span>
-          </div>
-          <ul class="ds-list">
-            ${ordered.map((s) => {
-              const rv = data.review?.scenes?.[s.key];
-              const c = confOf(data.confidence, s.key);
-              return html`<${ListRow} key=${s.key} itemKey=${s.key} title=${s.key} review=${rv} current=${section?.key === s.key} onSelect=${select}
-                meta=${`${short(s.kind)} · ${rv ? STATE_WORD[rv.status] : "not reviewed"}${c?.approvedIn !== undefined ? ` · unchanged since v${c.approvedIn}` : ""}`}
-                badges=${html`${editedKeys.has(s.key) ? html`<span class="ds-badge" data-tone="accent"><span class="ds-badge-ico" aria-hidden="true">✎</span>Edited</span>` : null}${c && c.level !== "high" ? html`<${ConfPill} c=${c} />` : null}`} />`;
-            })}
-          </ul>
-        </section>
-        <section class="ds-split-detail" aria-label="Selected section">
-          <div class="ds-detail-pin">
-          ${
-            section
-              ? html`<${SectionInspector} key=${`${data.version}-${section.key}`}
-                  data=${data} section=${section} draft=${draft} readOnly=${readOnly} review=${data.review} showChanges=${showChanges} onReview=${onReview}
-                  conf=${confOf(data.confidence, section.key)}
-                  timing=${data.timing.find((t) => t.section === section.key)}
-                  issues=${data.issues.filter((i) => i.section === section.key && !(data.fit && /of speech for ~/.test(i.message)))}
-                  audio=${data.audio?.[section.key] ? media("project", data.audio[section.key]) : null}
-                  fit=${data.fit?.find((f) => f.scene === section.key) ?? null} />`
-              : null
-          }
-          <div class="ds-actionbar">
-            <span class="ds-savestate" data-state=${draft.state.status} role="status"><span class="ds-status" data-tone=${st[0] || undefined} aria-hidden="true">${st[1]}</span>${saveStateText(draft.state, draft.changes)}</span>
-            ${draft.state.status === "failed" ? html`<button class="ds-btn ds-btn--sm" type="button" onClick=${draft.retry}>Retry</button>` : null}
-            ${draft.changes > 0 ? html`<button class="ds-btn ds-btn--ghost" type="button" data-act="discard" onClick=${draft.discard}>Discard draft</button>` : null}
-            <span class="ds-grow"></span>
-            <button class="ds-btn ds-btn--primary" type="button" data-act="save-version" aria-disabled=${canSave ? undefined : "true"} aria-describedby="why-save"
-              onClick=${() => canSave && draft.saveVersion()}>Save new version</button>
-            ${canSave ? null : html`<span class="ds-why" id="why-save" style="flex-basis: 100%; text-align: end">${draft.state.status === "conflict" ? "Resolve the conflict above first." : "Edit a section first: there is nothing to save."}</span>`}
-          </div>
-          </div>
-        </section>
-      </div>
-    </div>
+    <${SplitWorkspace}
+      keys=${ordered.map((s) => s.key)}
+      current=${section?.key}
+      onSelect=${select}
+      noun="section"
+      listLabel="Sections"
+      detailLabel="Selected section"
+      stepLabel=${section ? section.key : ""}
+      narrow=${html`<${NarrowSelect} label="Section" value=${section?.key} onChange=${select}
+        options=${ordered.map((s) => [s.key, `${s.key}${editedKeys.has(s.key) ? " (edited)" : ""}`])} />`}
+      list=${html`<div class="ds-list-head">
+          <span><strong style="color: var(--text-strong)">${data.sections.length} sections</strong> · ${Object.keys(data.review?.scenes ?? {}).length} marked${editedKeys.size ? ` · ${editedKeys.size} edited` : ""}</span>
+        </div>
+        <ul class="ds-list">
+          ${ordered.map((s) => {
+            const rv = data.review?.scenes?.[s.key];
+            const c = confOf(data.confidence, s.key);
+            return html`<${ListRow} key=${s.key} itemKey=${s.key} title=${s.key} review=${rv} current=${section?.key === s.key} onSelect=${select}
+              meta=${`${short(s.kind)} · ${rv ? STATE_WORD[rv.status] : "not reviewed"}${c?.approvedIn !== undefined ? ` · unchanged since v${c.approvedIn}` : ""}`}
+              badges=${html`${editedKeys.has(s.key) ? html`<span class="ds-badge" data-tone="accent"><span class="ds-badge-ico" aria-hidden="true">✎</span>Edited</span>` : null}${c && c.level !== "high" ? html`<${ConfPill} c=${c} />` : null}`} />`;
+          })}
+        </ul>`}
+      detail=${
+        section
+          ? html`<${SectionInspector} key=${`${data.version}-${section.key}`}
+              data=${data} section=${section} draft=${draft} readOnly=${readOnly} review=${data.review} showChanges=${showChanges} onReview=${onReview}
+              conf=${confOf(data.confidence, section.key)}
+              timing=${data.timing.find((t) => t.section === section.key)}
+              issues=${data.issues.filter((i) => i.section === section.key && !(data.fit && /of speech for ~/.test(i.message)))}
+              audio=${data.audio?.[section.key] ? media("project", data.audio[section.key]) : null}
+              fit=${data.fit?.find((f) => f.scene === section.key) ?? null} />`
+          : null
+      }
+      actionBar=${html`<div class="ds-actionbar">
+        <span class="ds-savestate" data-state=${draft.state.status} role="status"><span class="ds-status" data-tone=${st[0] || undefined} aria-hidden="true">${st[1]}</span>${saveStateText(draft.state, draft.changes)}</span>
+        ${draft.state.status === "failed" ? html`<button class="ds-btn ds-btn--sm" type="button" onClick=${draft.retry}>Retry</button>` : null}
+        ${draft.changes > 0 ? html`<button class="ds-btn ds-btn--ghost" type="button" data-act="discard" onClick=${draft.discard}>Discard draft</button>` : null}
+        <span class="ds-grow"></span>
+        <button class="ds-btn ds-btn--primary" type="button" data-act="save-version" aria-disabled=${canSave ? undefined : "true"} aria-describedby="why-save"
+          onClick=${() => canSave && draft.saveVersion()}>Save new version</button>
+        ${canSave ? null : html`<span class="ds-why" id="why-save" style="flex-basis: 100%; text-align: end">${draft.state.status === "conflict" ? "Resolve the conflict above first." : "Edit a section first: there is nothing to save."}</span>`}
+      </div>`} />
     ${
       approveOpen
         ? html`<${ApproveHighModal} artifact="vo" version=${data.version} onClose=${() => setApproveOpen(false)} onDone=${(

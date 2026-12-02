@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { lineDiff } from "../config-edit.ts";
 import type { DemoRecConfig } from "../config.ts";
+import { profileProject } from "../profile/report.ts";
 import { PANEL_PREFIX } from "../roles.ts";
 import {
   BRIEF_FIELDS,
@@ -218,6 +219,13 @@ export function projectRoutes(deps: ProjectRouteDeps): {
           line: state.line,
           lineText: formatLine(state.line),
         };
+      },
+      /** Wall-time breakdown across pipeline stages + parallel speedup estimate (item 31, R4-9). */
+      profile: () => {
+        const p = deps.activeProject();
+        if (!p) return { project: null };
+        const state = readState(p.dir) ?? p.state;
+        return profileProject(p.dir, appDirOf(p.dir, state.app));
       },
       /** Findings with state and evidence thumbnails. */
       findings: () => {

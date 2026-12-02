@@ -111,11 +111,14 @@ export function registerTakeTool(pi: ExtensionAPI, rt: Runtime): void {
       }
 
       rt.bus.publish("take.analyzing", { take, message: `analyzing ${take}` }, p.slug);
-      const analysis = readAnalysis(takeDir) ?? (await analyzeTake(takeDir));
+      const t0 = Date.now();
+      const cached = readAnalysis(takeDir);
+      const analysis = cached ?? (await analyzeTake(takeDir));
       rt.bus.publish(
         "take.analyzed",
         {
           take,
+          ...(!cached ? { durationMs: Math.max(1, Date.now() - t0) } : {}),
           message: `${take} analyzed · ${analysis.scenes.length} scene(s)${analysis.scenes.some((s) => s.alerts.length) ? ` · ${analysis.scenes.reduce((n, s) => n + s.alerts.length, 0)} toast(s)` : ""}`,
           scenes: analysis.scenes.map((s) => ({
             id: s.id,

@@ -1258,6 +1258,7 @@ export class DiscoverySession {
       session: this.id,
       screens: this.screens,
       actions: this.actions,
+      durationMs: Math.max(0, Date.now() - this.startedAt),
       budget: this.budget(),
       message: `discovery ${this.id} closed · ${this.screens} screen(s), ${this.actions} action(s)`,
     });

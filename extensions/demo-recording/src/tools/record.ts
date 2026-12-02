@@ -15,15 +15,21 @@ import { checkBeforeStart } from "../auth/session.ts";
 import { loadPolicy } from "../browser/safety.ts";
 import { type TakeLength, measureTake } from "../budget/take.ts";
 import type { Job } from "../jobs.ts";
-import { askAboutLength, askAfterFailedTake } from "../question-flow.ts";
+import { askAboutLength, askAfterFailedTake, askAfterInFlightFixes } from "../question-flow.ts";
 import { readFailedTake } from "../recorder/failure.ts";
 import { createImproviser, modelAccessFrom } from "../recorder/improvise.ts";
-import { createModelFixer } from "../recorder/inflight-fix.ts";
+import {
+  type InFlightFixRecord,
+  createModelFixer,
+  serializeBugfixStoryboard,
+} from "../recorder/inflight-fix.ts";
 import { formatProgress } from "../recorder/progress.ts";
 import { type TakeResult, recordTake } from "../recorder/runner.ts";
+import { describeTarget } from "../recorder/targets.ts";
 import { reportAs } from "../roles.ts";
 import type { Runtime } from "../runtime.ts";
-import { readStoryboard } from "../storyboard/store.ts";
+import { formatDiff } from "../storyboard/diff.ts";
+import { readStoryboard, writeBugfixMeta, writeStoryboard } from "../storyboard/store.ts";
 import { firstLine, jobFacts, secs } from "../util/events.ts";
 import { briefFieldValue } from "../workdir/brief.ts";
 import { type ProjectHandle, appDir } from "../workdir/layout.ts";
@@ -105,6 +111,73 @@ export function lengthLine(l: TakeLength): string {
   const sec = (ms: number) =>
     `${Math.floor(ms / 60_000)}:${String(Math.round((ms % 60_000) / 1000)).padStart(2, "0")}`;
   return `length: raw ${sec(l.rawMs)}${l.cutMs ? `, less ${sec(l.cutMs)} of loading the edit cuts` : ""}${l.titleMs ? `, plus a ${sec(l.titleMs)} title card` : ""}: ${l.words ?? `final about ${sec(l.finalMs)} (the brief has no target length)`}${l.thinScenes?.length ? `; short of their time even with the holds: ${l.thinScenes.map((t) => `${t.id} (${sec(t.shortMs)})`).join(", ")}` : ""}`;
+}
+
+/**
+ * Persist an unapproved bugfix storyboard draft `v(N+1)` when a take applied minor in-flight fixes
+ * (item 29, R4-8, D-R4-29-6), link `take.json` to it so nothing is auto-approved, publish events,
+ * and ask the Operator's follow-up question. Returns the new bugfix version (or undefined if no fixes).
+ */
+export function finalizeInFlightFixes(
+  rt: Runtime,
+  p: ProjectHandle,
+  baseVersion: number,
+  take: Pick<TakeResult, "takeId" | "takeDir" | "inFlightFixes" | "patchedStoryboard">,
+): { bugfixVersion: number; summary: string } | undefined {
+  const fixes = take.inFlightFixes;
+  if (!fixes?.length || !take.patchedStoryboard) return undefined;
+  const yaml = serializeBugfixStoryboard(take.patchedStoryboard, baseVersion, take.takeId, fixes);
+  const written = writeStoryboard(p.dir, yaml);
+  writeBugfixMeta(p.dir, written.version, {
+    fromVersion: baseVersion,
+    take: take.takeId,
+    at: new Date().toISOString(),
+    fixes,
+  });
+  const metaFile = path.join(take.takeDir, "take.json");
+  try {
+    const meta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as Record<string, unknown>;
+    meta.storyboardVersion = written.version;
+    meta.baseStoryboardVersion = baseVersion;
+    meta.bugfixStoryboardVersion = written.version;
+    meta.inFlightFixes = fixes;
+    fs.writeFileSync(metaFile, `${JSON.stringify(meta, null, 2)}\n`);
+  } catch {
+    // take.json missing only in synthetic tests
+  }
+  const lines = fixes.map(
+    (fx: InFlightFixRecord) =>
+      `${fx.scene} step ${fx.step + 1} (${fx.stepDo}): ${describeTarget(fx.fromTarget)} → ${fx.prepClick ? `[click ${describeTarget(fx.prepClick)}] ` : ""}${describeTarget(fx.toTarget)} (${fx.mode})`,
+  );
+  rt.bus.publish(
+    "storyboard.written",
+    {
+      version: written.version,
+      by: "engine",
+      bugfixFrom: baseVersion,
+      take: take.takeId,
+      scenes: written.storyboard.scenes.length,
+      ...(written.diff ? { diff: written.diff } : {}),
+      message: `bugfix storyboard v${written.version} (from v${baseVersion} during ${take.takeId}${written.diff ? ` · ${formatDiff(written.diff)}` : ""})`,
+    },
+    p.slug,
+  );
+  rt.bus.publish(
+    "take.inflight-fixed",
+    {
+      take: take.takeId,
+      fromVersion: baseVersion,
+      bugfixVersion: written.version,
+      fixes: fixes.length,
+      message: `${take.takeId} applied ${fixes.length} minor in-flight fix${fixes.length === 1 ? "" : "es"} → bugfix storyboard v${written.version} (unapproved; review before approving)`,
+    },
+    p.slug,
+  );
+  askAfterInFlightFixes(rt, take.takeId, baseVersion, written.version, fixes);
+  return {
+    bugfixVersion: written.version,
+    summary: `⚠ In-flight bugfixes (${fixes.length}): created unapproved bugfix storyboard v${written.version} from v${baseVersion}:\n- ${lines.join("\n- ")}`,
+  };
 }
 
 export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
@@ -300,6 +373,9 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             p.slug,
           );
           if (j.result) {
+            // In-flight minor storyboard bugfixes (item 29, R4-8): persist unapproved bugfix draft v(N+1), warn & ask
+            const bugfix = finalizeInFlightFixes(rt, p, version, j.result);
+            const effectiveVersion = bugfix?.bugfixVersion ?? version;
             // the take against the length budget (item 22): flagged before it is offered, and the user is asked what to do about a miss
             let length: TakeLength | undefined;
             try {
@@ -308,10 +384,11 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
               length = undefined;
             }
             const miss = length?.verdict === "short" || length?.verdict === "long";
-            rt.reportToAgent(
-              `${reportAs("Operator")} ${takeSummary(j.result, version)}${length ? `\n${lengthLine(length)}` : ""}${miss ? "\nThe take MISSES the length budget: the user is asked (accept it, extend the storyboard, or record again). Do not propose this take or write its voice-over until they answer." : ""}`,
-            );
-            if (miss && length) askAboutLength(rt, j.result.takeId, length);
+            const msg = `${reportAs("Operator")} ${takeSummary(j.result, effectiveVersion)}${length ? `\n${lengthLine(length)}` : ""}${bugfix ? `\n${bugfix.summary}\nThe user is asked whether to review & approve bugfix storyboard v${bugfix.bugfixVersion} or re-run discovery for a deeper fix. Do NOT propose this take, write its voice-over, or start discovery until they answer.` : ""}${miss ? "\nThe take MISSES the length budget: the user is asked (accept it, extend the storyboard, or record again). Do not propose this take or write its voice-over until they answer." : ""}`;
+            // When in-flight fixes happened, tell the Director quietly so it waits for the user's decision
+            if (bugfix) rt.tellAgent(msg);
+            else rt.reportToAgent(msg);
+            if (miss && length && !bugfix) askAboutLength(rt, j.result.takeId, length);
           } else takeEnded(rt, p, version, j.status, j.error);
         },
       );

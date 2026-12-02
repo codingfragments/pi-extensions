@@ -12,6 +12,7 @@ import { writeBriefField } from "./budget/vo.ts";
 import { requestHeal } from "./discovery/heal.ts";
 import { pendingRequest, presetBudgets } from "./discovery/requests.ts";
 import { requestDiscovery } from "./discovery/start.ts";
+import { listSessions } from "./discovery/state.ts";
 import { allowedMessage, deniedMessage } from "./grants.ts";
 import {
   type AnswerResult,
@@ -24,6 +25,7 @@ import {
 import { readFailedTake, recommendationDraft } from "./recorder/failure.ts";
 import { PANEL_PREFIX, reportAs } from "./roles.ts";
 import type { Runtime } from "./runtime.ts";
+import { appDir } from "./workdir/layout.ts";
 import { readState } from "./workdir/state.ts";
 
 /** The prefix of a message to the Director for an answer given in the chat. */
@@ -128,6 +130,42 @@ export function answerFor(
         },
         p.slug,
       );
+  } else if (q.takeBugfix) {
+    const b = q.takeBugfix;
+    if (a.word === "review") {
+      rt.bus.publish(
+        "take.bugfix-review-asked",
+        {
+          take: b.take,
+          bugfixVersion: b.bugfixVersion,
+          message: `review bugfix storyboard v${b.bugfixVersion} (from v${b.fromVersion}) in the Storyboard tab before approving ${b.take}`,
+        },
+        p.slug,
+      );
+    } else if (a.word === "discover") {
+      try {
+        const cfg = rt.getConfig();
+        const sessions = listSessions(appDir(cfg.root, p.app.slug), p.dir);
+        requestDiscovery(rt, {
+          mode: sessions.length ? "enhance" : "start",
+          areas: b.scenes,
+          notes: `Re-check drifted scenes from ${b.take} (in-flight bugfix v${b.bugfixVersion} from v${b.fromVersion}) and propose a clean storyboard draft.`,
+          budget: presetBudgets(cfg.budgets, "quick"),
+          preset: "quick",
+          by: r.question.answer?.by ?? "panel",
+        });
+      } catch (e) {
+        rt.bus.publish(
+          "take.bugfix-review-asked",
+          {
+            take: b.take,
+            bugfixVersion: b.bugfixVersion,
+            message: `could not start discovery: ${e instanceof Error ? e.message : e}`,
+          },
+          p.slug,
+        );
+      }
+    }
   } else if (q.voLength) {
     const v = q.voLength;
     if (a.word === "raise") {
@@ -396,6 +434,40 @@ export function askAboutVoLength(
       raiseToSec: l.raiseToSec,
       cut: l.overruns.slice(0, 3).map((o) => o.section),
     },
+  });
+  announceQuestion(rt, q);
+  return q;
+}
+
+/**
+ * A take finished with in-flight minor storyboard bugfixes (item 29, R4-8, D-R4-29-6):
+ * warn the user, point to the unapproved bugfix draft v(N+1), and offer to re-run discovery for a deeper fix. Once per take.
+ */
+export function askAfterInFlightFixes(
+  rt: Runtime,
+  take: string,
+  fromVersion: number,
+  bugfixVersion: number,
+  fixes: readonly { scene: string }[],
+): Question | undefined {
+  const p = rt.activeProject();
+  if (!p || !fixes.length) return undefined;
+  if (readQuestions(p.dir).some((q) => q.status === "pending" && q.takeBugfix?.take === take))
+    return undefined;
+  const scenes = [...new Set(fixes.map((f) => f.scene))];
+  const q = askQuestion(p.dir, {
+    role: "Operator",
+    what: `${take} finished with ${fixes.length} in-flight fix${fixes.length === 1 ? "" : "es"} and created bugfix storyboard v${bugfixVersion} (from v${fromVersion}). What now?`.slice(
+      0,
+      300,
+    ),
+    why: `Nothing was auto-approved. Review the diff of v${bugfixVersion} in the Storyboard tab before approving ${take}, re-run discovery on ${scenes.join(", ")} for a deeper fix, or leave it.`,
+    options: [
+      { label: `Review bugfix storyboard v${bugfixVersion}` },
+      { label: "Discover again for a deeper fix" },
+      { label: "Leave it" },
+    ],
+    takeBugfix: { take, fromVersion, bugfixVersion, scenes },
   });
   announceQuestion(rt, q);
   return q;

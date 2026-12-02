@@ -216,7 +216,25 @@ export function Review({ events }) {
     <section class="card review-head">
       <div class="row">
         <${VersionActions} stage="storyboard" row=${row} events=${events} onDone=${reload} />
+        ${data.bugfix ? html`<span class="ds-badge" data-tone="warn" data-bugfix-badge><span class="ds-badge-ico" aria-hidden="true">⚒</span>Recording bugfix (from v${data.bugfix.fromVersion})</span>` : null}
       </div>
+      ${
+        data.bugfix
+          ? html`<div class="ds-notice ds-stack" role="note" data-tone="warn" data-bugfix-notice>
+              <div class="ds-row-flex">
+                <span class="ds-status" data-tone="warn" aria-hidden="true">!</span>
+                <strong>Automatic recording bugfix from v${data.bugfix.fromVersion} during ${data.bugfix.take}</strong>
+                <span class="ds-small ds-muted">(${data.bugfix.fixes.length} minor target fix${data.bugfix.fixes.length === 1 ? "" : "es"}): review the diff before approving, or <a href="#/project?group=discovery">re-run discovery</a> for a deeper fix.</span>
+              </div>
+              <ul class="ds-small" style="margin:0;padding-inline-start:var(--space-5)">
+                ${data.bugfix.fixes.map(
+                  (fx, i) =>
+                    html`<li key=${i}><code>${fx.scene}</code> step ${fx.step + 1} (${fx.stepDo}): ${targetLabel(fx.fromTarget)} → ${fx.prepClick ? html`click ${targetLabel(fx.prepClick)}, then ` : null}${targetLabel(fx.toTarget)} <span class="ds-muted">(${fx.reason})</span></li>`,
+                )}
+              </ul>
+            </div>`
+          : null
+      }
       ${data.storyboard.summary ? html`<p>${data.storyboard.summary}</p>` : null}
       <${Timing} timing=${data.timing} />
       ${

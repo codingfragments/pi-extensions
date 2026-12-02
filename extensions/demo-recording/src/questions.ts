@@ -69,6 +69,8 @@ export interface Question {
     raiseToSec: number;
     cut: string[];
   };
+  /** The question after a take finished with in-flight minor storyboard bugfixes (item 29, R4-8). Engine only. */
+  takeBugfix?: { take: string; fromVersion: number; bugfixVersion: number; scenes: string[] };
 }
 
 const file = (projectDir: string) => path.join(projectDir, "questions.json");
@@ -116,6 +118,8 @@ export function askQuestion(
     takeLength?: Question["takeLength"];
     /** Engine only: a voice-over over the length ceiling. Not counted against the limit of waiting questions. */
     voLength?: Question["voLength"];
+    /** Engine only: a take that applied in-flight minor storyboard bugfixes. Not counted against the limit of waiting questions. */
+    takeBugfix?: Question["takeBugfix"];
   },
   now = new Date(),
 ): Question {
@@ -165,6 +169,7 @@ export function askQuestion(
     !q.takeFailed &&
     !q.takeLength &&
     !q.voLength &&
+    !q.takeBugfix &&
     waiting.length >= LIMITS.pending
   )
     problems.push(
@@ -189,6 +194,7 @@ export function askQuestion(
     ...(q.takeFailed ? { takeFailed: q.takeFailed } : {}),
     ...(q.takeLength ? { takeLength: q.takeLength } : {}),
     ...(q.voLength ? { voLength: q.voLength } : {}),
+    ...(q.takeBugfix ? { takeBugfix: q.takeBugfix } : {}),
   };
   save(projectDir, [...list, question]);
   return question;

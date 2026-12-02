@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseDocument } from "yaml";
+import type { InFlightFixRecord } from "../recorder/inflight-fix.ts";
 import { latestVersion, listVersions, writeNextVersion } from "../workdir/versioning.ts";
 import { type StoryboardDiff, diffStoryboards } from "./diff.ts";
 import { parseStoryboard } from "./parse.ts";
@@ -61,4 +62,30 @@ export function writeStoryboard(projectDir: string, yamlText: string): WriteResu
   const result: WriteResult = { version: stored.version, file: stored.file, text, storyboard };
   if (previous) result.diff = diffStoryboards(previous.storyboard, storyboard);
   return result;
+}
+
+/** Provenance of a storyboard draft created automatically from in-flight recording repairs (item 29, R4-8). */
+export interface BugfixMeta {
+  fromVersion: number;
+  take: string;
+  at: string;
+  fixes: InFlightFixRecord[];
+}
+
+const bugfixFile = (projectDir: string, version: number) =>
+  path.join(storyboardDir(projectDir), `v${version}.bugfix.json`);
+
+export function writeBugfixMeta(projectDir: string, version: number, meta: BugfixMeta): void {
+  fs.mkdirSync(storyboardDir(projectDir), { recursive: true });
+  fs.writeFileSync(bugfixFile(projectDir, version), `${JSON.stringify(meta, null, 2)}\n`);
+}
+
+export function readBugfixMeta(projectDir: string, version: number): BugfixMeta | undefined {
+  const file = bugfixFile(projectDir, version);
+  if (!fs.existsSync(file)) return undefined;
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8")) as BugfixMeta;
+  } catch {
+    return undefined;
+  }
 }

@@ -112,6 +112,7 @@ export const KIND_ICON = {
   "dead-time": "⌛",
   blocked: "⛔",
   "state-change": "✎",
+  bugfix: "⚒",
 };
 
 /** Where in the report an evidence id is cited: [{ part, text }] for the found, research and guidance items that name it. */

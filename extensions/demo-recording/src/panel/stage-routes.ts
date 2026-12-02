@@ -363,6 +363,25 @@ export function stageRoutes(deps: StageRouteDeps): {
                   return null;
                 }
               })(),
+              // minor target/nav repairs applied during recording (item 29, R4-8)
+              inFlightFixes: (() => {
+                try {
+                  const j = JSON.parse(fs.readFileSync(path.join(dir, "take.json"), "utf8")) as {
+                    inFlightFixes?: unknown[];
+                    baseStoryboardVersion?: number;
+                    bugfixStoryboardVersion?: number;
+                  };
+                  return j.inFlightFixes?.length
+                    ? {
+                        fixes: j.inFlightFixes,
+                        fromVersion: j.baseStoryboardVersion ?? null,
+                        bugfixVersion: j.bugfixStoryboardVersion ?? t.storyboardVersion,
+                      }
+                    : null;
+                } catch {
+                  return null;
+                }
+              })(),
               // a take that did not complete: why, in words, with a draft for your recommendation (the Recording tab's failed-take card)
               failure: (() => {
                 const f = readFailedTake(p.dir, t.id, storyboardFor(t.storyboardVersion));

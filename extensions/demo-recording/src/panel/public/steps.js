@@ -123,6 +123,8 @@ export const STEPS = {
   "take.record-again-asked": { class: "run-and-tell", tab: "recording" },
   "take.heal-requested": { class: "run-and-tell", tab: "recording" },
   "take.heal-refused": { class: "run-and-tell", tab: "recording" },
+  "take.inflight-fixed": { class: "run-and-tell", tab: "recording" },
+  "take.bugfix-review-asked": { class: "run-and-tell", tab: "storyboard" },
   "take.analyzed": { class: "run-and-tell", tab: "recording" },
   "take.analyzing": { class: "progress" },
   "take.event": { class: "progress" },

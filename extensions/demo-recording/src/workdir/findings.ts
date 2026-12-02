@@ -19,6 +19,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { budgetWords, clock } from "../budget/length.ts";
+import type { InFlightFixRecord } from "../recorder/inflight-fix.ts";
+import { describeTarget } from "../recorder/targets.ts";
 import { effectiveFacts, formatLength } from "./brief.ts";
 import { discoveryCutoff } from "./discovery-cutoff.ts";
 
@@ -45,6 +47,7 @@ export const ENGINE_KINDS = [
   "dead-time",
   "blocked",
   "state-change",
+  "bugfix",
   "length",
 ] as const;
 export type FindingKind = (typeof AGENT_KINDS)[number] | (typeof ENGINE_KINDS)[number];
@@ -186,9 +189,38 @@ export function engineFindings(
       const dir = path.join(takes, t);
       const meta = readJson<{
         startedAt?: string;
+        storyboardVersion?: number;
+        baseStoryboardVersion?: number;
+        bugfixStoryboardVersion?: number;
+        inFlightFixes?: InFlightFixRecord[];
         segments?: { resumedAfter?: string; start: number }[];
       }>(path.join(dir, "take.json"));
       const at = meta?.startedAt ?? new Date(0).toISOString();
+      if (meta?.inFlightFixes?.length) {
+        const fixes = meta.inFlightFixes;
+        const summary = fixes
+          .map(
+            (fx) =>
+              `${fx.scene} step ${fx.step + 1}: ${describeTarget(fx.fromTarget)} → ${fx.prepClick ? `[click ${describeTarget(fx.prepClick)}] ` : ""}${describeTarget(fx.toTarget)}`,
+          )
+          .join("; ");
+        const bf = meta.bugfixStoryboardVersion ?? meta.storyboardVersion;
+        const from = meta.baseStoryboardVersion;
+        add({
+          at,
+          source: "engine",
+          stage: "recording",
+          kind: "bugfix",
+          text: `${t} applied ${fixes.length} minor in-flight fix${fixes.length === 1 ? "" : "es"} (${summary})${bf ? ` → bugfix storyboard v${bf}${from ? ` (from v${from})` : ""}` : ""}`,
+          suggestion: bf
+            ? `review and approve bugfix storyboard v${bf}, or re-run discovery for a deeper fix`
+            : "re-run discovery for a deeper fix",
+          evidence: [
+            { type: "take", take: t, t: Math.round((fixes[0]?.atMs ?? 0) / 1000) },
+            ...(bf ? [{ type: "file" as const, path: `storyboard/v${bf}.yaml` }] : []),
+          ],
+        });
+      }
       for (const seg of meta?.segments ?? [])
         if (seg.resumedAfter)
           add({

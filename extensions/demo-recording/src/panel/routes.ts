@@ -17,7 +17,7 @@ import { reportFor, reportVersions } from "../discovery/report.ts";
 import { qaBlocker } from "../qa/run.ts";
 import { readRender } from "../render/store.ts";
 import { diffStoryboards } from "../storyboard/diff.ts";
-import { readStoryboard, storyboardVersions } from "../storyboard/store.ts";
+import { readBugfixMeta, readStoryboard, storyboardVersions } from "../storyboard/store.ts";
 import { storyboardTiming } from "../storyboard/timing.ts";
 import { listTakes } from "../tools/take.ts";
 import { capText } from "../util/events.ts";
@@ -143,6 +143,7 @@ export function panelRoutes(deps: RouteDeps): {
           selected: state.line.storyboard ?? null,
           review: getReview(state, current.version),
           diff: prev ? diffStoryboards(prev.storyboard, current.storyboard) : null,
+          bugfix: readBugfixMeta(p.dir, current.version) ?? null,
           confidence: safeConfidence(() => storyboardConfidence(p.dir, current.version)),
           // the discovery report that was current when this version was written (D2), or none
           report: (() => {

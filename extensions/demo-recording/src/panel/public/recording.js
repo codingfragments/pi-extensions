@@ -36,6 +36,38 @@ function RunState({ state }) {
   return html`<span class="ds-badge" data-tone=${tone} data-run-state=${state ?? "complete"}><span class="ds-badge-ico" aria-hidden="true">${ico}</span>${word}</span>`;
 }
 
+const targetText = (t) => {
+  if (!t) return "";
+  if (t.role) return `${t.role}${t.name ? ` “${t.name}”` : ""}`;
+  if (t.text) return `text “${t.text}”`;
+  if (t.label) return `label “${t.label}”`;
+  if (t.css) return `css ${t.css}`;
+  return "";
+};
+
+/** Warning banner for a take that applied minor target/nav repairs in-flight (item 29, R4-8). */
+function InFlightFixBanner({ t }) {
+  const bf = t.inFlightFixes;
+  if (!bf?.fixes?.length) return null;
+  return html`<section class="ds-notice ds-stack" role="note" data-tone="warn" data-inflight-fixes=${t.id}>
+    <div class="ds-row-flex">
+      <span class="ds-status" data-tone="warn" aria-hidden="true">!</span>
+      <strong>${t.id} applied ${bf.fixes.length} minor in-flight fix${bf.fixes.length === 1 ? "" : "es"}</strong>
+      <span class="ds-small ds-muted">and wrote unapproved bugfix storyboard v${bf.bugfixVersion}${bf.fromVersion ? ` (from v${bf.fromVersion})` : ""}. Nothing was auto-approved.</span>
+    </div>
+    <ul class="ds-small" style="margin:0;padding-inline-start:var(--space-5)">
+      ${bf.fixes.map(
+        (fx, i) =>
+          html`<li key=${i}><code>${fx.scene}</code> step ${fx.step + 1} (${fx.stepDo}): ${targetText(fx.fromTarget)} → ${fx.prepClick ? html`click ${targetText(fx.prepClick)}, then ` : null}${targetText(fx.toTarget)} <span class="ds-muted">(${fx.mode} · ${fx.reason})</span></li>`,
+      )}
+    </ul>
+    <div class="ds-row-flex">
+      <a class="ds-btn ds-btn--primary ds-btn--sm" href=${`#/storyboard/v${bf.bugfixVersion}`} data-act="review-bugfix">Review bugfix storyboard v${bf.bugfixVersion}</a>
+      <a class="ds-btn ds-btn--sm" href="#/project?group=discovery" data-act="rerun-discovery">Re-run discovery…</a>
+    </div>
+  </section>`;
+}
+
 /**
  * One take: what happened to it (the run state), where it stands (approved, in the production line: only for a complete take), and whether it is the one shown below.
  * A take that did not complete has no approve buttons (the server refuses it too) and says why instead.
@@ -47,6 +79,7 @@ function TakeRow({ t, row, events, shown, onShow, reload }) {
       <h3>${t.id}</h3>
       <${RunState} state=${t.state} />
       ${done && row ? html`<${RowBadges} row=${row} viewing=${false} />` : null}
+      ${t.inFlightFixes?.fixes?.length ? html`<span class="ds-badge" data-tone="warn" data-inflight-badge title="Minor target/nav fixes were applied during recording; review the bugfix storyboard before approving"><span class="ds-badge-ico" aria-hidden="true">⚒</span>${t.inFlightFixes.fixes.length} in-flight fix${t.inFlightFixes.fixes.length === 1 ? "" : "es"}</span>` : null}
       ${done && t.length?.budget ? html`<span class="ds-badge" data-length=${t.length.verdict} data-tone=${t.length.verdict === "fits" ? "ok" : "warn"} title=${t.length.words}>final ~${clockMs(t.length.finalMs)} of ${clockMs(t.length.budget.targetSec * 1000)}</span>` : null}
       ${shown ? html`<span class="ds-badge" data-tone="accent" data-shown><span class="ds-badge-ico" aria-hidden="true">▼</span>Shown below</span>` : null}
       <span class="muted small-text">${t.durationMs ? `raw ${mmss(t.durationMs)}` : ""}${t.startedAt ? `${t.durationMs ? " · " : ""}recorded ${new Date(t.startedAt).toLocaleString()}` : ""}</span>
@@ -432,7 +465,7 @@ export function Recording({ events, stages }) {
         ? html`${data.takes.map(
             (t) =>
               html`<${TakeRow} key=${t.id} t=${t} row=${rows.find((r) => r.version === t.version)} events=${events} shown=${t.id === reviewed.id} onShow=${() => show(t)} reload=${reload} />`,
-          )}<${ShownLine} t=${reviewed} takes=${data.takes} />${reviewed.failure ? html`<${FailedTake} key=${reviewed.id} t=${reviewed} reload=${reload} />` : reviewed.state === "interrupted" ? html`<${InterruptedTake} key=${reviewed.id} t=${reviewed} />` : reviewed.state === "recording" ? html`<section class="card muted" data-recording-now>${reviewed.id} is being recorded: its progress is in the Activity drawer, and it shows here when it is done.</section>` : html`<${TakeWorkspace} key=${reviewed.id} t=${reviewed} reload=${reload} />`}`
+          )}<${ShownLine} t=${reviewed} takes=${data.takes} /><${InFlightFixBanner} t=${reviewed} />${reviewed.failure ? html`<${FailedTake} key=${reviewed.id} t=${reviewed} reload=${reload} />` : reviewed.state === "interrupted" ? html`<${InterruptedTake} key=${reviewed.id} t=${reviewed} />` : reviewed.state === "recording" ? html`<section class="card muted" data-recording-now>${reviewed.id} is being recorded: its progress is in the Activity drawer, and it shows here when it is done.</section>` : html`<${TakeWorkspace} key=${reviewed.id} t=${reviewed} reload=${reload} />`}`
         : html`<section class="card muted">${data.storyboard !== null ? `No takes of storyboard v${data.storyboard} yet — request one, the agent records it (its progress is in the Activity drawer).` : "Accept a storyboard first; its takes show up here."}</section>`
     }
     <section class="card review-foot ds-inflow" data-request-take>

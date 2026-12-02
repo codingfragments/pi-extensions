@@ -12,11 +12,13 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { sessionGuardFor } from "../auth/guard.ts";
 import { checkBeforeStart } from "../auth/session.ts";
+import { loadPolicy } from "../browser/safety.ts";
 import { type TakeLength, measureTake } from "../budget/take.ts";
 import type { Job } from "../jobs.ts";
 import { askAboutLength, askAfterFailedTake } from "../question-flow.ts";
 import { readFailedTake } from "../recorder/failure.ts";
 import { createImproviser, modelAccessFrom } from "../recorder/improvise.ts";
+import { createModelFixer } from "../recorder/inflight-fix.ts";
 import { formatProgress } from "../recorder/progress.ts";
 import { type TakeResult, recordTake } from "../recorder/runner.ts";
 import { reportAs } from "../roles.ts";
@@ -182,9 +184,12 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       const needsModel = sb.storyboard.scenes.some((s) =>
         s.steps.some((st) => st.do === "improvise" && !st.fallback),
       );
-      const improviser = registry
-        ? createImproviser(modelAccessFrom(registry), cfg.improvise.models, cfg.improvise.timeoutMs)
+      const access = registry ? modelAccessFrom(registry) : undefined;
+      const improviser = access
+        ? createImproviser(access, cfg.improvise.models, cfg.improvise.timeoutMs)
         : undefined;
+      const modelFixer = access ? createModelFixer(access, cfg.improvise.models) : undefined;
+      const policy = loadPolicy(appDir(cfg.root, p.app.slug));
       if (needsModel && !improviser)
         throw new Error(
           "this storyboard has improvise steps without a fallback, but no model registry is available",
@@ -217,6 +222,9 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             maxRetriesPerScene: cfg.recording.maxRetriesPerScene,
             stepDeadlineMinMs: cfg.recording.stepDeadlineMinSec * 1000,
             maxStalls: cfg.recording.maxStalls,
+            maxInFlightFixes: cfg.recording.maxInFlightFixes,
+            policy,
+            ...(modelFixer ? { modelFixer } : {}),
             browserMemoryMb: cfg.recording.browserMemoryMb,
             onDiagnosis: (d) => {
               const facts = {

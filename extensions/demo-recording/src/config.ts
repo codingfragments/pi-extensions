@@ -56,6 +56,8 @@ export interface DemoRecConfig {
     stepDeadlineMinSec: number;
     /** Frozen browsers a take survives before it fails. */
     maxStalls: number;
+    /** Minor target/nav mismatches repaired in-flight per take before stopping and asking for discovery (0..10, 0 = off). */
+    maxInFlightFixes: number;
     /** Cap for one page's JavaScript heap in the recording browser, MB (0 = Chromium's own). */
     browserMemoryMb: number;
   };
@@ -199,6 +201,7 @@ export function defaultConfig(home: string): DemoRecConfig {
       keepFrames: false,
       stepDeadlineMinSec: 60,
       maxStalls: 3,
+      maxInFlightFixes: 3,
       browserMemoryMb: 4096,
     },
     tts: {
@@ -353,6 +356,7 @@ function applyFile(cfg: DemoRecConfig, raw: Record<string, unknown>, home: strin
     for (const [key, min, max, unit] of [
       ["stepDeadlineMinSec", 0, 3600, "seconds (0 = no deadline)"],
       ["maxStalls", 0, 10, ""],
+      ["maxInFlightFixes", 0, 10, ""],
       ["browserMemoryMb", 0, 65536, "megabytes (0 = Chromium's own limit)"],
     ] as const) {
       const v = rec[key];

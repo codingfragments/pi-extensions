@@ -31,6 +31,7 @@ import { typeHuman } from "../browser/cursor/typing.ts";
 import { installObservers } from "../browser/observers.ts";
 import { killMarker, newMarker } from "../browser/processes.ts";
 import { waitForDomQuiet } from "../browser/quiet.ts";
+import { EMPTY_POLICY, type Policy } from "../browser/safety.ts";
 import { type BrowserSession, openSession } from "../browser/session.ts";
 import { holdAt, holdPoints } from "../budget/holds.ts";
 import { CallStalledError, withDeadline } from "../discovery/watchdog.ts";
@@ -42,6 +43,15 @@ import { type DiagInfo, type DiagKind, collectDiagnostics } from "./diagnostics.
 import { EventLog, type TakeEvent } from "./events.ts";
 import type { TakeFailure } from "./failure.ts";
 import type { Improviser } from "./improvise.ts";
+import {
+  type InFlightFixRecord,
+  type ModelFixer,
+  attemptInFlightFix,
+  isFixableStepError,
+  patchSceneStep,
+  stepTargetOf,
+  withStepTarget,
+} from "./inflight-fix.ts";
 import { LayoutRecorder, captureLayout } from "./layout.ts";
 import {
   DEFAULT_DWELL,
@@ -126,6 +136,12 @@ export interface RecordOptions {
   stepDeadlineSlackMs?: number;
   /** Frozen browsers a take survives (each is diagnosed, killed and replaced; the scene is shot again) before it fails (default 3). A stall does not use up the scene's retries. */
   maxStalls?: number;
+  /** Minor target/nav mismatches repaired in-flight per take (default 3; 0 = off). */
+  maxInFlightFixes?: number;
+  /** App safety policy for gating in-flight target replacements (same-or-safer level, never blocked). */
+  policy?: Policy;
+  /** Optional fast 1-step model fallback for in-flight target repair when deterministic ARIA matching finds nothing. */
+  modelFixer?: ModelFixer;
   /** Cap for one page's JavaScript heap in MB (0 or unset = Chromium's own). */
   browserMemoryMb?: number;
   /** Told after a stall, an interrupt or a failed scene has been diagnosed. */
@@ -168,9 +184,22 @@ export interface TakeResult {
   rawVideo?: string;
   encodeMs?: number;
   durationMs: number;
+  /** Minor target/nav repairs applied during the take (item 29, R4-8); absent when none were needed. */
+  inFlightFixes?: InFlightFixRecord[];
+  /** Working copy of the storyboard with in-flight repairs applied (written as an unapproved bugfix draft by the caller). */
+  patchedStoryboard?: Storyboard;
 }
 
 class CancelledError extends Error {}
+
+/** An in-flight minor target fix succeeded and the scene is safe to re-shot cleanly (does not consume a retry). */
+class InFlightReshotError extends Error {
+  record: InFlightFixRecord;
+  constructor(record: InFlightFixRecord) {
+    super(record.reason);
+    this.record = record;
+  }
+}
 
 /** A step did not finish in the time it was allowed: the browser is frozen. Cut like a failed scene, but it does not use up the scene's retries. */
 class StepStalledError extends Error {
@@ -613,7 +642,13 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
   const attemptsFile = path.join(takeDir, "attempts.jsonl");
   const maxRetries = opts.maxRetriesPerScene ?? 2;
   const maxStalls = opts.maxStalls ?? 3;
+  const maxInFlightFixes = opts.maxInFlightFixes ?? 3;
+  const policy = opts.policy ?? EMPTY_POLICY;
   const stepDeadlineMinMs = opts.stepDeadlineMinMs ?? 60_000;
+  /** Working clone of the storyboard so in-flight repairs never mutate the caller's object. */
+  const workingStoryboard: Storyboard = structuredClone(opts.storyboard);
+  const inFlightFixes: InFlightFixRecord[] = [];
+  const triedFix = new Set<string>();
   const takeMeta: Record<string, unknown> = {
     schema: 2,
     take: takeId,
@@ -808,7 +843,7 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
 
   /** Restore the app to the start of scene k, off-camera. */
   const restoreTo = async (k: number, pos: Point, freshBrowser = false): Promise<void> => {
-    const scene = opts.storyboard.scenes[k] as Scene;
+    const scene = workingStoryboard.scenes[k] as Scene;
     if (freshBrowser || !session || !session.browser.isConnected() || session.page.isClosed()) {
       await session?.close();
       session = await openBrowser();
@@ -820,12 +855,12 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
       await page.goto(new URL(scene.deep_link, opts.baseUrl).toString(), { waitUntil: "load" });
       await settle(page);
     } else {
-      await page.goto(new URL(opts.storyboard.start_url, opts.baseUrl).toString(), {
+      await page.goto(new URL(workingStoryboard.start_url, opts.baseUrl).toString(), {
         waitUntil: "load",
       });
       await settle(page);
       cursor.fast = true;
-      for (const prev of opts.storyboard.scenes.slice(0, k)) {
+      for (const prev of workingStoryboard.scenes.slice(0, k)) {
         for (const [i, step] of prev.steps.entries()) await runner.run(c, step, prev.id, i);
       }
       await settle(page);
@@ -860,10 +895,10 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
     log.log("take-start", { data: { url: session.page.url() } });
     await sleep(LEAD_IN_MS);
 
-    for (let k = 0; k < opts.storyboard.scenes.length; k++) {
-      const scene = opts.storyboard.scenes[k] as Scene;
+    for (let k = 0; k < workingStoryboard.scenes.length; k++) {
       let attempt = 1;
       for (;;) {
+        const scene = workingStoryboard.scenes[k] as Scene;
         checkCancel();
         currentScene = scene.id;
         const scenePos = { ...cursor.pos };
@@ -928,9 +963,77 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
                   `scene ${scene.id}, step ${i + 1} (${step.do}) did not finish in ${Math.round(err.afterMs / 1000)} s: the browser is frozen (${out.verdict}); see ${out.dir}`,
                 );
               }
-              throw new Error(
-                `scene ${scene.id}, step ${i} (${step.do}): ${(err as Error).message}`,
-              );
+              // In-flight minor target repair (item 29, R4-8): at most 1 attempt per failing step, capped per take
+              const fixKey = `${scene.id}:${i}`;
+              const origTarget = stepTargetOf(step);
+              if (
+                origTarget &&
+                inFlightFixes.length < maxInFlightFixes &&
+                !triedFix.has(fixKey) &&
+                isFixableStepError(step, err)
+              ) {
+                triedFix.add(fixKey);
+                const proposed = await attemptInFlightFix({
+                  page: c.page,
+                  scene,
+                  step,
+                  policy,
+                  ...(opts.modelFixer ? { modelFixer: opts.modelFixer } : {}),
+                  ...(opts.signal ? { signal: opts.signal } : {}),
+                });
+                if (proposed) {
+                  const hazards = opts.allowUnsafeReplay
+                    ? []
+                    : replayHazards(workingStoryboard.scenes, k);
+                  const mode: InFlightFixRecord["mode"] = hazards.length ? "in-place" : "reshot";
+                  const record: InFlightFixRecord = {
+                    scene: scene.id,
+                    step: i,
+                    stepDo: step.do,
+                    kind: proposed.kind,
+                    mode,
+                    fromTarget: origTarget,
+                    toTarget: proposed.target,
+                    ...(proposed.prepClick ? { prepClick: proposed.prepClick } : {}),
+                    reason: proposed.reason,
+                    atMs: log.toTake(Date.now()),
+                  };
+                  workingStoryboard.scenes[k] = patchSceneStep(scene, i, proposed);
+                  inFlightFixes.push(record);
+                  if (mode === "reshot") throw new InFlightReshotError(record);
+                  // Replay hazard prevents clean re-shot: apply the fix in place and keep rolling
+                  log.log("inflight-fix", { scene: scene.id, step: i, data: { ...record } });
+                  if (proposed.prepClick) {
+                    await withDeadline(
+                      `scene ${scene.id} step ${i + 1} (prep click)`,
+                      allowedMs,
+                      () =>
+                        runner.run(
+                          c,
+                          { do: "click", target: proposed.prepClick as Target },
+                          scene.id,
+                          i,
+                        ),
+                      opts.signal,
+                    );
+                  }
+                  const repairedStep = withStepTarget(step, proposed.target);
+                  await withDeadline(
+                    `scene ${scene.id} step ${i + 1} (${step.do})`,
+                    allowedMs,
+                    () => runner.run(c, repairedStep, scene.id, i),
+                    opts.signal,
+                  );
+                } else {
+                  throw new Error(
+                    `scene ${scene.id}, step ${i} (${step.do}): ${(err as Error).message}`,
+                  );
+                }
+              } else {
+                throw new Error(
+                  `scene ${scene.id}, step ${i} (${step.do}): ${(err as Error).message}`,
+                );
+              }
             }
             stepRun = undefined;
             // a saved login that has expired shows as a login page: look after every step, confirm only when it does
@@ -976,10 +1079,12 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
           break;
         } catch (err) {
           if (err instanceof CancelledError) throw err;
+          const scene = workingStoryboard.scenes[k] as Scene;
           const message = (err as Error).message;
           const stalled = err instanceof StepStalledError;
+          const inFlightReshot = err instanceof InFlightReshotError;
           // a scene that failed for any other reason is written down too (the browser still answers, so this is quick)
-          if (!stalled && !(err instanceof SessionExpiredError))
+          if (!stalled && !inFlightReshot && !(err instanceof SessionExpiredError))
             await diagnose(
               "failed",
               {
@@ -1000,6 +1105,26 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
             attemptsFile,
             `${JSON.stringify({ scene: scene.id, attempt, error: message, events: dropped })}\n`,
           );
+          if (inFlightReshot) {
+            // Re-shot cleanly with the patched scene (no 10s fumble in raw video; does not consume a retry)
+            progress.restartScene(k);
+            await restoreTo(k, scenePos);
+            await startSegment(cut, {
+              scene: scene.id,
+              attempt,
+              error: `in-flight fix: ${message}`,
+            });
+            log.log("stitch", {
+              scene: scene.id,
+              data: { attempt, after: message, inFlightFix: true },
+            });
+            log.log("inflight-fix", {
+              scene: scene.id,
+              step: err.record.step,
+              data: { ...err.record },
+            });
+            continue;
+          }
           const expired = err instanceof SessionExpiredError;
           if (stalled) {
             stalls++;
@@ -1028,7 +1153,7 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
             };
             throw new Error(`${message} (after ${attempt} attempt${attempt > 1 ? "s" : ""})`);
           }
-          const hazards = opts.allowUnsafeReplay ? [] : replayHazards(opts.storyboard.scenes, k);
+          const hazards = opts.allowUnsafeReplay ? [] : replayHazards(workingStoryboard.scenes, k);
           if (hazards.length) {
             const step = failedStep(message);
             failureInfo = {
@@ -1125,6 +1250,10 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
   takeMeta.segments = segmentInfo;
   takeMeta.stalls = stalls;
   if (Object.keys(sceneTimes).length) takeMeta.sceneTimes = sceneTimes;
+  if (inFlightFixes.length) {
+    takeMeta.inFlightFixes = inFlightFixes;
+    takeMeta.baseStoryboardVersion = opts.storyboardVersion;
+  }
   if (diagnostics.length) takeMeta.diagnostics = diagnostics;
   const durationMs = segmentInfo.at(-1)?.end ?? 0;
 
@@ -1147,7 +1276,7 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
   }
   if (!frames.length) throw new Error("screencast produced no frames");
 
-  const scenes = sceneSpans(log.events, opts.storyboard);
+  const scenes = sceneSpans(log.events, workingStoryboard);
   fs.writeFileSync(path.join(takeDir, "scenes.json"), `${JSON.stringify(scenes, null, 2)}\n`);
   const stats = computeStats(
     frames.map((f) => ({ ...f, ts: f.t })),
@@ -1170,6 +1299,7 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
     segments: segmentInfo,
     capture: stats,
     durationMs,
+    ...(inFlightFixes.length ? { inFlightFixes, patchedStoryboard: workingStoryboard } : {}),
   };
   if (opts.encode !== false) {
     progress.phase = "encoding";

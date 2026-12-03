@@ -359,6 +359,49 @@ function Findings({ events }) {
   </section>`;
 }
 
+function WallTimeCard({ events }) {
+  const { data } = useApi(
+    "/api/profile",
+    events,
+    /^(discovery|take|tts|edit|design|render|director|project)\./,
+  );
+  if (!data?.project) return null;
+  const fmt = (ms) => {
+    const s = Math.max(0, Math.round(ms / 1000));
+    return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  };
+  const lt = data.recording?.latestTake;
+  return html`<details class="card ds-section" data-walltime-profile>
+    <summary><strong>Wall-time profile</strong> <span class="ds-small ds-muted">${data.pipelineMs ? `${fmt(data.pipelineMs)} measured` : "no runs yet"}</span></summary>
+    <div class="ds-stack" style="margin-block-start:var(--space-2)">
+      <p class="ds-small" data-profile-verdict>${data.verdict}</p>
+      ${
+        data.stages?.length
+          ? html`<table class="ds-table ds-small">
+              <thead><tr><th>Stage</th><th>Time</th><th>Share</th><th>Runs</th><th>Source</th></tr></thead>
+              <tbody>
+                ${data.stages.map(
+                  (s) => html`<tr key=${s.stage}>
+                    <td>${s.label}</td>
+                    <td class="mono">${fmt(s.ms)}</td>
+                    <td class="mono">${s.stage === "director" ? "overlaps" : `${s.pct} %`}</td>
+                    <td class="mono">${s.runs}${s.failed ? ` (${s.failed} fail)` : ""}</td>
+                    <td class="ds-muted">${s.source}</td>
+                  </tr>`,
+                )}
+              </tbody>
+            </table>`
+          : null
+      }
+      ${
+        lt
+          ? html`<p class="ds-small ds-muted">Parallel recording estimate (${lt.take}, ${lt.parallelSafeScenes}/${lt.scenes} parallel-safe scenes, encode ${fmt(lt.encodeMs)}): 1 worker ${fmt(lt.estimatedMs.w1)} → 2 workers ${fmt(lt.estimatedMs.w2)} → 3 workers ${fmt(lt.estimatedMs.w3)} → 4 workers ${fmt(lt.estimatedMs.w4)}.</p>`
+          : null
+      }
+    </div>
+  </details>`;
+}
+
 /** Project history (production line, brief versions, input log) or Sources & context, from one data source. */
 function Memory({ events, part }) {
   const { data, error, reload } = useApi("/api/context", events, PROJECT_EVENTS);
@@ -410,6 +453,7 @@ function Memory({ events, part }) {
     <section class="card">
       <div class="row"><h2>Production line</h2><span>${data.lineText}</span></div>
     </section>
+    <${WallTimeCard} events=${events} />
     <section class="card">
       <div class="row"><h2>Brief</h2>
         ${b?.versions?.length ? html`<select class="ds-select" aria-label="Brief version" value=${b.version ?? ""} onChange=${(e) => setVersion(Number(e.target.value))}>${b.versions.map((v) => html`<option value=${v}>v${v}</option>`).reverse()}</select>` : null}

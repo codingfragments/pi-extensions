@@ -31,6 +31,7 @@ import {
 import { formatDoctor, runDoctor } from "../doctor.ts";
 import { envNotice } from "../env-overrides.ts";
 import { allowedMessage, deniedMessage } from "../grants.ts";
+import { formatProfile, profileProject } from "../profile/report.ts";
 import { ACTIVE_ENTRY, archiveProject, deleteProject } from "../projects/manage.ts";
 import { settleGrantQuestion } from "../question-flow.ts";
 import type { Runtime } from "../runtime.ts";
@@ -40,7 +41,7 @@ import { listElevenLabsVoices, sortVoices } from "../tts/engines.ts";
 import { briefVoice } from "../tts/factory.ts";
 import { openInBrowser } from "../util/open.ts";
 import { recordInput } from "../workdir/inputs.ts";
-import { ensureProject, listProjects, openProject } from "../workdir/layout.ts";
+import { appDir, ensureProject, listProjects, openProject } from "../workdir/layout.ts";
 import { formatLine } from "../workdir/stages.ts";
 
 export { ACTIVE_ENTRY };
@@ -60,6 +61,7 @@ export const SUBCOMMANDS = [
   "config",
   "panel",
   "doctor",
+  "profile",
   "allow",
   "deny",
 ] as const;
@@ -81,6 +83,7 @@ const USAGE = [
   "/demo config [show [prefix] | set <key> <value> [--project] | unset <key> [--project]]",
   "/demo panel                                     start the side panel, open it in your browser",
   "/demo doctor                                    check prerequisites",
+  "/demo profile [<project>]                       wall-time breakdown across pipeline stages (R4-9)",
   "/demo allow [id | all]                          let the Director spend what it asked for (voice, a take)",
   "/demo deny [id | all]                           refuse what the Director asked to spend",
 ].join("\n");
@@ -674,6 +677,19 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
           case "allow":
           case "deny":
             return cmdAnswer(rt, sub, rest, ctx);
+          case "profile": {
+            const cfg = rt.getConfig();
+            const slug = rest[0] ?? rt.activeProject()?.slug;
+            if (!slug)
+              return report(
+                ctx,
+                "no active project — /demo open <project> or /demo profile <project>",
+                "warning",
+              );
+            const p = openProject(cfg.root, slug);
+            const prof = profileProject(p.dir, appDir(cfg.root, p.app.slug));
+            return report(ctx, formatProfile(prof), "info");
+          }
           case "doctor": {
             const results = await runDoctor(rt.getConfig(true), {
               files: layerFiles(process.env, os.homedir(), rt.activeProject()?.dir),

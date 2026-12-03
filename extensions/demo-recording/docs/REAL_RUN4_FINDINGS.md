@@ -39,9 +39,12 @@ R4-8 [idea, design] (**addressed by item 29**) (end of the run) Recording · **i
    Item 29 PR 1 (built): `recording.maxInFlightFixes` in Config, `src/recorder/inflight-fix.ts` (ARIA parser, deterministic matcher, safety gate, fast 1-step model fallback, scene patcher, YAML serializer), runner integration (`InFlightReshotError` clean re-shot + in-place fallback, `take.json` `inFlightFixes` & `baseStoryboardVersion`, `events.jsonl` `inflight-fix`, `TakeResult.patchedStoryboard`), wired from `src/tools/record.ts`.
    Item 29 PR 2 (built): `finalizeInFlightFixes` writes unapproved bugfix storyboard draft `v(N+1)` + `v(N+1).bugfix.json`, links `take.json` to `v(N+1)` (leaving approved `vN` untouched), tells the Director quietly, publishes `storyboard.written` + `take.inflight-fixed`, and asks `askAfterInFlightFixes` (Review bugfix storyboard / Discover again for a deeper fix / Leave it); `engineFindings` combines all fixes per take into one `bugfix` (⚒) finding; Recording tab shows a badge + warning banner linking to the bugfix storyboard and discovery; Storyboard tab shows the recording-bugfix badge + notice.
 
-R4-9 [perf, idea] (end of the run) Pipeline · **wall-time profiling** and **parallel recording sessions** (next to S6 parallel discovery). **Not acted on: stored for later (items 31 and 33).**
-   Motivation: discovery and recording feel like the biggest wall-time sinks in a full demo run, so running recording sessions in parallel (just like S6 plans for discovery lanes) may be worth doing — e.g. recording independent scenes that have `deep_link` and no cross-scene state hazards across parallel browser workers and stitching them into one take.
-   Measure first: before planning and building S6 (item 32) and parallel recording (item 33), add lightweight wall-time profiling (item 31) across every pipeline stage (discovery, storyboard, recording per scene + encode, analysis, VO/TTS, edit, annotations, render, QA) to cross-check where wall-time actually goes.
+R4-9 [perf, idea] (**item 31 built; item 33 later**) (end of the run) Pipeline · **wall-time profiling** and **parallel recording sessions** (next to S6 parallel discovery).
+   Item 31 (built): live `<project>/profile.jsonl` listener on `Runtime`'s bus (discovery, recording, analysis, TTS, edit, annotation designer, render, QA, and Director turns), merged without double-counting with retroactive on-disk artifacts (`src/profile/store.ts`, `src/profile/report.ts`), exposed via `/demo profile [project]`, `GET /api/profile`, and a collapsible **Wall-time profile** card under Project → History.
+   **Measured on real runs (validates the hypothesis):**
+   - Run 3 (`sentry`, 33m 45s total): Discovery **21m 19s (63 %)** (browser 11m 03s, think/wait 10m 16s) + Recording **7m 59s (24 %)** = **87 %** of pipeline wall-time; Render 4m 03s (12 %), QA 24s (1 %). Latest take (`take-004`): 12/15 scenes parallel-safe; 3 workers cut it from 4m 24s → ~2m 12s.
+   - Run 4 (`meticulous`, 79m 35s total): Recording **36m 47s (46 %)** + Discovery **23m 38s (30 %)** (browser 4m 14s, think/wait 19m 23s) = **76 %** of pipeline wall-time; Render 18m 04s (23 %), QA 1m 06s (1 %). Latest take (`take-004`): **18/18 scenes parallel-safe**; 3 workers cut it from **15m 45s → ~5m 52s** (~2.7× speedup).
+   Conclusion: both S6 (overlapping discovery think time across lanes) and S6b (parallel scene recording across 2–3 workers) are strongly justified by the measured numbers.
 
 ## Status after run 4 (the order of work)
 
@@ -54,5 +57,5 @@ R4-9 [perf, idea] (end of the run) Pipeline · **wall-time profiling** and **par
 | R4-4 | Annotations scrolling & navigation — one default pattern across review tabs | item 27 (built) |
 | R4-5 | Render tab is functional but confusing | item 28 (built) |
 | R4-8 | In-flight minor storyboard bugfix during recording + end-of-run warning | item 29 (built) |
-| R4-9 | Pipeline wall-time profiling (gate before S6) + parallel recording sessions | items 31 (**next**) & 33 (later) |
+| R4-9 | Pipeline wall-time profiling (gate before S6) + parallel recording sessions | item 31 (built; confirmed 76–87 % wall-time in Discovery + Recording) & item 33 (later) |
 | R4-7 | Combined manual storybook & live presenter companion (global hotkey + auto-proceed) | item 35 (later, before S8) |

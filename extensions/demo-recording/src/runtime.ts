@@ -44,6 +44,7 @@ import { stageRoutes } from "./panel/stage-routes.ts";
 import { versionRoutes } from "./panel/version-routes.ts";
 import { voiceListRoutes } from "./panel/voice-list-routes.ts";
 import { voiceRoutes } from "./panel/voice-routes.ts";
+import { appendProfile, profileEntryFromEvent } from "./profile/store.ts";
 import { ACTIVE_ENTRY } from "./projects/manage.ts";
 import { linkFixDraft } from "./qa/apply.ts";
 import { type Question, cancelAskedSince, questionText } from "./questions.ts";
@@ -177,6 +178,15 @@ export class Runtime {
       } catch {
         // linking is a convenience: it must never break the event that triggered it
       }
+    });
+    // Live wall-time profiling (item 31, R4-9): append one JSONL span per completed pipeline op.
+    this.bus.subscribe((e) => {
+      const entry = profileEntryFromEvent(e);
+      if (!entry) return;
+      const p = this.activeProject();
+      if (!p) return;
+      if (e.project && e.project !== p.slug) return;
+      appendProfile(p.dir, entry);
     });
     // Mirror progress into pi's footer status line.
     this.bus.subscribe((e) => {

@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Socratic Tutor</title>
+    <script>
+      (function () {
+        var shown = false;
+        window.__tutorUp = false;
+        try {
+          var saved = localStorage.getItem("socratic-tutor-theme");
+          document.documentElement.setAttribute("data-theme", saved === "light" ? "light" : "dark");
+        } catch (_e) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+        function showError(msg) {
+          if (shown) return;
+          shown = true;
+          var mount = function () {
+            var box = document.createElement("div");
+            box.setAttribute("role", "alert");
+            box.style.cssText =
+              "font:15px/1.5 system-ui,sans-serif;max-width:36rem;margin:2rem auto;padding:1rem 1.25rem;border:1px solid #ed8796;border-left:5px solid #ed8796;border-radius:10px;background:#24273a;color:#cad3f5";
+            var title = document.createElement("strong");
+            title.textContent = "Socratic Tutor could not start cleanly.";
+            var p = document.createElement("p");
+            p.textContent = msg;
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.textContent = "Reload";
+            btn.style.cssText =
+              "font:inherit;padding:.4rem .9rem;border-radius:6px;border:1px solid #8aadf4;background:#2c3048;color:#e4e9ff;cursor:pointer";
+            btn.addEventListener("click", function () {
+              location.reload();
+            });
+            box.append(title, p, btn);
+            document.body.prepend(box);
+          };
+          if (document.body) mount();
+          else document.addEventListener("DOMContentLoaded", mount);
+        }
+        window.addEventListener(
+          "error",
+          function (e) {
+            if (!window.__tutorUp) showError(e.message || "A sidecar script failed to load.");
+          },
+          true,
+        );
+        window.addEventListener("unhandledrejection", function (e) {
+          if (!window.__tutorUp) showError(String((e.reason && e.reason.message) || e.reason));
+        });
+      })();
+    </script>
+    <link rel="stylesheet" href="/tokens.css" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body data-active-tab="dialog" data-map-mode="concepts">
+    <canvas id="confetti-canvas" aria-hidden="true"></canvas>
+
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
+            </svg>
+          </div>
+          <div class="title-block">
+            <div class="title-row">
+              <h1 id="topic-title" class="topic-title">Socratic Tutor</h1>
+              <span id="phase-pill" class="pill pill-info" hidden>diagnostic</span>
+            </div>
+            <div class="meta-row">
+              <label class="sr-only" for="branch-select">Active branch</label>
+              <select id="branch-select" class="branch-select" aria-label="Switch branch" hidden></select>
+              <span id="connection-dot" class="conn-dot" data-state="connecting" title="Live connection status"></span>
+              <span id="connection-label" class="meta-text">Connecting...</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div id="streak-pill" class="streak-pill" hidden title="Consecutive strong answers">
+            <span aria-hidden="true">⚡</span>
+            <span id="streak-count">0</span>
+          </div>
+
+          <button
+            type="button"
+            id="mastery-ring-btn"
+            class="mastery-btn"
+            aria-label="Open skill map progress"
+            title="Overall mastery — click to view skill map"
+            hidden
+          >
+            <svg class="ring-svg" viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
+              <circle class="ring-track" cx="18" cy="18" r="15" />
+              <circle id="ring-fill" class="ring-fill" cx="18" cy="18" r="15" stroke-dasharray="94.25" stroke-dashoffset="94.25" />
+            </svg>
+            <span id="ring-label" class="ring-label">0%</span>
+          </button>
+
+          <button type="button" id="btn-sessions" class="icon-btn" aria-label="Sessions and new topic" title="Sessions / New topic">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 6h16M4 12h16M4 18h10" />
+              <path d="M18 15v6M15 18h6" />
+            </svg>
+          </button>
+
+          <button type="button" id="btn-export" class="icon-btn" aria-label="Save or export state" title="Save state / ASCII skill map" hidden>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+              <polyline points="17 21 17 13 7 13 7 21" />
+              <polyline points="7 3 7 8 15 8" />
+            </svg>
+          </button>
+
+          <button type="button" id="btn-theme" class="icon-btn" aria-label="Toggle dark or light theme" title="Toggle theme">
+            <svg id="theme-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <nav class="sidecar-tabs" role="tablist" aria-label="Sidecar views">
+        <button type="button" role="tab" class="tab-btn" data-tab="dialog" aria-selected="true">
+          Dialog <span class="tab-kbd">1</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" data-tab="mindmap" aria-selected="false">
+          Mindmap <span id="tab-map-count" class="tab-badge">0</span> <span class="tab-kbd">2</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn" data-tab="skills" aria-selected="false">
+          Skills <span id="tab-skill-count" class="tab-badge">0</span> <span class="tab-kbd">3</span>
+        </button>
+      </nav>
+
+      <main class="workspace">
+        <!-- MINDMAP + TIMELINE STUDIO PANE -->
+        <section class="pane pane-mindmap" data-pane="mindmap" aria-label="Dynamic mindmap and timeline">
+          <div class="pane-toolbar">
+            <div class="segmented" role="tablist" aria-label="Mindmap view">
+              <button type="button" role="tab" class="seg-btn" data-map-mode="concepts" aria-selected="true">
+                Concept Map
+              </button>
+              <button type="button" role="tab" class="seg-btn" data-map-mode="tree" aria-selected="false">
+                Thought Tree
+              </button>
+            </div>
+            <div class="map-controls">
+              <button type="button" id="btn-zoom-out" class="mini-btn" aria-label="Zoom out" title="Zoom out">−</button>
+              <button type="button" id="btn-zoom-fit" class="mini-btn" aria-label="Fit mindmap to view" title="Fit to view (f)">Fit</button>
+              <button type="button" id="btn-zoom-in" class="mini-btn" aria-label="Zoom in" title="Zoom in">+</button>
+              <button type="button" id="btn-reset-layout" class="mini-btn" aria-label="Reset node positions" title="Reset layout">↺</button>
+            </div>
+          </div>
+
+          <div class="map-stage" id="map-stage">
+            <svg id="mindmap-svg" class="mindmap-svg" role="img" aria-label="Interactive knowledge and thought mindmap">
+              <defs>
+                <marker id="arrow-prereq" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" class="marker-prereq" />
+                </marker>
+                <marker id="arrow-builds" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" class="marker-builds" />
+                </marker>
+                <marker id="arrow-contrast" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" class="marker-contrast" />
+                </marker>
+                <marker id="arrow-tree" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" class="marker-tree" />
+                </marker>
+              </defs>
+              <g id="mindmap-viewport">
+                <g id="mindmap-edges"></g>
+                <g id="mindmap-nodes"></g>
+              </g>
+            </svg>
+
+            <div id="map-empty" class="map-empty">
+              <p>Start a topic to grow your live concept dependency map and branching thought tree.</p>
+            </div>
+
+            <div id="map-legend" class="map-legend" aria-label="Mindmap legend"></div>
+
+            <aside id="node-inspector" class="node-inspector" aria-label="Selected node details" hidden>
+              <div class="inspector-head">
+                <span id="inspector-kind" class="pill pill-mauve">node</span>
+                <button type="button" id="inspector-close" class="mini-btn" aria-label="Close inspector">✕</button>
+              </div>
+              <h3 id="inspector-title" class="inspector-title"></h3>
+              <p id="inspector-body" class="inspector-body"></p>
+              <div id="inspector-meta" class="inspector-meta"></div>
+              <div id="inspector-actions" class="inspector-actions"></div>
+            </aside>
+          </div>
+
+          <div class="timeline-bar" aria-label="Time-travel scrubber">
+            <div class="timeline-label">
+              <span>Timeline</span>
+              <span id="timeline-hint" class="meta-text">Click any beat to peek or pivot</span>
+            </div>
+            <div id="timeline-track" class="timeline-track"></div>
+          </div>
+        </section>
+
+        <!-- DIALOG + VISUAL STAGE PANE -->
+        <section class="pane pane-dialog" data-pane="dialog" aria-label="Socratic dialog">
+          <div id="peek-banner" class="peek-banner" role="status" hidden>
+            <div class="peek-info">
+              <strong>Time-travel preview:</strong>
+              <span id="peek-title"></span>
+            </div>
+            <div class="peek-actions">
+              <button type="button" id="btn-peek-pivot" class="btn btn-accent btn-sm">Pivot from here ⎇</button>
+              <button type="button" id="btn-peek-exit" class="btn btn-ghost btn-sm">Return to present</button>
+            </div>
+          </div>
+
+          <div id="welcome-view" class="welcome-view">
+            <div class="welcome-card">
+              <div class="welcome-badge">Maieutic Learning Sidecar</div>
+              <h2>Learn by reasoning, not lecturing.</h2>
+              <p class="welcome-copy">
+                Pick a topic to launch a short diagnostic, map subskills from <strong>0 → 5</strong>, explore live diagrams and interactive demos, and fork back in time at any split-point.
+              </p>
+
+              <form id="start-form" class="start-form">
+                <label class="field-label" for="start-topic-input">What do you want to master?</label>
+                <input
+                  id="start-topic-input"
+                  class="text-input"
+                  type="text"
+                  placeholder="e.g. Raft consensus, Rust lifetimes, SQL query planning..."
+                  autocomplete="off"
+                  required
+                />
+                <div class="start-options">
+                  <div class="segmented" role="radiogroup" aria-label="Target mastery level">
+                    <button type="button" class="seg-btn" data-target-level="4" aria-pressed="true">
+                      4/5 Independent
+                    </button>
+                    <button type="button" class="seg-btn" data-target-level="5" aria-pressed="false">
+                      5/5 Teach & Edge Cases
+                    </button>
+                  </div>
+                  <button type="submit" class="btn btn-accent">Start diagnostic →</button>
+                </div>
+              </form>
+
+              <div class="starter-chips" aria-label="Example topics">
+                <button type="button" class="chip-btn" data-sample-topic="Raft consensus">Raft consensus</button>
+                <button type="button" class="chip-btn" data-sample-topic="TCP congestion control">TCP congestion control</button>
+                <button type="button" class="chip-btn" data-sample-topic="PostgreSQL B-tree & MVCC">PostgreSQL MVCC</button>
+                <button type="button" class="chip-btn" data-sample-topic="Transformer self-attention">Self-attention</button>
+              </div>
+
+              <div id="welcome-saved" class="welcome-saved" hidden>
+                <h3>Resume a saved session</h3>
+                <div id="welcome-saved-list" class="saved-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="dialog-stream" class="dialog-stream" aria-live="polite" hidden></div>
+
+          <div id="agent-indicator" class="agent-indicator" role="status" aria-live="polite" hidden>
+            <span class="pulse-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span id="agent-indicator-text">Tutor is thinking...</span>
+          </div>
+
+          <div id="composer-wrap" class="composer-wrap" hidden>
+            <div class="quick-bar" aria-label="Socratic shortcuts">
+              <button type="button" class="quick-pill" data-quick="progress" title="Ask tutor for progress check">Progress</button>
+              <button type="button" class="quick-pill" data-quick="harder" title="Increase difficulty">Harder ↑</button>
+              <button type="button" class="quick-pill" data-quick="easier" title="Step back with a smaller question">Easier ↓</button>
+              <button type="button" class="quick-pill" data-quick="review" title="Trigger spaced review on an earlier subskill">Spaced review</button>
+              <button type="button" class="quick-pill" data-quick="just_tell_me" title="Override Socratic mode for this question only">Just tell me</button>
+              <button type="button" class="quick-pill" id="btn-mark-split" title="Bookmark the current beat as a split-point">Mark split ⎇</button>
+            </div>
+            <form id="reply-form" class="reply-form">
+              <label class="sr-only" for="reply-input">Your answer</label>
+              <textarea
+                id="reply-input"
+                class="reply-input"
+                rows="2"
+                placeholder="Reason it out... (Cmd/Ctrl+Enter to send)"
+              ></textarea>
+              <button type="submit" id="btn-send" class="btn btn-accent send-btn" aria-label="Send answer">
+                Send
+              </button>
+            </form>
+          </div>
+        </section>
+
+        <!-- SKILLS & BRANCHES PANE (tabbed when narrow, collapsible drawer/toggle on wide) -->
+        <section class="pane pane-skills" data-pane="skills" aria-label="Skill map and branches">
+          <div class="skills-scroll">
+            <div class="section-head">
+              <h2>Skill Map</h2>
+              <button type="button" id="btn-copy-ascii" class="mini-btn" title="Copy ASCII skill map">Copy ASCII</button>
+            </div>
+            <div id="skill-list" class="skill-list"></div>
+
+            <div class="section-head" style="margin-top: 20px">
+              <h2>Branches</h2>
+              <span id="branch-count-label" class="meta-text">1 path</span>
+            </div>
+            <div id="branch-list" class="branch-list"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- PIVOT MODAL -->
+    <dialog id="pivot-dialog" class="modal" aria-labelledby="pivot-modal-title">
+      <form id="pivot-form" class="modal-card">
+        <div class="modal-head">
+          <h2 id="pivot-modal-title">Time-travel & Pivot ⎇</h2>
+          <button type="button" class="mini-btn modal-close" data-close-modal="pivot-dialog" aria-label="Close">✕</button>
+        </div>
+        <p id="pivot-context" class="modal-subtitle"></p>
+        <div id="pivot-snapshot-preview" class="snapshot-preview"></div>
+        <label class="field-label" for="pivot-branch-name">New branch name</label>
+        <input id="pivot-branch-name" class="text-input" type="text" placeholder="e.g. What if network partitions heal?" />
+        <label class="field-label" for="pivot-prompt">Direction or question to explore from here (optional)</label>
+        <textarea id="pivot-prompt" class="reply-input" rows="3" placeholder="e.g. Assume leader crashes mid-replication — walk me through that path instead."></textarea>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal="pivot-dialog">Cancel</button>
+          <button type="submit" class="btn btn-accent">Fork & Pivot ⎇</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- SESSIONS MODAL -->
+    <dialog id="sessions-dialog" class="modal" aria-labelledby="sessions-modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="sessions-modal-title">Tutoring Sessions</h2>
+          <button type="button" class="mini-btn modal-close" data-close-modal="sessions-dialog" aria-label="Close">✕</button>
+        </div>
+        <form id="modal-new-form" class="inline-form">
+          <label class="sr-only" for="modal-topic-input">New topic</label>
+          <input id="modal-topic-input" class="text-input" type="text" placeholder="Start a new topic..." required />
+          <button type="submit" class="btn btn-accent">Start</button>
+        </form>
+        <div id="sessions-list" class="saved-list"></div>
+        <details class="import-details">
+          <summary>Resume from saved state block</summary>
+          <form id="import-form" class="import-form">
+            <label class="sr-only" for="import-textarea">Paste SOCRATIC_TUTOR_STATE block</label>
+            <textarea id="import-textarea" class="reply-input" rows="5" placeholder="Paste your SOCRATIC_TUTOR_STATE v1 block here..."></textarea>
+            <button type="submit" class="btn btn-ghost">Import & Resume</button>
+          </form>
+        </details>
+      </div>
+    </dialog>
+
+    <!-- SAVE STATE MODAL -->
+    <dialog id="export-dialog" class="modal" aria-labelledby="export-modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="export-modal-title">Save State & Skill Map</h2>
+          <button type="button" class="mini-btn modal-close" data-close-modal="export-dialog" aria-label="Close">✕</button>
+        </div>
+        <p class="modal-subtitle">Paste this block into any new session with <code>resume from:</code> to pick up right where you left off.</p>
+        <pre id="export-state-pre" class="code-pre"></pre>
+        <div class="modal-foot">
+          <button type="button" id="btn-copy-state" class="btn btn-accent">Copy state block</button>
+          <button type="button" class="btn btn-ghost" data-close-modal="export-dialog">Done</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- EXPANDED WIDGET LIGHTBOX -->
+    <dialog id="widget-dialog" class="modal modal-wide" aria-labelledby="widget-modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="widget-modal-title">Interactive Example</h2>
+          <button type="button" class="mini-btn modal-close" data-close-modal="widget-dialog" aria-label="Close">✕</button>
+        </div>
+        <div id="widget-dialog-body" class="widget-dialog-body"></div>
+      </div>
+    </dialog>
+
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

@@ -124,6 +124,7 @@ Rule of thumb:
 |---|---|
 | [herdr-display-agent-sync](extensions/herdr-display-agent-sync/index.ts) | Syncs the pi session name (or cwd fallback) into herdr's sidebar `display_agent` label, refreshing on every agent event. |
 | [demo-recording](extensions/demo-recording/README.md) | *(in development, S4 done, S5 in progress)* Automated PoC/demo video recorder for web apps: discovery → approved storyboard → human-like recording → anchored voice-over → ElevenLabs TTS → audio-led edit → branded render, with a local review panel. Plan: [IMPLEMENTATION_PLAN.md](extensions/demo-recording/docs/IMPLEMENTATION_PLAN.md). |
+| [socratic-tutor](extensions/socratic-tutor/README.md) | Standalone web UI sidecar for Socratic tutoring: live Q&A dialog, SVG diagrams & sandboxed interactive examples, dynamic concept dependency mindmap (0–5 mastery rings), and branching train-of-thought tree with time-travel pivots. |
 
 > **gdrive-publish moved out.** The gdrive-publish CLI, pi extension and skill
 > now live in their own repo: [codingfragments/codingfragments-publish](https://github.com/codingfragments/codingfragments-publish)
@@ -136,6 +137,7 @@ Rule of thumb:
 | Skill | Description |
 |---|---|
 | [grill-me](skills/grill-me/SKILL.md) | Adversarially stress-tests a plan, design doc, PR, or code by interrogating it with tough questions before it ships. |
+| [socratic-tutor](skills/socratic-tutor/SKILL.md) | Structured Socratic tutoring to mastery: diagnostic placement, 0–5 skill map, spaced review, and final assessment. |
 
 ## License
 

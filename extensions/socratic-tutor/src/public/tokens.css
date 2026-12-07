@@ -1,0 +1,131 @@
+/*
+ * Socratic Tutor sidecar — design tokens.
+ * Catppuccin Macchiato (dark, default) and Latte (light) with WCAG 2.2 AA contrast.
+ */
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --surface-sunken: #181926;
+  --surface-page: #1e2030;
+  --surface-panel: #24273a;
+  --surface-raised: #2c3048;
+  --surface-overlay: #313550;
+  --surface-scrim: rgb(14 15 24 / 0.64);
+
+  --text-strong: #e4e9ff;
+  --text-body: #cad3f5;
+  --text-muted: #a5adcb;
+  --text-on-accent: #181926;
+
+  --border-subtle: #363a4f;
+  --border-strong: #494d64;
+  --border-control: #8087a2;
+
+  --accent: #8aadf4;
+  --accent-hover: #a3bdf7;
+  --accent-tint: #2b3a5c;
+
+  --status-ok: #a6da95;
+  --status-ok-tint: #273e38;
+  --status-warn: #eed49f;
+  --status-warn-tint: #453c30;
+  --status-err: #ed8796;
+  --status-err-tint: #4a3040;
+  --status-info: #91d7e3;
+  --status-info-tint: #263d4c;
+  --status-mauve: #c6a0f6;
+  --status-mauve-tint: #3b3256;
+  --status-peach: #f5a97f;
+  --status-peach-tint: #463532;
+
+  --branch-0: #8aadf4;
+  --branch-1: #c6a0f6;
+  --branch-2: #a6da95;
+  --branch-3: #f5a97f;
+  --branch-4: #91d7e3;
+  --branch-5: #f0c6c6;
+
+  --focus-ring: #b7bdf8;
+  --shadow-sm: 0 2px 8px rgb(0 0 0 / 0.25);
+  --shadow-md: 0 8px 24px rgb(0 0 0 / 0.36);
+  --shadow-lg: 0 18px 48px rgb(0 0 0 / 0.5);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --surface-sunken: #dce0e8;
+  --surface-page: #e6e9ef;
+  --surface-panel: #eff1f5;
+  --surface-raised: #ffffff;
+  --surface-overlay: #ffffff;
+  --surface-scrim: rgb(76 79 105 / 0.42);
+
+  --text-strong: #26293d;
+  --text-body: #4c4f69;
+  --text-muted: #5c5f77;
+  --text-on-accent: #ffffff;
+
+  --border-subtle: #ccd0da;
+  --border-strong: #9ca0b0;
+  --border-control: #7c7f93;
+
+  --accent: #1e66f5;
+  --accent-hover: #1754cc;
+  --accent-tint: #dbe7fe;
+
+  --status-ok: #2d8a39;
+  --status-ok-tint: #dcf5df;
+  --status-warn: #b56500;
+  --status-warn-tint: #fdeecd;
+  --status-err: #c91f43;
+  --status-err-tint: #fbdbe2;
+  --status-info: #0b7b8f;
+  --status-info-tint: #d8f2f7;
+  --status-mauve: #7b3fe4;
+  --status-mauve-tint: #ede3fd;
+  --status-peach: #c9520e;
+  --status-peach-tint: #fde4d4;
+
+  --branch-0: #1e66f5;
+  --branch-1: #7b3fe4;
+  --branch-2: #2d8a39;
+  --branch-3: #c9520e;
+  --branch-4: #0b7b8f;
+  --branch-5: #c91f43;
+
+  --focus-ring: #1e66f5;
+  --shadow-sm: 0 2px 8px rgb(38 41 61 / 0.08);
+  --shadow-md: 0 8px 24px rgb(38 41 61 / 0.14);
+  --shadow-lg: 0 18px 48px rgb(38 41 61 / 0.22);
+}
+
+:root {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-med: 240ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 1ms;
+    --dur-med: 1ms;
+  }
+}

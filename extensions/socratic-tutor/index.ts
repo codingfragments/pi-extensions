@@ -187,8 +187,8 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      const url = await rt.ensureServer({ open: true });
       rt.startSessionFromUi(topic, targetLevel);
+      const url = await rt.ensureServer({ open: true });
       ctx.ui.notify(
         `Started Socratic Tutor on "${topic}" (target ${targetLevel}/5) — ${url}`,
         "info",

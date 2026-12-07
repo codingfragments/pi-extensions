@@ -18,11 +18,14 @@ import {
   addLearnerReply,
   addTutorTurn,
   attachArtifact,
+  clampLevel,
   createSession,
   exportSaveState,
   parseSaveState,
   pivotFromNode,
   renderAsciiSkillMap,
+  slugify,
+  snapshotConcepts,
   switchBranch,
   toggleSplitPoint,
   updateSkillMap,
@@ -176,6 +179,42 @@ export class TutorRuntime {
   }
 
   startSession(input: CreateSessionInput): TutorSession {
+    const existing = this.getActiveSession();
+    const existingRoot = existing?.nodes[existing.rootNodeId];
+    const isEmptyShell =
+      existing !== null &&
+      existing.concepts.length === 0 &&
+      Object.keys(existing.nodes).length === 1 &&
+      existingRoot !== undefined &&
+      existingRoot.messages.length === 0 &&
+      existingRoot.artifacts.length === 0;
+
+    if (isEmptyShell && existing && existingRoot) {
+      const now = new Date().toISOString();
+      existing.topic = input.topic.trim();
+      existing.targetLevel = input.targetLevel ?? existing.targetLevel;
+      existing.concepts = (input.concepts ?? []).map((c, idx) => ({
+        id: c.id?.trim() || slugify(c.title) || `c-${idx + 1}`,
+        title: c.title.trim(),
+        parentId: c.parentId,
+        level: clampLevel(c.level ?? 0),
+        status: c.status ?? "unseen",
+        evidenceCount: 0,
+        unpromptedRecallPassed: false,
+        notes: c.notes,
+        misconceptions: [],
+      }));
+      existing.dependencies = (input.dependencies ?? []).map((d) => ({ ...d }));
+      existingRoot.title = existing.topic;
+      existingRoot.summary =
+        input.openingSummary?.trim() || `Started Socratic session on ${existing.topic}.`;
+      existingRoot.skillSnapshot = snapshotConcepts(existing.concepts);
+      existing.updatedAt = now;
+      this.store.save(existing);
+      this.broadcastState();
+      return existing;
+    }
+
     const session = createSession(input);
     this.store.save(session);
     this.activeSessionId = session.id;

@@ -72,6 +72,22 @@ describe("socratic-tutor sidecar server", () => {
     assert.equal(bad.status, 404);
   });
 
+  it("hydrates an untouched empty shell session in place without creating duplicates", () => {
+    const shell = runtime.startSessionFromUi("justin buildfiles", 4);
+    const countBefore = runtime.listSessions().length;
+    const hydrated = runtime.startSession({
+      topic: "just & justfile",
+      targetLevel: 4,
+      concepts: [{ id: "recipes", title: "Recipes" }],
+      dependencies: [],
+    });
+    assert.equal(hydrated.id, shell.id);
+    assert.equal(hydrated.topic, "just & justfile");
+    assert.equal(hydrated.concepts.length, 1);
+    assert.equal(runtime.listSessions().length, countBefore);
+    runtime.deleteSession(shell.id);
+  });
+
   it("handles full tutoring dialog, visuals, time-travel pivots, and SSE streaming", async () => {
     // Open an SSE stream and capture events.
     const sseEvents: Array<{ type: string }> = [];

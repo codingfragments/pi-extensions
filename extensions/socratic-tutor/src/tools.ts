@@ -12,6 +12,77 @@ import type {
   TutorPhase,
 } from "./types.ts";
 
+const ARTIFACT_FIELDS = {
+  type: Type.Optional(StringEnum(["svg", "widget", "code", "comparison"])),
+  title: Type.Optional(Type.String({ description: "Artifact card title" })),
+  caption: Type.Optional(Type.String()),
+  svg: Type.Optional(Type.String()),
+  html: Type.Optional(Type.String()),
+  height: Type.Optional(Type.Number()),
+  language: Type.Optional(Type.String()),
+  code: Type.Optional(Type.String()),
+  expectedOutput: Type.Optional(Type.String()),
+  revealPrompt: Type.Optional(Type.String()),
+  leftLabel: Type.Optional(Type.String()),
+  rightLabel: Type.Optional(Type.String()),
+  rows: Type.Optional(
+    Type.Array(Type.Object({ aspect: Type.String(), left: Type.String(), right: Type.String() })),
+  ),
+};
+
+function artifactFromParams(params: {
+  type?: string;
+  title?: string;
+  caption?: string;
+  svg?: string;
+  html?: string;
+  height?: number;
+  language?: string;
+  code?: string;
+  expectedOutput?: string;
+  revealPrompt?: string;
+  leftLabel?: string;
+  rightLabel?: string;
+  rows?: Array<{ aspect: string; left: string; right: string }>;
+}): ArtifactInput | null {
+  if (!params.type || !params.title?.trim()) return null;
+  const base = { title: params.title, caption: params.caption };
+  if (params.type === "svg") {
+    return params.svg?.trim() ? { ...base, type: "svg", svg: params.svg } : null;
+  }
+  if (params.type === "widget") {
+    return params.html?.trim()
+      ? {
+          ...base,
+          type: "widget",
+          html: params.html,
+          height: params.height ? Math.max(140, Math.min(520, Math.round(params.height))) : 260,
+        }
+      : null;
+  }
+  if (params.type === "code") {
+    return params.code?.trim()
+      ? {
+          ...base,
+          type: "code",
+          language: params.language?.trim() || "text",
+          code: params.code,
+          expectedOutput: params.expectedOutput,
+          revealPrompt: params.revealPrompt,
+        }
+      : null;
+  }
+  return params.rows?.length
+    ? {
+        ...base,
+        type: "comparison",
+        leftLabel: params.leftLabel?.trim() || "Intuition",
+        rightLabel: params.rightLabel?.trim() || "Reality",
+        rows: params.rows,
+      }
+    : null;
+}
+
 const CONCEPT_STATUS_ENUM = StringEnum(["unseen", "diagnostic", "active", "review", "mastered"]);
 const DEP_KIND_ENUM = StringEnum(["prerequisite", "builds_on", "contrasts_with", "applies_to"]);
 const PHASE_ENUM = StringEnum(["diagnostic", "teaching", "review", "assessment", "completed"]);
@@ -209,9 +280,22 @@ export function registerTutorTools(pi: ExtensionAPI, rt: TutorRuntime): void {
       streakDelta: Type.Optional(
         Type.Number({ description: "+1 on solid learner answer, -1 to reset streak on miss" }),
       ),
+      artifact: Type.Optional(
+        Type.Object(ARTIFACT_FIELDS, {
+          description:
+            "Attach a visual to THIS beat atomically (preferred over a parallel socratic_tutor_visual call, which can race ahead of the beat)",
+        }),
+      ),
     }),
     async execute(_toolCallId, params) {
       await rt.ensureServer({ open: false });
+      const artifactInput = params.artifact ? artifactFromParams(params.artifact) : null;
+      if (params.artifact && !artifactInput) {
+        return textResult(
+          "Incomplete artifact: provide type + title, plus the payload for that type (svg / html / code / rows).",
+          { error: true },
+        );
+      }
       const node = rt.recordTutorTurn({
         kind: params.kind as ThoughtKind,
         title: params.title,
@@ -223,9 +307,10 @@ export function registerTutorTools(pi: ExtensionAPI, rt: TutorRuntime): void {
         choices: params.choices,
         phase: params.phase as TutorPhase | undefined,
         streakDelta: params.streakDelta,
+        artifact: artifactInput ?? undefined,
       });
       return textResult(
-        `Published beat ${node.id} ("${node.title}") on branch ${node.branchId}${node.isSplitPoint ? " [split-point]" : ""}.`,
+        `Published beat ${node.id} ("${node.title}") on branch ${node.branchId}${node.isSplitPoint ? " [split-point]" : ""}${artifactInput ? ` with attached ${artifactInput.type} "${artifactInput.title}"` : ""}.`,
         { nodeId: node.id, branchId: node.branchId },
       );
     },
@@ -307,13 +392,20 @@ export function registerTutorTools(pi: ExtensionAPI, rt: TutorRuntime): void {
     name: "socratic_tutor_visual",
     label: "Socratic Tutor Visual / Example",
     description:
-      "Attach a graphic or interactive example to the current thought node in the sidecar UI. Supports: 'svg' (clean inline diagram), 'widget' (self-contained HTML/CSS/JS interactive mini-demo rendered in a sandboxed iframe), 'code' (formatted example with optional predict-before-reveal output), and 'comparison' (side-by-side mental-model table).",
+      "Attach, move, or remove a graphic/interactive example on a thought node in the sidecar UI. Supports 'svg' (clean inline diagram), 'widget' (self-contained HTML/CSS/JS mini-demo in a sandboxed iframe), 'code' (formatted example with optional predict-before-reveal output), and 'comparison' (side-by-side mental-model table). NOTE: to attach a visual to a beat you are publishing in the same reply, prefer the turn tool's own `artifact` parameter — a parallel socratic_tutor_visual call can execute before the beat exists and land on the previous node. Use action='move'/'remove' to repair placement.",
     parameters: Type.Object({
-      type: StringEnum(["svg", "widget", "code", "comparison"]),
-      title: Type.String({ description: "Short card title" }),
+      action: Type.Optional(StringEnum(["attach", "move", "remove"])),
+      artifactId: Type.Optional(
+        Type.String({ description: "Artifact id (required for move/remove)" }),
+      ),
+      type: Type.Optional(StringEnum(["svg", "widget", "code", "comparison"])),
+      title: Type.Optional(Type.String({ description: "Short card title" })),
       caption: Type.Optional(Type.String({ description: "One-line context caption" })),
       nodeId: Type.Optional(
-        Type.String({ description: "Target thought node id (defaults to active node)" }),
+        Type.String({
+          description:
+            "Target thought node id (attach: defaults to active node; move: destination node)",
+        }),
       ),
       svg: Type.Optional(
         Type.String({ description: "Complete <svg ...>...</svg> markup (for type='svg')" }),
@@ -351,53 +443,40 @@ export function registerTutorTools(pi: ExtensionAPI, rt: TutorRuntime): void {
       ),
     }),
     async execute(_toolCallId, params) {
-      let artifactInput: ArtifactInput;
-      if (params.type === "svg") {
-        if (!params.svg?.trim()) {
-          return textResult("Missing svg markup for type='svg'.", { error: true });
+      const action = params.action ?? "attach";
+
+      if (action === "move") {
+        if (!params.artifactId?.trim() || !params.nodeId?.trim()) {
+          return textResult("action='move' requires artifactId and nodeId (destination).", {
+            error: true,
+          });
         }
-        artifactInput = {
-          type: "svg",
-          title: params.title,
-          caption: params.caption,
-          svg: params.svg,
-        };
-      } else if (params.type === "widget") {
-        if (!params.html?.trim()) {
-          return textResult("Missing html snippet for type='widget'.", { error: true });
+        const moved = rt.moveArtifactById(params.artifactId.trim(), params.nodeId.trim());
+        return textResult(
+          `Moved artifact ${moved.artifactId} from ${moved.fromNodeId} to ${moved.toNodeId}.`,
+          moved,
+        );
+      }
+
+      if (action === "remove") {
+        if (!params.artifactId?.trim()) {
+          return textResult("action='remove' requires artifactId.", { error: true });
         }
-        artifactInput = {
-          type: "widget",
-          title: params.title,
-          caption: params.caption,
-          html: params.html,
-          height: params.height ? Math.max(140, Math.min(520, Math.round(params.height))) : 260,
-        };
-      } else if (params.type === "code") {
-        if (!params.code?.trim()) {
-          return textResult("Missing code for type='code'.", { error: true });
-        }
-        artifactInput = {
-          type: "code",
-          title: params.title,
-          caption: params.caption,
-          language: params.language?.trim() || "text",
-          code: params.code,
-          expectedOutput: params.expectedOutput,
-          revealPrompt: params.revealPrompt,
-        };
-      } else {
-        if (!params.rows?.length) {
-          return textResult("Missing rows for type='comparison'.", { error: true });
-        }
-        artifactInput = {
-          type: "comparison",
-          title: params.title,
-          caption: params.caption,
-          leftLabel: params.leftLabel?.trim() || "Intuition",
-          rightLabel: params.rightLabel?.trim() || "Reality",
-          rows: params.rows,
-        };
+        const removed = rt.removeArtifactById(params.artifactId.trim());
+        return removed
+          ? textResult(`Removed artifact ${params.artifactId}.`, { removed: true })
+          : textResult(`Unknown artifact: ${params.artifactId}`, { error: true });
+      }
+
+      if (!params.type) {
+        return textResult("Missing type for action='attach'.", { error: true });
+      }
+      const artifactInput = artifactFromParams({ ...params, type: params.type });
+      if (!artifactInput) {
+        return textResult(
+          `Incomplete ${params.type} artifact: provide title plus the payload for that type (svg / html / code / rows).`,
+          { error: true },
+        );
       }
 
       const added = rt.recordVisual(artifactInput, params.nodeId);

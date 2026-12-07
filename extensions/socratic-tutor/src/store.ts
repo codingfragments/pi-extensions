@@ -633,6 +633,62 @@ export function updateSkillMap(
   return celebrations;
 }
 
+export function findArtifactNode(
+  session: TutorSession,
+  artifactId: string,
+): ThoughtNode | undefined {
+  for (const node of Object.values(session.nodes)) {
+    if (node.artifacts.some((a) => a.id === artifactId)) return node;
+  }
+  return undefined;
+}
+
+function unlinkArtifactFromMessages(node: ThoughtNode, artifactId: string): void {
+  for (const msg of node.messages) {
+    if (msg.artifactIds) {
+      msg.artifactIds = msg.artifactIds.filter((id) => id !== artifactId);
+      if (msg.artifactIds.length === 0) msg.artifactIds = undefined;
+    }
+  }
+}
+
+function linkArtifactToLastTutor(node: ThoughtNode, artifactId: string): void {
+  const lastTutor = [...node.messages].reverse().find((m) => m.role === "tutor");
+  if (lastTutor) {
+    lastTutor.artifactIds = [...(lastTutor.artifactIds ?? []), artifactId];
+  }
+}
+
+export function moveArtifact(
+  session: TutorSession,
+  artifactId: string,
+  targetNodeId: string,
+): { fromNodeId: string; toNodeId: string } | null {
+  const source = findArtifactNode(session, artifactId);
+  if (!source) return null;
+  const target = session.nodes[targetNodeId];
+  if (!target) throw new Error(`Unknown target thought node: ${targetNodeId}`);
+  if (source.id === target.id) return { fromNodeId: source.id, toNodeId: target.id };
+
+  const artifact = source.artifacts.find((a) => a.id === artifactId);
+  if (!artifact) return null;
+  source.artifacts = source.artifacts.filter((a) => a.id !== artifactId);
+  unlinkArtifactFromMessages(source, artifactId);
+  target.artifacts.push(artifact);
+  linkArtifactToLastTutor(target, artifactId);
+  session.updatedAt = new Date().toISOString();
+  return { fromNodeId: source.id, toNodeId: target.id };
+}
+
+export function removeArtifact(session: TutorSession, artifactId: string): boolean {
+  const source = findArtifactNode(session, artifactId);
+  if (!source) return false;
+  source.artifacts = source.artifacts.filter((a) => a.id !== artifactId);
+  unlinkArtifactFromMessages(source, artifactId);
+  session.updatedAt = new Date().toISOString();
+  return true;
+}
+
 export function toggleSplitPoint(
   session: TutorSession,
   nodeId: string,

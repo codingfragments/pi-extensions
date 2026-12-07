@@ -11,9 +11,11 @@ import {
   createSession,
   exportSaveState,
   getLineage,
+  moveArtifact,
   overallPercent,
   parseSaveState,
   pivotFromNode,
+  removeArtifact,
   renderAsciiSkillMap,
   switchBranch,
   updateSkillMap,
@@ -148,6 +150,44 @@ describe("socratic-tutor store", () => {
     assert.equal(session.concepts[0]?.level, 4);
     assert.equal(session.concepts[1]?.level, 2);
     assert.equal(session.concepts[1]?.misconceptions.length, 1);
+  });
+
+  it("moves and removes artifacts between nodes", () => {
+    const session = createSession({
+      topic: "Pipes",
+      concepts: [{ id: "p", title: "Pipes", level: 1, status: "active" }],
+    });
+    const n1 = addTutorTurn(session, {
+      kind: "question",
+      title: "Beat one",
+      summary: "First beat",
+      prompt: "Question one?",
+    });
+    const n2 = addTutorTurn(session, {
+      kind: "question",
+      title: "Beat two",
+      summary: "Second beat",
+      prompt: "Question two?",
+    });
+    const art = attachArtifact(session, {
+      type: "svg",
+      title: "Diagram",
+      svg: "<svg></svg>",
+    });
+
+    // Landed on the active node (n2); move it back to n1.
+    assert.equal(session.nodes[n2.id]?.artifacts.length, 1);
+    const moved = moveArtifact(session, art.id, n1.id);
+    assert.equal(moved?.fromNodeId, n2.id);
+    assert.equal(moved?.toNodeId, n1.id);
+    assert.equal(session.nodes[n1.id]?.artifacts.length, 1);
+    assert.equal(session.nodes[n2.id]?.artifacts.length, 0);
+    assert.ok(session.nodes[n1.id]?.messages.some((m) => m.artifactIds?.includes(art.id)));
+    assert.ok(!session.nodes[n2.id]?.messages.some((m) => m.artifactIds?.includes(art.id)));
+
+    assert.equal(removeArtifact(session, art.id), true);
+    assert.equal(session.nodes[n1.id]?.artifacts.length, 0);
+    assert.equal(removeArtifact(session, art.id), false);
   });
 
   it("round-trips save state export and parse", () => {

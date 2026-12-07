@@ -21,8 +21,11 @@ import {
   clampLevel,
   createSession,
   exportSaveState,
+  findArtifactNode,
+  moveArtifact,
   parseSaveState,
   pivotFromNode,
+  removeArtifact,
   renderAsciiSkillMap,
   slugify,
   snapshotConcepts,
@@ -299,6 +302,31 @@ export class TutorRuntime {
     this.store.save(session);
     this.broadcastState();
     return added;
+  }
+
+  moveArtifactById(
+    artifactId: string,
+    targetNodeId: string,
+  ): { artifactId: string; fromNodeId: string; toNodeId: string } {
+    const session = this.requireActive();
+    if (!findArtifactNode(session, artifactId)) {
+      throw new Error(`Unknown artifact: ${artifactId}`);
+    }
+    const moved = moveArtifact(session, artifactId, targetNodeId);
+    if (!moved) throw new Error(`Could not move artifact ${artifactId}`);
+    this.store.save(session);
+    this.broadcastState();
+    return { artifactId, ...moved };
+  }
+
+  removeArtifactById(artifactId: string): boolean {
+    const session = this.requireActive();
+    const removed = removeArtifact(session, artifactId);
+    if (removed) {
+      this.store.save(session);
+      this.broadcastState();
+    }
+    return removed;
   }
 
   applyMapUpdate(input: UpdateSkillMapInput): CelebrationEvent[] {

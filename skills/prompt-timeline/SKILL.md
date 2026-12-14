@@ -1,6 +1,6 @@
 ---
 name: prompt-timeline
-description: Generates a self-contained, interactive HTML prompt timeline and verbatim Markdown archive from local Pi session history and git PRs — compressing raw turns into coherent conversations with starting prompts, ask_user_question decisions, threaded follow-ups/nudges, split-axis cadence chart, and an optional Plan & Open Ideas tab. Use when the user asks for a prompt timeline, build chronicle, session archive, or to update an existing project timeline.
+description: Generates a self-contained, interactive HTML prompt timeline and verbatim Markdown archive from local Pi session history and git PRs — or posts/updates an expanded, zero-hosting Prompt Timeline comment directly on GitHub PRs (updated in place on each push). Compresses raw turns into coherent conversations with starting prompts, ask_user_question decisions, threaded follow-ups/nudges, split-axis cadence chart, and an optional Plan & Open Ideas tab. Use when the user asks for a prompt timeline, build chronicle, session archive, PR prompt comment, or to update an existing project/PR timeline.
 metadata:
   category: documentation
   preferred_model: glm-5.3
@@ -11,7 +11,10 @@ metadata:
 
 # Prompt Timeline
 
-Turn a project's Pi coding-agent session logs (`~/.pi/agent/sessions/`) and git history into a polished, self-contained HTML chronicle (`index.html`) and verbatim Markdown archive (`prompts.md`), ready for local review and optional hosting/updates.
+Turn a project's Pi coding-agent session logs (`~/.pi/agent/sessions/`) and git history into either:
+
+1. **Full Project Chronicle** — a self-contained interactive HTML page (`index.html`) + verbatim Markdown archive (`prompts.md`), ready for local review and optional hosting/updates.
+2. **PR Comment Mode (zero external hosting)** — a compact GitHub-Flavored Markdown comment posted directly on a PR with **expanded-by-default** `ask_user_question` decisions and follow-ups (`<details open>`), automatically **updated in place** whenever additional commits are pushed to the PR.
 
 ## Model selection, parallelism & user overrides
 
@@ -47,7 +50,7 @@ The bundled Python scripts (`scripts/discover.py` and `scripts/build.py`) do all
    - Always build locally and let the user inspect `dist/index.html` before uploading anywhere.
    - Only publish when the user explicitly asks. If the user names an uploader or has an upload skill installed (for example, `chonk-upload`, GitHub Pages, or a custom publish command), invoke it after the hygiene check passes, track the published URL/target in `manifest.json`, and use in-place updates (e.g. `--overwrite`) on subsequent publishes when requested.
 
-## Workflow
+## Mode 1 — Full Project Timeline (HTML + Markdown)
 
 Resolve script paths relative to this skill's directory (the parent of `SKILL.md`).
 
@@ -103,3 +106,55 @@ Open `dist/index.html` locally (on macOS: `open <workspace>/dist/index.html`) an
   1. Re-run `discover.py` to see if new sessions or prompts appeared after the last build.
   2. Append any new session files to `config.json` (any prompts beyond the last curated `startIdx` are auto-grouped into conversations by `build.py`, or optionally add curated titles for the new conversations).
   3. Re-run `build.py`, preview locally, and re-publish only if asked.
+
+---
+
+## Mode 2 — PR Comment Mode (zero external hosting, auto-updated on pushes)
+
+Use `scripts/pr_comment.py` to attach a short, self-contained Prompt Timeline directly to a GitHub PR as a single living comment — no external hosting needed.
+
+- **What it includes:** every conversation from local Pi sessions overlapping the PR's branch creation, touched files, and commits (across multiple pushes and even multiple sessions), with starting prompt, **`<details open>` Decisions table (`ask_user_question`)**, and **`<details open>` Follow-ups / answers / nudges** expanded by default.
+- **How updates work:** the comment embeds `<!-- prompt-timeline:pr-comment -->`. Running `--post` after additional pushes locates that marker and **edits the existing comment in place** via `PATCH` instead of creating duplicate comments.
+- **Public-repo safety:** runs the secret/token hygiene check (blocks `--post` on hits) and redacts `/Users/<name>/` → `~/` by default (`--no-redact-paths` to disable).
+
+### Normal use (manual or on-demand)
+
+```fish
+# 1. Dry-run preview for the current branch (prints Markdown + hygiene summary, posts nothing)
+python3 <skill-dir>/scripts/pr_comment.py
+
+# 2. Post the comment on the current branch's open PR (or update it in place after new pushes)
+python3 <skill-dir>/scripts/pr_comment.py --post
+
+# Optional flags:
+#   --pr 191                   target a specific PR number
+#   --gh-user <account>        use a specific gh auth account without switching active login
+#   --since 2026-12-14T15:00Z  override start timestamp
+#   --block-host internal.corp warn/block if an internal hostname appears
+```
+
+### Automatic execution on every PR and PR update (harness instructions)
+
+Because Pi session logs live locally on your machine (not in GitHub Actions), automatic PR comments are wired into your coding-agent harness via `AGENTS.md` (per-repository or global `~/.pi/agent/AGENTS.md`).
+
+Drop this rule into a repository's `AGENTS.md` (or your global `AGENTS.md`) to enable it by default:
+
+```markdown
+### Prompt timeline PR comments
+
+After opening a pull request or pushing additional commits to an open PR
+(once the user has consented to the push/PR), run the `prompt-timeline`
+skill's PR comment script to create or update the PR's living Prompt Timeline
+comment in place:
+
+1. Preview and check hygiene:
+   `python3 <path-to-prompt-timeline-skill>/scripts/pr_comment.py`
+2. If the hygiene check reports 0 secrets, post or update in place:
+   `python3 <path-to-prompt-timeline-skill>/scripts/pr_comment.py --post`
+   (pass `--gh-user <account>` if the active `gh` login differs from the repo's account).
+
+Never post if the hygiene scanner flags secrets or tokens. Re-run `--post`
+after every follow-up push so the single `<!-- prompt-timeline:pr-comment -->`
+comment stays current across all pushes and sessions.
+```
+

@@ -137,8 +137,29 @@ Rule of thumb:
 | Skill | Description |
 |---|---|
 | [grill-me](skills/grill-me/SKILL.md) | Adversarially stress-tests a plan, design doc, PR, or code by interrogating it with tough questions before it ships. |
-| [prompt-timeline](skills/prompt-timeline/SKILL.md) | Generates a self-contained HTML prompt timeline and verbatim Markdown archive from local Pi sessions and git PRs — compressing turns into conversations with `ask_user_question` decisions, threaded follow-ups, split-axis cadence chart, and an optional Plan & Open Ideas tab. |
+| [prompt-timeline](skills/prompt-timeline/SKILL.md) | Generates a self-contained HTML prompt timeline and verbatim Markdown archive from local Pi sessions and git PRs — plus a zero-hosting PR comment mode (`pr_comment.py`) that posts and updates expanded decisions & follow-ups in place on every PR push. |
 | [socratic-tutor](skills/socratic-tutor/SKILL.md) | Structured Socratic tutoring to mastery: diagnostic placement, 0–5 skill map, spaced review, and final assessment. |
+
+> **Warning — `prompt-timeline` & potential secrets.** `prompt-timeline` reads
+> verbatim user prompts and `ask_user_question` notes from local Pi session
+> logs (`~/.pi/agent/sessions/`). Prompts can inadvertently include API keys,
+> tokens, internal URLs, or private context that should never appear in a
+> public PR comment or hosted HTML report.
+>
+> **Safeguards built in:**
+> - **Private & dry-run by default:** full timelines write outside git
+>   (`~/.config/prompt-timeline/<project>/`) for local preview first;
+>   `pr_comment.py` defaults to `--dry-run` and never posts without `--post`.
+> - **Automated secret scanner:** `build.py` and `pr_comment.py` scan all
+>   prompts and Q&A notes for common API keys, GitHub PATs, Slack tokens,
+>   Bearer tokens, private key blocks, and password/secret assignments — exiting
+>   non-zero and refusing `--post` on any hit.
+> - **Path redaction & host blocking:** `pr_comment.py` rewrites
+>   `/Users/<name>/` and `/home/<name>/` to `~/` by default and supports
+>   `--block-host <pattern>` to block internal hostnames.
+> - **Review before sharing:** regex scanning is a safety net, not a guarantee
+>   — always review the local preview or `--dry-run` output before publishing
+>   or posting on a public repository.
 
 ## License
 

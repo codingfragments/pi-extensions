@@ -137,7 +137,7 @@ Rule of thumb:
 | Skill | Description |
 |---|---|
 | [grill-me](skills/grill-me/SKILL.md) | Adversarially stress-tests a plan, design doc, PR, or code by interrogating it with tough questions before it ships. |
-| [prompt-timeline](skills/prompt-timeline/SKILL.md) | Generates a self-contained HTML prompt timeline and verbatim Markdown archive from local Pi sessions and git PRs — compressing turns into conversations with `ask_user_question` decisions, threaded follow-ups, split-axis cadence chart, and an optional Plan & Open Ideas tab. |
+| [prompt-timeline](skills/prompt-timeline/SKILL.md) | Generates a self-contained HTML prompt timeline and verbatim Markdown archive from local Pi sessions and git PRs — plus a zero-hosting PR comment mode (`pr_comment.py`) that posts and updates expanded decisions & follow-ups in place on every PR push. |
 | [socratic-tutor](skills/socratic-tutor/SKILL.md) | Structured Socratic tutoring to mastery: diagnostic placement, 0–5 skill map, spaced review, and final assessment. |
 
 ## License

@@ -46,6 +46,14 @@ momentum, prior approvals, and implied consent. If in doubt: stop and ask.
 7. **Standing approvals must be explicit and scoped** ("push, PR, merge, and
    tag this release"). Absent that, pause at every gate — even mid-flow, even
    if it feels redundant.
+8. **Prompt timeline comment on every PR and PR update.** After opening a pull
+   request or pushing additional commits to an open PR (once the user has
+   consented to the push/PR), run `skills/prompt-timeline/scripts/pr_comment.py`
+   to post or update the PR's living Prompt Timeline comment in place (expanded
+   follow-ups and `ask_user_question` decisions, zero external hosting). Always
+   verify the hygiene check passes (0 secrets; local paths redacted) before
+   posting, and use `--gh-user <account>` if the active `gh` account cannot
+   access this repo.
 
 ## Extension anatomy
 

@@ -53,6 +53,8 @@ import {
   withStepTarget,
 } from "./inflight-fix.ts";
 import { LayoutRecorder, captureLayout } from "./layout.ts";
+import { recordTakeParallel } from "./parallel.ts";
+import { planRecordingSchedule } from "./partition.ts";
 import {
   DEFAULT_DWELL,
   LEAD_IN_MS,
@@ -95,6 +97,20 @@ class SessionExpiredError extends Error {
     this.step = step;
     this.reason = reason;
   }
+}
+
+export interface SharedFixBudget {
+  used: number;
+  max: number;
+}
+
+export interface ParallelTakeSummary {
+  workers: number;
+  waves: number;
+  chains: number;
+  captureWallMs: number;
+  sumWorkerMs: number;
+  speedup: number;
 }
 
 export interface RecordOptions {
@@ -153,6 +169,18 @@ export interface RecordOptions {
     verdict: string;
     message: string;
   }) => void;
+  /** Opt-in parallel browser workers for independent scenes (1..4, default 1 = serial; S6b). */
+  workers?: number;
+  /** Internal (S6b): write chain capture into an explicit directory instead of allocating a new take-NNN. */
+  overrideTakeDir?: string;
+  /** Internal (S6b): shared atomic counter capping in-flight fixes across all parallel workers. */
+  sharedFixBudget?: SharedFixBudget;
+  /** Internal (S6b): omit initial lead-in pause on non-first chains. */
+  skipLeadIn?: boolean;
+  /** Internal (S6b): omit final tail pause on non-last chains. */
+  skipTail?: boolean;
+  /** Informational notice (e.g. when headed mode automatically falls back to 1 worker). */
+  onNotice?: (message: string) => void;
   /** Test hook. */
   faultInjection?: FaultInjection;
 }
@@ -188,6 +216,8 @@ export interface TakeResult {
   inFlightFixes?: InFlightFixRecord[];
   /** Working copy of the storyboard with in-flight repairs applied (written as an unapproved bugfix draft by the caller). */
   patchedStoryboard?: Storyboard;
+  /** S6b parallel recording metrics (absent for serial 1-worker takes). */
+  parallel?: ParallelTakeSummary;
 }
 
 class CancelledError extends Error {}
@@ -634,7 +664,29 @@ interface Segment {
 }
 
 export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
-  const { file: takeDir } = createNextNumberedDir(path.join(opts.projectDir, "takes"), "take-");
+  if (!opts.overrideTakeDir && (opts.workers ?? 1) > 1) {
+    const schedule = planRecordingSchedule(opts.storyboard, opts.workers ?? 1, {
+      headed: opts.headed,
+    });
+    if (schedule.headedDowngraded) {
+      opts.onNotice?.(
+        `headed recording requested — running with 1 serial worker instead of ${schedule.requestedWorkers} parallel workers`,
+      );
+    }
+    if (schedule.canParallelize) {
+      return recordTakeParallel(opts, schedule);
+    }
+  }
+  return recordTakeSerial(opts);
+}
+
+export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult> {
+  const takeDir = opts.overrideTakeDir
+    ? (() => {
+        fs.mkdirSync(opts.overrideTakeDir, { recursive: true });
+        return opts.overrideTakeDir;
+      })()
+    : createNextNumberedDir(path.join(opts.projectDir, "takes"), "take-").file;
   const takeId = path.basename(takeDir);
   const seed = opts.seed ?? randomSeed();
   const rng = createRng(seed);
@@ -708,6 +760,7 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
       ...(opts.browserMemoryMb ? { memoryMb: opts.browserMemoryMb } : {}),
       ...(opts.headed ? { headed: true } : {}),
       ...(opts.storageState ? { storageState: opts.storageState } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
     });
     await installObservers(s.context, s.page, (e) => {
       if (!capturing) return;
@@ -893,7 +946,7 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
     await startSegment(0);
     takeMeta.t0 = segments[0]?.t0;
     log.log("take-start", { data: { url: session.page.url() } });
-    await sleep(LEAD_IN_MS);
+    if (!opts.skipLeadIn) await sleep(LEAD_IN_MS);
 
     for (let k = 0; k < workingStoryboard.scenes.length; k++) {
       let attempt = 1;
@@ -966,9 +1019,13 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
               // In-flight minor target repair (item 29, R4-8): at most 1 attempt per failing step, capped per take
               const fixKey = `${scene.id}:${i}`;
               const origTarget = stepTargetOf(step);
+              const fixBudgetRemaining = () =>
+                opts.sharedFixBudget
+                  ? opts.sharedFixBudget.used < opts.sharedFixBudget.max
+                  : inFlightFixes.length < maxInFlightFixes;
               if (
                 origTarget &&
-                inFlightFixes.length < maxInFlightFixes &&
+                fixBudgetRemaining() &&
                 !triedFix.has(fixKey) &&
                 isFixableStepError(step, err)
               ) {
@@ -981,7 +1038,8 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
                   ...(opts.modelFixer ? { modelFixer: opts.modelFixer } : {}),
                   ...(opts.signal ? { signal: opts.signal } : {}),
                 });
-                if (proposed) {
+                if (proposed && fixBudgetRemaining()) {
+                  if (opts.sharedFixBudget) opts.sharedFixBudget.used++;
                   const hazards = opts.allowUnsafeReplay
                     ? []
                     : replayHazards(workingStoryboard.scenes, k);
@@ -1214,7 +1272,7 @@ export async function recordTake(opts: RecordOptions): Promise<TakeResult> {
         }
       }
     }
-    await sleep(TAIL_MS);
+    if (!opts.skipTail) await sleep(TAIL_MS);
     await runner.flush();
     log.log("take-end");
     await endSegment();

@@ -64,6 +64,7 @@ export const STEPS = {
   "edit.finished": { class: "run-and-tell", tab: "render" },
   "edit.progress": { class: "progress" },
   "edit.started": { class: "progress" },
+  "feedback.changed": { class: "quiet" },
   "finding.marked": { class: "quiet" },
   "finding.recorded": { class: "progress" },
   "input.marked": { class: "quiet" },

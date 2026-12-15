@@ -25,8 +25,8 @@ const PRE_PASS = {
   Annotations: 102,
   "Voice over": 46,
   Config: 58,
-  // 32: two more controls on purpose: (S7) "Log in…" on the Login card, which is how a saved login starts; and "×" on the next-action band, to close a message
-  Project: 32,
+  // 33: three more controls on purpose: (S7) "Log in…" on the Login card; "×" on the next-action band; and "Feedback" in the header
+  Project: 33,
   Storyboard: 22,
   Recording: 5,
 } as const;
@@ -47,23 +47,24 @@ test(
       total("Render") <= PRE_PASS.Render / 2,
       `Render: ${total("Render")} controls (was ${PRE_PASS.Render})`,
     );
+    // +1 on purpose for the global "Feedback" button added to the header frame
     assert.ok(
-      total("Annotations") <= PRE_PASS.Annotations / 2,
+      total("Annotations") <= PRE_PASS.Annotations / 2 + 1,
       `Annotations: ${total("Annotations")} (was ${PRE_PASS.Annotations})`,
     );
     // the frame is on every screen, so the others are compared with their own controls plus the frame's, with the
-    // frame's growth (stepper, Map, band, strip) said openly in docs/ux/UX9c.md; they must not grow beyond this
+    // frame's growth (stepper, Map, band, strip, Feedback) said openly in docs/ux/UX9c.md; they must not grow beyond this
     assert.ok(total("Voice over") <= 60, `Voice over: ${total("Voice over")}`);
     assert.ok(total("Storyboard") <= 40, `Storyboard: ${total("Storyboard")}`);
     assert.ok(
       total("Project") <= PRE_PASS.Project,
       `Project (the summary): ${total("Project")} (was ${PRE_PASS.Project})`,
     );
-    // 22: two more controls on purpose: "Show the browser window while recording" on the request card, and "×" on the next-action band
-    assert.ok(total("Recording") <= 22, `Recording: ${total("Recording")}`);
+    // 23: three more controls on purpose: "Show the browser window while recording", "×" on the next-action band, and "Feedback" in the header
+    assert.ok(total("Recording") <= 23, `Recording: ${total("Recording")}`);
     assert.ok(
-      by("Render").frame >= 10 && by("Render").frame <= 16,
-      "the frame is about thirteen controls on every screen",
+      by("Render").frame >= 10 && by("Render").frame <= 17,
+      "the frame is about fourteen controls on every screen",
     );
   },
 );

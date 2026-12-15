@@ -31,6 +31,7 @@ const MIME: Record<string, string> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
   ".mp4": "video/mp4",
   ".vtt": "text/vtt; charset=utf-8",
   ".zip": "application/zip",
@@ -38,7 +39,17 @@ const MIME: Record<string, string> = {
   ".wav": "audio/wav",
   ".json": "application/json; charset=utf-8",
 };
-const MEDIA_EXT = new Set([".jpg", ".jpeg", ".png", ".mp4", ".wav", ".vtt", ".srt", ".zip"]);
+const MEDIA_EXT = new Set([
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".mp4",
+  ".wav",
+  ".vtt",
+  ".srt",
+  ".zip",
+]);
 const MAX_BODY = 64 * 1024;
 
 export type GetRoute = (query: URLSearchParams) => unknown | Promise<unknown>;
@@ -61,6 +72,8 @@ export interface PanelOptions {
   get?: Record<string, GetRoute>;
   /** POST /api/<name> routes (JSON body, Bearer token header required). */
   post?: Record<string, PostRoute>;
+  /** Optional per-route POST body size limit in bytes (default MAX_BODY = 64 KiB). */
+  postMaxBody?: Record<string, number>;
   /** Media roots: GET /media/<root>/<path> serves files below that directory. */
   media?: () => Record<string, string | undefined>;
   /** Override the token (tests). Defaults to 32 random bytes, hex. */
@@ -122,13 +135,16 @@ function bearer(req: http.IncomingMessage): string | undefined {
   return header?.startsWith("Bearer ") ? header.slice(7) : undefined;
 }
 
-function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+function readJson(
+  req: http.IncomingMessage,
+  maxBytes = MAX_BODY,
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => {
       size += c.length;
-      if (size > MAX_BODY) {
+      if (size > maxBytes) {
         reject(new Error("body too large"));
         req.destroy();
       } else chunks.push(c);
@@ -250,7 +266,7 @@ export async function startPanel(opts: PanelOptions): Promise<PanelHandle> {
         res.on("close", () => {
           if (!res.writableEnded) gone.abort();
         });
-        readJson(req)
+        readJson(req, opts.postMaxBody?.[name] ?? MAX_BODY)
           .then((body) => route(body, { signal: gone.signal }))
           .then(
             (result) => sendJson(res, 200, result ?? { ok: true }),

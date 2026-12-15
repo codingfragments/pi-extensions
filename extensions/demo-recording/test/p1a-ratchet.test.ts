@@ -53,6 +53,8 @@ const POLICY: Record<string, Record<string, Kind>> = {
   demo_rec_config: { show: "free", set: "free", unset: "free" },
   // start makes a draft render and then starts the annotation designer by itself: announced
   demo_rec_edit: { start: "announced", rerender: "free", status: "free", cancel: "free" },
+  // global embedded feedback backlog: purely local notes and triage, never spends or approves stages
+  demo_rec_feedback: { list: "free", get: "free", create: "free", update: "free", export: "free" },
   // the Director proposes how to fix what the user flagged; it cannot accept or apply
   demo_rec_qa: { context: "free", propose: "proposal", pending: "free", resolve: "free" },
   demo_rec_project: {

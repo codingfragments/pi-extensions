@@ -30,6 +30,7 @@ import {
 } from "../config-edit.ts";
 import { formatDoctor, runDoctor } from "../doctor.ts";
 import { envNotice } from "../env-overrides.ts";
+import { runFeedbackCommand } from "../feedback/cli.ts";
 import { allowedMessage, deniedMessage } from "../grants.ts";
 import { formatProfile, profileProject } from "../profile/report.ts";
 import { ACTIVE_ENTRY, archiveProject, deleteProject } from "../projects/manage.ts";
@@ -62,6 +63,7 @@ export const SUBCOMMANDS = [
   "panel",
   "doctor",
   "profile",
+  "feedback",
   "allow",
   "deny",
 ] as const;
@@ -84,6 +86,7 @@ const USAGE = [
   "/demo panel                                     start the side panel, open it in your browser",
   "/demo doctor                                    check prerequisites",
   "/demo profile [<project>]                       wall-time breakdown across pipeline stages (R4-9)",
+  "/demo feedback [list|show|add|set|export …]     collect, triage, and export contextual feedback",
   "/demo allow [id | all]                          let the Director spend what it asked for (voice, a take)",
   "/demo deny [id | all]                           refuse what the Director asked to spend",
 ].join("\n");
@@ -689,6 +692,27 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
             const p = openProject(cfg.root, slug);
             const prof = profileProject(p.dir, appDir(cfg.root, p.app.slug));
             return report(ctx, formatProfile(prof), "info");
+          }
+          case "feedback": {
+            const active = rt.activeProject();
+            const res = runFeedbackCommand(
+              rt.getConfig().root,
+              rest,
+              active ? { slug: active.slug, appName: active.app.name } : null,
+            );
+            if (res.changed) {
+              rt.bus.publish(
+                "feedback.changed",
+                {
+                  id: res.changed.id,
+                  action: res.changed.action,
+                  ...(res.changed.status ? { status: res.changed.status } : {}),
+                  message: `feedback #${res.changed.id} ${res.changed.action === "create" ? "captured" : `updated (${res.changed.status ?? "edited"})`}`,
+                },
+                res.changed.project ?? undefined,
+              );
+            }
+            return report(ctx, res.text, res.level ?? "info");
           }
           case "doctor": {
             const results = await runDoctor(rt.getConfig(true), {

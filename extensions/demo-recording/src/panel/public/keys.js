@@ -47,6 +47,18 @@ function neighbour(items, from, key) {
 }
 
 function onKeyDown(e) {
+  if (
+    !e.defaultPrevented &&
+    (e.metaKey || e.ctrlKey) &&
+    e.shiftKey &&
+    !e.altKey &&
+    e.key.toLowerCase() === "f" &&
+    !document.querySelector(".modal-backdrop")
+  ) {
+    e.preventDefault();
+    window.dispatchEvent(new Event("demo-rec-open-feedback"));
+    return;
+  }
   if (ignored(e)) return;
   if (e.key === "?") {
     e.preventDefault();

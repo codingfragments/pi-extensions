@@ -12,6 +12,7 @@ export const SCREENS = [
   "render",
   "config",
   "projects",
+  "feedback",
   "map",
 ];
 

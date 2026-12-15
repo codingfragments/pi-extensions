@@ -55,6 +55,38 @@ momentum, prior approvals, and implied consent. If in doubt: stop and ask.
    posting, and use `--gh-user <account>` if the active `gh` account cannot
    access this repo.
 
+## Feature implementation workflow (default)
+
+For every feature implementation in this repository, follow this end-to-end
+loop by default (note: rule 3 above still governs pushing/creating PRs):
+
+1. **Grill & understand fully.** Clarify ambiguous requirements, edge cases,
+   and trade-offs via `ask_user_question` before committing to a design.
+2. **Plan & get consent.** Present the concrete implementation plan (files,
+   APIs, tests, docs) and stop until the user explicitly says to proceed.
+3. **Implement.** Record the start wall-time, work on a feature branch off
+   `main`, and commit logical slices locally.
+4. **Test & verify with GPT Astra.** Run the relevant test/lint/typecheck
+   suites, then run an independent verification pass using the `reviewer`
+   subagent on `openai/gpt-6.3-astra` (checking requirements coverage, edge
+   cases, security, tests, and regressions).
+5. **Iterate or escalate.** If the verifier flags issues, return to
+   implementation, fix them, re-run tests, and re-verify until the verifier is
+   satisfied. If anything is genuinely ambiguous or requires a product call,
+   ask the user via `ask_user_question`.
+6. **Update documentation.** Once verification is happy, update relevant docs
+   (READMEs, running plans, control room / user guides) to reflect the final
+   behavior.
+7. **Draft PR & final report.** Prepare the PR title and body (waiting for
+   explicit consent before pushing/opening the PR per Git workflow rule 3) and
+   present:
+   - current branch/commit state,
+   - what was built,
+   - how to test it,
+   - what the GPT Astra verifier found and how we reacted,
+   - total wall-time of the feature and basic stats (files changed, lines
+     added/removed, tests added/passing, verification rounds).
+
 ## Extension anatomy
 
 An extension is a TypeScript (or JS) module with a default export: a factory

@@ -18,6 +18,7 @@ import { DirectorTracker } from "./director/state.ts";
 import type { DiscoverySession } from "./discovery/session.ts";
 import { voiceFit } from "./edit/pipeline.ts";
 import { type EnvOverride, envOverrides } from "./env-overrides.ts";
+import { feedbackShotsDir } from "./feedback/store.ts";
 import { GrantStore } from "./grants.ts";
 import { Jobs } from "./jobs.ts";
 import type { RegistryLike } from "./models.ts";
@@ -29,6 +30,7 @@ import { configRoutes } from "./panel/config-routes.ts";
 import { costRoutes } from "./panel/cost.ts";
 import { discoveryRoutes } from "./panel/discovery-routes.ts";
 import { draftRoutes } from "./panel/draft-routes.ts";
+import { FEEDBACK_SHOT_MAX_BODY, feedbackRoutes } from "./panel/feedback-routes.ts";
 import { fixRoutes } from "./panel/fix-routes.ts";
 import { grantRoutes } from "./panel/grant-routes.ts";
 import { graphRoutes } from "./panel/graph-routes.ts";
@@ -570,6 +572,12 @@ export class Runtime {
     const questions = questionRoutes(this);
     const projectsManage = projectManageRoutes(this);
     const loginR = loginRoutes(this);
+    const feedback = feedbackRoutes({
+      root: () => this.getConfig().root,
+      bus: this.bus,
+      activeProject: () => this.activeProject(),
+      panelUrl: () => this.panel?.url,
+    });
     const jobs = jobRoutes(this);
     const graph = graphRoutes(this);
     const drafts = draftRoutes({
@@ -595,6 +603,7 @@ export class Runtime {
         ...questions.get,
         ...projectsManage.get,
         ...loginR.get,
+        ...feedback.get,
         ...drafts.get,
         ...versions.get,
         ...brand.get,
@@ -625,6 +634,7 @@ export class Runtime {
         ...questions.post,
         ...projectsManage.post,
         ...loginR.post,
+        ...feedback.post,
       },
     };
   }
@@ -639,11 +649,15 @@ export class Runtime {
         getState: () => this.snapshot(),
         get: tables.get,
         post: tables.post,
+        postMaxBody: { "feedback-shot": FEEDBACK_SHOT_MAX_BODY },
         media: () => {
           const root = this.getConfig().root;
           const p = this.activeProject();
-          const previews = { previews: path.join(root, ".cache", "brand-previews") };
-          return p ? { app: appDir(root, p.app.slug), project: p.dir, ...previews } : previews;
+          const shared = {
+            previews: path.join(root, ".cache", "brand-previews"),
+            feedback: feedbackShotsDir(root),
+          };
+          return p ? { app: appDir(root, p.app.slug), project: p.dir, ...shared } : shared;
         },
       }).then((handle) => {
         this.panel = handle;

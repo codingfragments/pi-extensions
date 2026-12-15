@@ -300,6 +300,7 @@ your tweaks (built-in brands are read-only), **Set as default** and **Default fo
   | Keys | What |
   |---|---|
   | `?` | show the shortcut sheet |
+  | `Cmd/Ctrl+Shift+F` | capture contextual feedback from any screen (auto-captures route, project, viewport, and theme; opens `#/feedback` backlog from the modal) |
   | Tab, Shift+Tab | move between controls (a list is one stop) |
   | ↑ ↓, Home, End | move between the items of a list; Enter opens the one in focus |
   | `[`, `]`, `J`, `K` | previous / next item in Storyboard, Voice over, and Annotations (`[` / `]` also steps chapters in the recording review; never in a text field) |
@@ -330,6 +331,23 @@ your tweaks (built-in brands are read-only), **Set as default** and **Default fo
 
 - **Text zoom** to 200 % does not scroll the page sideways; reduced-motion settings are honoured; every control is at least 24 px and
   shows a focus ring (checked by an automatic audit in both themes at 900 and 1400 px).
+
+## Embedded contextual feedback (`#/feedback`)
+
+Click the **✎** icon in the header (showing the count of `new + approved` items) or press **`Cmd/Ctrl+Shift+F`** on any screen to capture
+UX ideas, bugs, polish notes, or feature requests without leaving your flow:
+
+- **Automatic screen context:** captures the exact hash route (`#/storyboard/v3/02-search`), active project & app name, pipeline phase,
+  viewport size, theme, drawer state, and whether the Director was mid-turn.
+- **Screenshots:** attach a shot via **Capture screen** (browser tab capture), **Snapshot route** (server-side Playwright render that waits
+  for screen APIs to settle), **`Cmd/Ctrl+V` clipboard paste**, or file upload / drag-and-drop. Cancelling or pressing `Esc` cleans up any
+  unsaved screenshot automatically.
+- **Backlog & triage (`#/feedback`):** stored globally across projects under `<root>/feedback/` so items survive project switching,
+  archiving, and deletion. Filter by status (`New`, `Approved`, `In Progress`, `Shipped`, `Dismissed`, `All`), kind (`Feature`, `Bug`,
+  `Polish`, `Idea`), and project; approve, start, ship, dismiss, or add resolution/PR notes; open screenshots in a lightbox; and click
+  **Copy approved for agent** for a clean Markdown prompt.
+- **React from Pi:** use `/demo feedback [list|show|add|set|export …]` in chat or the `demo_rec_feedback` agent tool so coding sessions can
+  pull approved items, inspect screenshots, and mark items `in_progress` → `shipped` with a PR note.
 
 ## Safety of the panel itself
 

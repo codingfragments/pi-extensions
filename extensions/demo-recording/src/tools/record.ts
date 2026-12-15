@@ -285,9 +285,10 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       const context = briefContext(brief);
       const latest = readStoryboard(p.dir);
       // Re-check take-request immediately before consuming the grant: if a newer /api/rerecord arrived
-      // during async discovery/login checks, do not consume its grant or clear its newer settings.
+      // (either writing newer settings or clearing an earlier override to default serial) during async
+      // discovery/login checks, do not consume its grant or overwrite its settings.
       const latestReq = readTakeRequest(p.dir, version);
-      if (latestReq && latestReq.at !== initialReq?.at) {
+      if (latestReq?.at !== initialReq?.at) {
         throw new Error(
           "a newer take request arrived while preparing to record — retry demo_rec_record to use the latest settings",
         );

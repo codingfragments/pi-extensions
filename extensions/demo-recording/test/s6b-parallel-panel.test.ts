@@ -211,6 +211,26 @@ test("S6b /api/rerecord & demo_rec_record: invalid input has zero side effects, 
       4,
       "superseded start did NOT delete the newer take-request.json",
     );
+
+    // Also test a newer default-serial /api/rerecord that CLEARS take-request.json during closeDiscovery()
+    rt.closeDiscovery = async () => {
+      await origClose();
+      clearTakeRequest(seed.dir);
+    };
+    await assert.rejects(
+      () =>
+        recordTool?.execute("3", {
+          action: "start",
+          storyboard: 1,
+          workers: 4,
+        }) as Promise<unknown>,
+      /newer take request arrived/,
+    );
+    assert.equal(
+      rt.grants.has("take", seed.slug, "storyboard:1"),
+      true,
+      "superseded start did NOT consume the replacement grant when a newer default-serial request cleared take-request.json",
+    );
   } finally {
     await rt.shutdown();
     fs.rmSync(seed.root, { recursive: true, force: true });

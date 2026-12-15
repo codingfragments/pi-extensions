@@ -1,10 +1,13 @@
 /**
  * Embedded contextual feedback loop in the browser:
- * - Header button & Cmd/Ctrl+Shift+F open the capture modal with auto-captured screen context
- * - Screenshot upload (and server Playwright snapshot) + save updates header open-count badge
- * - #/feedback backlog screen: filter by status/kind/project, triage Approve -> Start -> Shipped,
+ * - Real sequential typing in capture modal retains focus on every keystroke (Modal focus regression)
+ * - Header button & Cmd/Ctrl+Shift+F open modal with auto-captured screen context
+ * - Screenshot upload, Playwright server-side route snapshot, Escape cleanup, and in-flight cancel cleanup
+ * - Cmd/Ctrl+Enter keyboard submit + double-press deduplication
+ * - Delayed /api/state hydration and filter-switch during delayed mutation
+ * - #/feedback backlog screen: filter by status/kind/project, Approve -> Start -> Shipped / Dismiss,
  *   resolution note, screenshot lightbox, Copy Approved Markdown, delete with danger dialog
- * - Zero horizontal overflow at 1400 px and 900 px in Macchiato and Latte
+ * - Zero horizontal overflow at 1400 px and 900 px in Macchiato and Latte (including long routes)
  */
 
 import assert from "node:assert/strict";
@@ -12,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { resolveConfig } from "../src/config.ts";
+import { feedbackShotsDir, listFeedback } from "../src/feedback/store.ts";
 import { Runtime } from "../src/runtime.ts";
 import { seedPanelProject } from "./helpers/panel-seed.ts";
 
@@ -31,7 +35,7 @@ async function chromium() {
 const browserType = await chromium();
 
 test(
-  "embedded feedback: capture modal, screenshot upload, backlog triage, lightbox, and responsive layout",
+  "embedded feedback: sequential typing focus, upload, triage, filters, lightbox, and responsive long-route layout",
   { skip: !browserType && "needs Playwright Chromium", timeout: 150_000 },
   async () => {
     process.env.DEMO_REC_NO_OPEN = "1";
@@ -73,44 +77,99 @@ test(
         });
       })()`);
 
-      await page.goto(`${panel.url}#/storyboard`);
-      await page.waitForSelector("[data-act=feedback]");
+      await page.goto(
+        `${panel.url}#/storyboard/v1/01-very-long-scene-identifier-with-query-parameters-for-wrapping-check`,
+      );
+      await page.waitForFunction("window.__panelUp === true && window.__panelStateReady === true");
 
       // Open capture modal via Cmd/Ctrl+Shift+F shortcut
       await page.keyboard.press("Control+Shift+F");
       await page.waitForSelector("[data-feedback-modal]");
       const ctxText = await page.locator(".ds-fb-ctx").innerText();
-      assert.match(ctxText, /#\/storyboard/);
+      assert.match(ctxText, /#\/storyboard\/v1/);
       assert.match(ctxText, /project:keycraft/);
 
-      // Fill kind=bug, priority=high, title, notes, and attach screenshot via file input
+      // Regression (Blocker #1): sequential typing must NOT lose focus from title or notes
+      await page.locator("[data-fb-title]").click();
+      await page.keyboard.type("Scene preview flickers", { delay: 10 });
+      assert.equal(
+        await page.evaluate("document.activeElement?.hasAttribute('data-fb-title')"),
+        true,
+        "title input keeps focus while typing sequentially",
+      );
+      assert.equal(await page.locator("[data-fb-title]").inputValue(), "Scene preview flickers");
+
+      await page.locator("[data-fb-notes]").click();
+      await page.keyboard.type("Pressed ] three times.", { delay: 10 });
+      assert.equal(
+        await page.evaluate("document.activeElement?.hasAttribute('data-fb-notes')"),
+        true,
+        "notes textarea keeps focus while typing sequentially",
+      );
+      assert.equal(await page.locator("[data-fb-notes]").inputValue(), "Pressed ] three times.");
+
+      // Check capture modal has zero horizontal overflow at 900px even with a long route chip
+      await page.setViewportSize({ width: 900, height: 900 });
+      assert.equal(
+        await page.evaluate(
+          "document.documentElement.scrollWidth > document.documentElement.clientWidth",
+        ),
+        false,
+        "capture modal with long route chip does not overflow at 900px",
+      );
+      await page.setViewportSize({ width: 1400, height: 900 });
+
+      // Pick kind=bug, priority=high, attach screenshot via file input, and save
       await page.click("[data-fb-kind=bug]");
       await page.click("[data-fb-priority=high]");
-      await page.fill("[data-fb-title]", "Scene preview flickers when stepping fast");
-      await page.fill("[data-fb-notes]", "Reproduced pressing ] three times quickly.");
       await page.setInputFiles("[data-fb-file]", shotFile);
       await page.waitForSelector(".ds-fb-preview img");
-
-      // Save
       await page.click("[data-act=feedback-save]");
       await page.waitForSelector("[data-feedback-modal]", { state: "detached" });
 
-      // Header badge now shows 1 open item
+      // Header badge shows 1 open item
       await page.waitForSelector("[data-act=feedback] .ds-fb-dot");
       assert.equal(await page.locator("[data-act=feedback] .ds-fb-dot").innerText(), "1");
 
-      // Open modal via header button and jump to Backlog
+      // Create a second item (polish) via header button + Cmd/Ctrl+Enter keyboard submit (rapid double-press dedupe)
+      await page.click("[data-act=feedback]");
+      await page.waitForSelector("[data-feedback-modal]");
+      await page.click("[data-fb-kind=polish]");
+      await page.locator("[data-fb-title]").click();
+      await page.keyboard.type("Tighten footer padding");
+      await Promise.all([
+        page.keyboard.press("Control+Enter"),
+        page.keyboard.press("Control+Enter"),
+      ]);
+      await page.waitForSelector("[data-feedback-modal]", { state: "detached" });
+      assert.equal(listFeedback(seed.root).length, 2, "double Ctrl+Enter creates only one item");
+
+      // Jump to Backlog from modal
       await page.click("[data-act=feedback]");
       await page.waitForSelector("[data-act=open-feedback-backlog]");
       await page.click("[data-act=open-feedback-backlog]");
       await page.waitForSelector("[data-screen=feedback]");
 
-      // New tab shows item #1
+      // Filter by kind=bug and project=keycraft
       await page.waitForSelector("[data-fb-item='1']");
-      const card = page.locator("[data-fb-item='1']");
-      assert.match(await card.innerText(), /Scene preview flickers when stepping fast/);
-      assert.match(await card.innerText(), /project:keycraft/);
+      await page.waitForSelector("[data-fb-item='2']");
+      await page.click("[data-fb-kind-filter=bug]");
+      await page.waitForSelector("[data-fb-item='2']", { state: "detached" });
+      assert.equal(await page.locator("[data-fb-item='1']").count(), 1);
+      await page.selectOption("[data-fb-project-filter]", "keycraft");
+      assert.equal(await page.locator("[data-fb-item='1']").count(), 1);
+      await page.click("[data-fb-kind-filter=all]");
+      await page.waitForSelector("[data-fb-item='2']");
 
+      // Dismiss item #2
+      await page.locator("[data-fb-item='2'] [data-act=fb-dismiss]").click();
+      await page.waitForSelector("[data-fb-item='2']", { state: "detached" });
+      await page.click("[data-fb-status-tab=dismissed]");
+      await page.waitForSelector("[data-fb-item='2'][data-fb-status=dismissed]");
+      await page.click("[data-fb-status-tab=new]");
+      await page.waitForSelector("[data-fb-item='1']");
+
+      const card = page.locator("[data-fb-item='1']");
       // Open screenshot lightbox and close with Escape
       await card.locator("[data-act=fb-view-shot]").click();
       await page.waitForSelector(".ds-fb-lightbox img");
@@ -126,7 +185,7 @@ test(
       await page.waitForSelector(".ds-fb-res-row");
       assert.match(await card.innerText(), /Track in PR #192/);
 
-      // Triage: Approve -> switch to Approved tab -> Copy Approved for Agent
+      // Triage: Approve -> Approved tab -> Copy Approved for Agent
       await card.locator("[data-act=fb-approve]").click();
       await page.click("[data-fb-status-tab=approved]");
       await page.waitForSelector("[data-fb-item='1'][data-fb-status=approved]");
@@ -145,7 +204,7 @@ test(
       await page.click("[data-fb-status-tab=shipped]");
       await page.waitForSelector("[data-fb-item='1'][data-fb-status=shipped]");
 
-      // Check layout & zero horizontal overflow at 1400 px and 900 px in Macchiato & Latte
+      // Check backlog layout & zero horizontal overflow at 1400 px and 900 px in Macchiato & Latte
       for (const width of [1400, 900]) {
         await page.setViewportSize({ width, height: 900 });
         for (const theme of ["macchiato", "latte"]) {
@@ -162,6 +221,119 @@ test(
       await page.waitForSelector(".modal.dialog.danger");
       await page.click(".modal.dialog [data-confirm]");
       await page.waitForSelector("[data-fb-item='1']", { state: "detached" });
+
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+      await rt.shutdown();
+      fs.rmSync(seed.root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "embedded feedback regressions: Playwright snapshot + Escape cleanup, in-flight cancel cleanup, delayed state, and tab switch during delayed mutation",
+  { skip: !browserType && "needs Playwright Chromium", timeout: 150_000 },
+  async () => {
+    process.env.DEMO_REC_NO_OPEN = "1";
+    const seed = seedPanelProject();
+    const shotFile = path.join(seed.root, "sample.png");
+    fs.writeFileSync(shotFile, PNG_1X1);
+
+    const rt = new Runtime(
+      () => ({
+        ...resolveConfig({ env: { DEMO_REC_CONFIG: path.join(seed.root, "none.json") } }),
+        root: seed.root,
+        panelPort: 0,
+      }),
+      {
+        sendUserMessage: () => undefined,
+        sendMessage: () => undefined,
+        appendEntry: () => undefined,
+      } as never,
+    );
+    rt.setActiveProject(seed.slug);
+    const panel = await rt.ensurePanel();
+    const browser = await (browserType as NonNullable<typeof browserType>).launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+      const errors: string[] = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+
+      // 1. Delayed /api/state: open capture immediately while /api/state is still pending, then save
+      let delayStateOnce = true;
+      await page.route("**/api/state", async (route) => {
+        if (delayStateOnce) {
+          delayStateOnce = false;
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        await route.continue();
+      });
+
+      await page.goto(`${panel.url}#/project`);
+      await page.waitForSelector("[data-act=feedback]");
+      await page.click("[data-act=feedback]");
+      await page.waitForSelector("[data-feedback-modal]");
+      // Wait for state hydration chip to resolve to project:keycraft
+      await page.waitForFunction(
+        "document.querySelector('.ds-fb-ctx')?.textContent?.includes('project:keycraft')",
+      );
+      await page.locator("[data-fb-title]").click();
+      await page.keyboard.type("Delayed state item");
+      await page.click("[data-act=feedback-save]");
+      await page.waitForSelector("[data-feedback-modal]", { state: "detached" });
+      assert.equal(listFeedback(seed.root)[0]?.project, "keycraft");
+
+      // 2. Playwright server-side "Snapshot route" renders a real PNG preview, and Escape cleans it up on disk
+      await page.click("[data-act=feedback]");
+      await page.waitForSelector("[data-act=fb-snapshot-route]");
+      await page.click("[data-act=fb-snapshot-route]");
+      await page.waitForSelector(".ds-fb-preview img", { timeout: 25_000 });
+      const shotsDir = feedbackShotsDir(seed.root);
+      assert.equal(fs.readdirSync(shotsDir).length, 1, "snapshot created one PNG on disk");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("[data-feedback-modal]", { state: "detached" });
+      await page.waitForTimeout(150);
+      assert.equal(fs.readdirSync(shotsDir).length, 0, "Escape cleaned up unsaved snapshot file");
+
+      // 3. Cancel during an in-flight delayed screenshot upload discards the late-arriving shot
+      let delayShotOnce = true;
+      await page.route("**/api/feedback-shot", async (route) => {
+        if (delayShotOnce) {
+          delayShotOnce = false;
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        await route.continue();
+      });
+      await page.click("[data-act=feedback]");
+      await page.waitForSelector("[data-feedback-modal]");
+      await page.setInputFiles("[data-fb-file]", shotFile);
+      await page.waitForTimeout(50);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("[data-feedback-modal]", { state: "detached" });
+      // Wait past the delayed upload + subsequent discard roundtrip
+      await page.waitForTimeout(600);
+      assert.equal(
+        fs.readdirSync(shotsDir).length,
+        0,
+        "late screenshot from cancelled upload was discarded cleanly",
+      );
+
+      // 4. Filter switch during a delayed approval POST still displays the Approved item cleanly
+      let delayUpdateOnce = true;
+      await page.route("**/api/feedback-update", async (route) => {
+        if (delayUpdateOnce) {
+          delayUpdateOnce = false;
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        await route.continue();
+      });
+      await page.goto(`${panel.url}#/feedback`);
+      await page.waitForSelector("[data-fb-item='1']");
+      await page.locator("[data-fb-item='1'] [data-act=fb-approve]").click();
+      // Immediately switch to Approved before the delayed POST returns
+      await page.click("[data-fb-status-tab=approved]");
+      await page.waitForSelector("[data-fb-item='1'][data-fb-status=approved]", { timeout: 5_000 });
 
       assert.deepEqual(errors, []);
     } finally {

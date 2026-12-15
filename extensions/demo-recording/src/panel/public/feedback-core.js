@@ -50,6 +50,7 @@ export function buildScreenContext({
   drawerOpen = false,
   directorWorking = false,
 } = {}) {
+  const statePending = state === null || state === undefined;
   const proj = state?.project ?? null;
   const ctx = {
     route: route?.raw || "#/project",
@@ -57,9 +58,13 @@ export function buildScreenContext({
     ...(route?.version !== undefined ? { version: route.version } : {}),
     ...(route?.item ? { item: route.item } : {}),
     ...(route?.query && Object.keys(route.query).length ? { query: route.query } : {}),
-    project: proj?.slug ?? null,
-    appName: proj?.app?.name ?? null,
-    phase: proj?.state?.phase ?? null,
+    ...(statePending
+      ? { statePending: true }
+      : {
+          project: proj?.slug ?? null,
+          appName: proj?.app?.name ?? null,
+          phase: proj?.state?.phase ?? null,
+        }),
     theme: theme || "macchiato",
     viewport: viewport || "unknown",
     drawerOpen: Boolean(drawerOpen),
@@ -76,6 +81,7 @@ export function contextChips(itemOrCtx) {
   if (route) chips.push({ label: route, tone: "neutral" });
   const project = itemOrCtx?.project ?? ctx.project;
   if (project) chips.push({ label: `project:${project}`, tone: "accent" });
+  else if (ctx.statePending) chips.push({ label: "project:loading…", tone: "neutral" });
   if (ctx.phase) chips.push({ label: `phase:${ctx.phase}`, tone: "info" });
   if (ctx.viewport && ctx.viewport !== "unknown") {
     chips.push({ label: ctx.viewport, tone: "neutral" });

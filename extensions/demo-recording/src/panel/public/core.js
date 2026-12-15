@@ -133,6 +133,7 @@ export function useApi(path, events, re) {
   const latest = useRef(0);
   current.current = path;
   const reload = useCallback(() => {
+    if (current.current !== path) return;
     const mine = ++latest.current;
     const stale = () => current.current !== path || latest.current !== mine;
     api(path).then(
@@ -209,25 +210,47 @@ export function Modal(props) {
   return null;
 }
 
+const MODAL_FOCUSABLE =
+  'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
 function ModalBox({ title, onClose, size = "medium", actions, footer, children }) {
   const box = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   // A layout effect: this root is rendered from inside another component's effect,
   // where Preact's deferred (after-paint) effects of the new root never run.
+  // Mount-only so re-renders never steal focus from inputs inside the dialog.
   useLayoutEffect(() => {
+    const before = document.activeElement;
+    const el = box.current;
     const onKey = (e) => {
-      if (e.key !== "Escape") return;
-      // only the top-most popup closes
       const all = document.querySelectorAll(".modal-backdrop");
-      if (all[all.length - 1] === box.current?.parentElement) {
+      if (all[all.length - 1] !== el?.parentElement) return; // only the top-most popup reacts
+      if (e.key === "Escape") {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current?.();
+      } else if (e.key === "Tab" && el) {
+        const items = [...el.querySelectorAll(MODAL_FOCUSABLE)];
+        if (!items.length) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (e.shiftKey && (document.activeElement === first || document.activeElement === el)) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKey, true);
-    box.current?.focus();
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
-  return html`<div class="modal-backdrop ds-backdrop" onClick=${(e) => e.target === e.currentTarget && onClose()}>
+    if (el && !el.contains(document.activeElement)) el.focus();
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      if (before instanceof HTMLElement && before.isConnected) before.focus();
+    };
+  }, []);
+  return html`<div class="modal-backdrop ds-backdrop" onClick=${(e) => e.target === e.currentTarget && onCloseRef.current?.()}>
     <div class=${`modal ${size} ds-dialog${size === "medium" ? " ds-dialog--wide" : ""}`} role="dialog" aria-modal="true" aria-label=${title} tabindex="-1" ref=${box}>
       <header class="modal-head ds-dialog-head">
         <h2>${title}</h2>

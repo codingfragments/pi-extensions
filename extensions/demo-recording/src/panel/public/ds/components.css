@@ -1754,6 +1754,12 @@ dialog.ds-dialog::backdrop {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
+  min-inline-size: 0;
+}
+.ds-fb-chips .ds-badge {
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .ds-fb-row {
   display: flex;

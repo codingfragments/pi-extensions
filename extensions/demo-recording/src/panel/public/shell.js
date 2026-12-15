@@ -64,6 +64,7 @@ export function App() {
   const [route, go] = useHashRoute();
   const { events, status } = useBus();
   const { data: state, error: stateError } = useApi("/api/state", events, /^(?!draft\.)/);
+  window.__panelStateReady = Boolean(state);
   setModels(state?.models);
   const { data: stages } = useStages(events);
   const { data: jobData } = useApi(
@@ -220,6 +221,22 @@ export function App() {
   };
   const openFeedbackRef = useRef(openFeedback);
   openFeedbackRef.current = openFeedback;
+  // If the user opened feedback before initial /api/state resolved, hydrate project/phase as soon as state arrives.
+  useEffect(() => {
+    if (!state || !feedbackCtx?.statePending) return;
+    const proj = state.project ?? null;
+    setFeedbackCtx((prev) =>
+      prev?.statePending
+        ? {
+            ...prev,
+            statePending: false,
+            project: proj?.slug ?? null,
+            appName: proj?.app?.name ?? null,
+            phase: proj?.state?.phase ?? null,
+          }
+        : prev,
+    );
+  }, [state, feedbackCtx?.statePending]);
   useLayoutEffect(() => {
     const onShortcut = () => openFeedbackRef.current();
     window.addEventListener("demo-rec-open-feedback", onShortcut);

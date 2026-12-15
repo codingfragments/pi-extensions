@@ -8,6 +8,7 @@
 
 import { withPooledPages } from "../browser/pool.ts";
 import type { EventBus } from "../bus.ts";
+import { resolveFeedbackProjectMeta } from "../feedback/project-meta.ts";
 import {
   type FeedbackContext,
   MAX_SHOT_BYTES,
@@ -17,7 +18,7 @@ import {
   exportFeedbackMarkdown,
   feedbackCounts,
   feedbackProjects,
-  listFeedback,
+  listFeedbackPage,
   saveScreenshotBuffer,
   saveScreenshotDataUrl,
   updateFeedback,
@@ -79,8 +80,25 @@ async function capturePanelWithPlaywright(
       }, opts.theme);
       const target = `${panelUrl.replace(/#.*$/, "")}${route}`;
       await page.goto(target, { waitUntil: "domcontentloaded", timeout: 15_000 });
-      await page.waitForFunction("window.__panelUp === true", null, { timeout: 10_000 });
-      await page.waitForTimeout(350);
+      // Wait for explicit shell state readiness and main content to finish initial loading placeholders.
+      await page.waitForFunction(
+        "window.__panelUp === true && window.__panelStateReady === true",
+        null,
+        { timeout: 10_000 },
+      );
+      await page
+        .waitForFunction(
+          `(() => {
+            const main = document.querySelector("main");
+            if (!main) return false;
+            const txt = (main.textContent || "").trim();
+            return txt.length > 0 && !/^loading\\b/i.test(txt);
+          })()`,
+          null,
+          { timeout: 4_000 },
+        )
+        .catch(() => undefined);
+      await page.waitForTimeout(120);
       return await page.screenshot({ type: "png" });
     },
     { deadlineMs: 25_000 },
@@ -99,19 +117,24 @@ export function feedbackRoutes(deps: FeedbackRouteDeps): {
         const kind = q.get("kind") ?? undefined;
         const project = q.get("project") ?? undefined;
         const limitRaw = q.get("limit");
-        const limit = limitRaw ? Number(limitRaw) : undefined;
-        const items = listFeedback(root, {
+        const offsetRaw = q.get("offset");
+        const parsedLimit = limitRaw ? Number(limitRaw) : 200;
+        const parsedOffset = offsetRaw ? Number(offsetRaw) : 0;
+        const page = listFeedbackPage(root, {
           status,
           kind,
           project,
-          limit: Number.isFinite(limit) ? limit : undefined,
+          limit: Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 200,
+          offset: Number.isFinite(parsedOffset) && parsedOffset > 0 ? parsedOffset : 0,
         });
         const counts = feedbackCounts(root, { project });
         const allCounts = feedbackCounts(root);
         const projects = feedbackProjects(root);
         const active = deps.activeProject();
         return {
-          items,
+          items: page.items,
+          totalMatching: page.totalMatching,
+          hasMore: page.hasMore,
           counts,
           allCounts,
           projects,
@@ -120,10 +143,16 @@ export function feedbackRoutes(deps: FeedbackRouteDeps): {
       },
       "feedback-export": (q) => {
         const root = deps.root();
+        const limitRaw = q.get("limit");
+        const parsedLimit = limitRaw ? Number(limitRaw) : undefined;
         return exportFeedbackMarkdown(root, {
           status: q.get("status") ?? undefined,
           kind: q.get("kind") ?? undefined,
           project: q.get("project") ?? undefined,
+          limit:
+            parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
+              ? parsedLimit
+              : undefined,
         });
       },
     },
@@ -135,14 +164,21 @@ export function feedbackRoutes(deps: FeedbackRouteDeps): {
           body.context && typeof body.context === "object" && !Array.isArray(body.context)
             ? (body.context as FeedbackContext)
             : {};
+        const requestedProject = body.project === null ? null : strOpt(body.project);
+        const requestedAppName = body.appName === null ? null : strOpt(body.appName);
+        const meta = resolveFeedbackProjectMeta(
+          root,
+          requestedProject,
+          requestedAppName,
+          active ? { slug: active.slug, appName: active.app.name } : null,
+        );
         const item = createFeedback(root, {
           kind: strOpt(body.kind),
           priority: strOpt(body.priority),
           title: String(body.title ?? ""),
           notes: strOpt(body.notes),
-          project: body.project === null ? null : (strOpt(body.project) ?? active?.slug ?? null),
-          appName:
-            body.appName === null ? null : (strOpt(body.appName) ?? active?.app.name ?? null),
+          project: meta.project,
+          appName: meta.appName,
           route: strOpt(body.route),
           context,
           screenshot: body.screenshot === null ? null : strOpt(body.screenshot),
@@ -216,9 +252,6 @@ export function feedbackRoutes(deps: FeedbackRouteDeps): {
         const root = deps.root();
         const name = strOpt(body.screenshot);
         if (!name) return { ok: true, discarded: false };
-        // Never discard a screenshot that is already referenced by a saved item.
-        const inUse = listFeedback(root, { limit: 500 }).some((it) => it.screenshot === name);
-        if (inUse) return { ok: true, discarded: false };
         const discarded = discardScreenshot(root, name);
         return { ok: true, discarded };
       },

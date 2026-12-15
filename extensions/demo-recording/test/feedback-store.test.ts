@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { parseFeedbackTokens, runFeedbackCommand } from "../src/feedback/cli.ts";
+import { resolveFeedbackProjectMeta } from "../src/feedback/project-meta.ts";
 import {
   MAX_SHOT_BYTES,
   createFeedback,
@@ -14,6 +16,7 @@ import {
   feedbackProjects,
   getFeedback,
   listFeedback,
+  listFeedbackPage,
   resolveScreenshotPath,
   saveScreenshotBuffer,
   saveScreenshotDataUrl,
@@ -28,6 +31,7 @@ import {
   safeBackHash,
   shortTimestamp,
 } from "../src/panel/public/feedback-core.js";
+import { ensureProject } from "../src/workdir/layout.ts";
 
 // Valid 1x1 transparent PNG
 const PNG_1X1 = Buffer.from(
@@ -40,7 +44,7 @@ function tmpRoot(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-fb-"));
 }
 
-test("feedback store: CRUD, validation, sorting, counts, projects, and Markdown export", () => {
+test("feedback store: CRUD, validation, full 5-status + priority + timestamp + ID sort order", () => {
   const root = tmpRoot();
   try {
     assert.throws(() => createFeedback(root, { title: "   " }), /cannot be empty/);
@@ -53,111 +57,91 @@ test("feedback store: CRUD, validation, sorting, counts, projects, and Markdown 
       /Invalid priority/,
     );
 
-    const a = createFeedback(
-      root,
-      {
-        kind: "bug",
-        priority: "normal",
-        title: "Dropdown clips on narrow window",
-        notes: "Happens at 900px width.",
-        project: "meticulous",
-        appName: "Meticulous",
-        route: "#/storyboard/v2/01-intro",
-        context: { screen: "storyboard", version: 2, viewport: "900x700" },
-      },
-      new Date("2026-12-15T08:00:00Z"),
-    );
-    assert.equal(a.id, 1);
-    assert.equal(a.status, "new");
-    assert.equal(a.project, "meticulous");
+    const t1 = new Date("2026-12-15T08:00:00Z");
+    const t2 = new Date("2026-12-15T08:05:00Z");
 
-    const shot = saveScreenshotDataUrl(root, PNG_DATA_URL);
-    const b = createFeedback(
-      root,
-      {
-        kind: "feature",
-        priority: "high",
-        title: "Add keyboard shortcut to jump scenes",
-        project: "sentry",
-        appName: "Sentry",
-        route: "#/voice/v1",
-        screenshot: shot,
-      },
-      new Date("2026-12-15T08:05:00Z"),
-    );
-    assert.equal(b.id, 2);
-    assert.equal(b.screenshot, shot);
+    // Equal timestamp tie-break (ID DESC) + priority order + all 5 statuses
+    const i1 = createFeedback(root, { title: "new normal older", priority: "normal" }, t1);
+    const i2 = createFeedback(root, { title: "new normal newer A", priority: "normal" }, t2);
+    const i3 = createFeedback(root, { title: "new normal newer B", priority: "normal" }, t2);
+    const i4 = createFeedback(root, { title: "new high", priority: "high" }, t1);
+    const i5 = createFeedback(root, { title: "new low", priority: "low" }, t2);
+    const i6 = createFeedback(root, { title: "approved normal", priority: "normal" }, t1);
+    const i7 = createFeedback(root, { title: "in_progress normal", priority: "normal" }, t1);
+    const i8 = createFeedback(root, { title: "shipped high", priority: "high" }, t2);
+    const i9 = createFeedback(root, { title: "dismissed high", priority: "high" }, t2);
 
-    const c = createFeedback(
-      root,
-      {
-        kind: "polish",
-        priority: "low",
-        title: "Tighten spacing on Render header",
-        project: "meticulous",
-        route: "#/render",
-      },
-      new Date("2026-12-15T08:10:00Z"),
-    );
+    updateFeedback(root, i6.id, { status: "approved", resolutionNote: "Target next PR" });
+    updateFeedback(root, i7.id, { status: "in_progress" });
+    updateFeedback(root, i8.id, { status: "shipped" });
+    updateFeedback(root, i9.id, { status: "dismissed" });
 
-    // Approve #3 and start #1 -> sort order must be approved (#3), in_progress (#1), new (#2)
-    updateFeedback(root, c.id, { status: "approved", resolutionNote: "Target next PR" });
-    updateFeedback(root, a.id, { status: "in_progress" });
-
-    const all = listFeedback(root);
     assert.deepEqual(
-      all.map((it) => it.id),
-      [3, 1, 2],
+      listFeedback(root).map((it) => it.id),
+      [
+        i6.id, // approved
+        i7.id, // in_progress
+        i4.id, // new high
+        i3.id, // new normal newer B (same ts as i2, higher id)
+        i2.id, // new normal newer A
+        i1.id, // new normal older
+        i5.id, // new low
+        i8.id, // shipped
+        i9.id, // dismissed
+      ],
     );
-
-    // Filters
-    assert.deepEqual(
-      listFeedback(root, { status: "approved" }).map((it) => it.id),
-      [3],
-    );
-    assert.deepEqual(
-      listFeedback(root, { kind: "feature" }).map((it) => it.id),
-      [2],
-    );
-    assert.deepEqual(
-      listFeedback(root, { project: "meticulous" }).map((it) => it.id),
-      [3, 1],
-    );
-    assert.deepEqual(feedbackProjects(root), ["meticulous", "sentry"]);
 
     const counts = feedbackCounts(root);
-    assert.equal(counts.total, 3);
+    assert.equal(counts.total, 9);
     assert.equal(counts.approvedCount, 1);
     assert.equal(counts.inProgressCount, 1);
-    assert.equal(counts.newCount, 1);
-
-    const metCounts = feedbackCounts(root, { project: "meticulous" });
-    assert.equal(metCounts.total, 2);
-    assert.equal(metCounts.newCount, 0);
-
-    // Markdown export includes approved details + resolution note, and screenshot path on all export
-    const mdApproved = exportFeedbackMarkdown(root, { status: "approved" });
-    assert.equal(mdApproved.count, 1);
-    assert.match(mdApproved.markdown, /#3 \[polish · low · approved\] Tighten spacing/);
-    assert.match(mdApproved.markdown, /Target next PR/);
-
-    const mdAll = exportFeedbackMarkdown(root, { status: "all" });
-    assert.equal(mdAll.count, 3);
-    assert.match(mdAll.markdown, new RegExp(shot));
-
-    // Delete item with screenshot removes shot file
-    const shotPath = resolveScreenshotPath(root, shot);
-    assert.ok(shotPath && fs.existsSync(shotPath));
-    assert.equal(deleteFeedback(root, b.id), true);
-    assert.equal(getFeedback(root, b.id), undefined);
-    assert.equal(fs.existsSync(shotPath), false);
-    assert.equal(deleteFeedback(root, 999), false);
+    assert.equal(counts.newCount, 5);
+    assert.equal(counts.shippedCount, 1);
+    assert.equal(counts.dismissedCount, 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("feedback store: screenshot validation and path-traversal safety", () => {
+test("feedback store: filters, 201-item unbounded export, and pagination", () => {
+  const root = tmpRoot();
+  try {
+    for (let n = 1; n <= 201; n++) {
+      const it = createFeedback(root, {
+        title: `Approved item ${n}`,
+        kind: n % 2 === 0 ? "bug" : "feature",
+        project: n <= 100 ? "alpha" : "beta",
+        route: `#/storyboard/v${n}`,
+      });
+      updateFeedback(root, it.id, { status: "approved" });
+    }
+
+    assert.deepEqual(feedbackProjects(root), ["alpha", "beta"]);
+    assert.equal(feedbackCounts(root, { project: "alpha" }).approvedCount, 100);
+
+    // Export includes ALL 201 items with zero truncation
+    const exported = exportFeedbackMarkdown(root, { status: "approved" });
+    assert.equal(exported.count, 201);
+    assert.equal(exported.totalMatching, 201);
+    assert.equal(exported.truncated, false);
+    assert.match(exported.markdown, /Approved item 1\b/);
+    assert.match(exported.markdown, /Approved item 201\b/);
+
+    // Pagination slice works cleanly
+    const page1 = listFeedbackPage(root, { status: "approved", limit: 200, offset: 0 });
+    assert.equal(page1.items.length, 200);
+    assert.equal(page1.totalMatching, 201);
+    assert.equal(page1.hasMore, true);
+
+    const page2 = listFeedbackPage(root, { status: "approved", limit: 200, offset: 200 });
+    assert.equal(page2.items.length, 1);
+    assert.equal(page2.hasMore, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("feedback store: screenshot reference protection beyond 500 items, normalization, and shared shots", () => {
   const root = tmpRoot();
   try {
     assert.throws(() => saveScreenshotDataUrl(root, "not-a-data-url"), /PNG, JPEG, or WebP/);
@@ -176,17 +160,123 @@ test("feedback store: screenshot validation and path-traversal safety", () => {
       /does not exist/,
     );
 
-    const shot = saveScreenshotDataUrl(root, PNG_DATA_URL);
-    assert.equal(discardScreenshot(root, shot), true);
-    assert.equal(discardScreenshot(root, shot), false);
+    // Save a screenshot referenced by an older dismissed item beyond index 500
+    const oldShot = saveScreenshotDataUrl(root, PNG_DATA_URL);
+    const oldItem = createFeedback(
+      root,
+      { title: "Very old dismissed item", screenshot: oldShot },
+      new Date("2025-01-01T00:00:00Z"),
+    );
+    updateFeedback(root, oldItem.id, { status: "dismissed" });
+
+    // Create 505 newer items so oldItem sits beyond the 500th sorted position
+    for (let i = 0; i < 505; i++) {
+      createFeedback(root, { title: `Newer ${i}` }, new Date("2026-12-15T08:00:00Z"));
+    }
+
+    // Discard with whitespace-padded name must STILL detect reference and refuse deletion
+    assert.equal(discardScreenshot(root, `  ${oldShot}  `), false);
+    const oldShotPath = resolveScreenshotPath(root, oldShot);
+    assert.ok(oldShotPath && fs.existsSync(oldShotPath));
+
+    // Shared screenshot: deleting only one referencing item keeps the file; deleting the second removes it
+    const sharedShot = saveScreenshotDataUrl(root, PNG_DATA_URL);
+    const s1 = createFeedback(root, { title: "Shared 1", screenshot: sharedShot });
+    const s2 = createFeedback(root, { title: "Shared 2", screenshot: sharedShot });
+    const sharedPath = resolveScreenshotPath(root, sharedShot);
+    assert.ok(sharedPath && fs.existsSync(sharedPath));
+
+    assert.equal(deleteFeedback(root, s1.id), true);
+    assert.equal(fs.existsSync(sharedPath), true, "file stays while s2 still references it");
+    assert.equal(deleteFeedback(root, s2.id), true);
+    assert.equal(fs.existsSync(sharedPath), false, "file removed once no item references it");
+
+    // Unreferenced shot can be discarded once
+    const orphan = saveScreenshotDataUrl(root, PNG_DATA_URL);
+    assert.equal(discardScreenshot(root, orphan), true);
+    assert.equal(discardScreenshot(root, orphan), false);
+    assert.equal(getFeedback(root, s1.id), undefined);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("feedback CLI parser and commands", () => {
+test("feedback store: concurrent multi-process writes lose zero updates and keep unique IDs", async () => {
+  const root = tmpRoot();
+  const storeModule = path.resolve(import.meta.dirname, "..", "src", "feedback", "store.ts");
+  const script = `
+    import { createFeedback } from ${JSON.stringify(storeModule)};
+    const root = process.argv[1];
+    const worker = process.argv[2];
+    for (let i = 0; i < 15; i++) {
+      createFeedback(root, { title: worker + "-" + i, project: worker });
+    }
+  `;
+
+  const runWorker = (name: string) =>
+    new Promise<void>((resolve, reject) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script, root, name], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      child.stderr.on("data", (c) => {
+        stderr += String(c);
+      });
+      child.on("close", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`worker ${name} exited ${code}: ${stderr}`));
+      });
+    });
+
+  try {
+    await Promise.all([runWorker("worker-a"), runWorker("worker-b")]);
+    const all = listFeedback(root);
+    assert.equal(all.length, 30, "all 30 concurrent writes persisted");
+    const ids = new Set(all.map((it) => it.id));
+    assert.equal(ids.size, 30, "all 30 IDs are unique");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("feedback project metadata: explicit project override never inherits active appName", () => {
   const root = tmpRoot();
   try {
+    ensureProject(root, { project: "proj-a", appName: "App Alpha", appUrl: "https://a.example" });
+    ensureProject(root, { project: "proj-b", appName: "App Beta", appUrl: "https://b.example" });
+
+    const active = { slug: "proj-a", appName: "App Alpha" };
+    // Omitted -> uses active
+    assert.deepEqual(resolveFeedbackProjectMeta(root, undefined, undefined, active), {
+      project: "proj-a",
+      appName: "App Alpha",
+    });
+    // Explicit existing other project -> uses proj-b's own appName
+    assert.deepEqual(resolveFeedbackProjectMeta(root, "proj-b", undefined, active), {
+      project: "proj-b",
+      appName: "App Beta",
+    });
+    // Explicit unknown project -> appName is null, NEVER "App Alpha"
+    assert.deepEqual(resolveFeedbackProjectMeta(root, "unknown-proj", undefined, active), {
+      project: "unknown-proj",
+      appName: null,
+    });
+    // Explicit null -> no project
+    assert.deepEqual(resolveFeedbackProjectMeta(root, null, undefined, active), {
+      project: null,
+      appName: null,
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("feedback CLI parser and commands (including explicit project override)", () => {
+  const root = tmpRoot();
+  try {
+    ensureProject(root, { project: "demo-1", appName: "Acme", appUrl: "https://acme.example" });
+    ensureProject(root, { project: "demo-2", appName: "BetaCo", appUrl: "https://beta.example" });
+
     const parsed = parseFeedbackTokens([
       "Fix",
       "alignment",
@@ -206,11 +296,24 @@ test("feedback CLI parser and commands", () => {
 
     const addRes = runFeedbackCommand(
       root,
-      ["add", "Improve", "lightbox", "zoom", "--kind", "polish", "--notes", "Allow scroll zoom"],
+      [
+        "add",
+        "Improve",
+        "lightbox",
+        "zoom",
+        "--kind",
+        "polish",
+        "--project",
+        "demo-2",
+        "--notes",
+        "Allow scroll zoom",
+      ],
       { slug: "demo-1", appName: "Acme" },
     );
     assert.match(addRes.text, /saved feedback #1/);
-    assert.equal(addRes.changed?.id, 1);
+    const saved = getFeedback(root, 1);
+    assert.equal(saved?.project, "demo-2");
+    assert.equal(saved?.appName, "BetaCo");
 
     const setRes = runFeedbackCommand(root, ["set", "1", "approved", "--note", "Great idea"]);
     assert.match(setRes.text, /updated feedback #1 \[approved/);
@@ -230,7 +333,17 @@ test("feedback CLI parser and commands", () => {
   }
 });
 
-test("feedback-core pure UI helpers", () => {
+test("feedback-core pure UI helpers (including pending-state context)", () => {
+  const pending = buildScreenContext({
+    route: { raw: "#/project", valid: true, screen: "project", query: {} },
+    state: null,
+    theme: "macchiato",
+    viewport: "1400x900",
+  });
+  assert.equal(pending.statePending, true);
+  assert.equal("project" in pending, false);
+  assert.ok(contextChips(pending).some((c) => c.label === "project:loading…"));
+
   const ctx = buildScreenContext({
     route: {
       raw: "#/voice/v3/02-search",

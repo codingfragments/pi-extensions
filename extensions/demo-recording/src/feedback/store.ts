@@ -2,8 +2,9 @@
  * Global embedded contextual feedback backlog (modeled after Yarvis).
  *
  * Stored under `<root>/feedback/`:
- *   - `items.json`          atomic JSON store `{ nextId, items }`
- *   - `shots/shot-*.{png,jpg,webp}`  optional attached screenshots
+ *   - `items.json`                     atomic JSON store `{ nextId, items }`
+ *   - `.lock`                          cross-process advisory lock for read-modify-write
+ *   - `shots/shot-*.{png,jpg,webp}`    optional attached screenshots
  *
  * Lives at the demo-recording root (outside any single project) so feedback
  * collected across real runs survives project switching, archiving, and
@@ -91,7 +92,16 @@ export interface ListFeedbackFilter {
   status?: string;
   kind?: string;
   project?: string;
+  /** Optional page size; omit (or pass `<= 0` / `undefined`) for all matching items. */
   limit?: number;
+  /** Optional 0-based offset for pagination. */
+  offset?: number;
+}
+
+export interface FeedbackPage {
+  items: FeedbackItem[];
+  totalMatching: number;
+  hasMore: boolean;
 }
 
 interface StoreFile {
@@ -101,6 +111,9 @@ interface StoreFile {
 
 export const MAX_SHOT_BYTES = 6 * 1024 * 1024;
 const SHOT_NAME_RE = /^shot-[a-z0-9-]+\.(png|jpg|webp)$/;
+const LOCK_STALE_MS = 15_000;
+const LOCK_TIMEOUT_MS = 10_000;
+const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
 
 const STATUS_RANK: Record<FeedbackStatus, number> = {
   approved: 0,
@@ -119,6 +132,62 @@ const PRIORITY_RANK: Record<FeedbackPriority, number> = {
 export const feedbackDir = (root: string) => path.join(root, "feedback");
 export const feedbackShotsDir = (root: string) => path.join(feedbackDir(root), "shots");
 const storePath = (root: string) => path.join(feedbackDir(root), "items.json");
+const lockPath = (root: string) => path.join(feedbackDir(root), ".lock");
+
+function sleepMs(ms: number): void {
+  Atomics.wait(SLEEP_ARR, 0, 0, ms);
+}
+
+/**
+ * Serialize read-modify-write transactions across concurrent Node/Pi processes
+ * using an exclusive lock file with stale-lock recovery.
+ */
+function withStoreLock<T>(root: string, fn: () => T): T {
+  const dir = feedbackDir(root);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = lockPath(root);
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let fd: number | undefined;
+
+  while (fd === undefined) {
+    try {
+      fd = fs.openSync(file, "wx");
+      fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n`);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw err;
+      // Recover from a crashed holder if the lock file is stale.
+      try {
+        const st = fs.statSync(file);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(file);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for feedback store lock (${file})`);
+      }
+      sleepMs(10 + Math.floor(Math.random() * 15));
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      // ignore
+    }
+  }
+}
 
 function assertOneOf<T extends string>(field: string, value: string, allowed: readonly T[]): T {
   const norm = value.trim().toLowerCase();
@@ -137,7 +206,7 @@ function cleanFilter<T extends string>(
   return assertOneOf(field, norm, allowed);
 }
 
-function normalizeShotName(name: string | null | undefined): string | null {
+export function normalizeShotName(name: string | null | undefined): string | null {
   if (name === null || name === undefined) return null;
   const trimmed = String(name).trim();
   if (!trimmed) return null;
@@ -249,18 +318,29 @@ export function saveScreenshotBuffer(root: string, buf: Buffer): string {
   fs.mkdirSync(dir, { recursive: true });
   const name = `shot-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.${ext}`;
   const full = path.join(dir, name);
-  const tmp = `${full}.${process.pid}.tmp`;
+  const tmp = `${full}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, buf);
   fs.renameSync(tmp, full);
   return name;
 }
 
-/** Remove an unattached screenshot file if it exists (safe no-op if absent). */
+/**
+ * Safely remove an unattached screenshot file if it exists.
+ * Checks the entire stored item collection under the store lock so a screenshot
+ * referenced by ANY saved item (regardless of item count or whitespace) is never deleted.
+ */
 export function discardScreenshot(root: string, name: string | null | undefined): boolean {
-  const full = resolveScreenshotPath(root, name);
-  if (!full || !fs.existsSync(full)) return false;
-  fs.unlinkSync(full);
-  return true;
+  const clean = normalizeShotName(name);
+  if (!clean) return false;
+  const full = resolveScreenshotPath(root, clean);
+  if (!full) return false;
+  return withStoreLock(root, () => {
+    const store = readStore(root);
+    if (store.items.some((it) => it.screenshot === clean)) return false;
+    if (!fs.existsSync(full)) return false;
+    fs.unlinkSync(full);
+    return true;
+  });
 }
 
 export function createFeedback(
@@ -281,39 +361,41 @@ export function createFeedback(
   const appName =
     typeof input.appName === "string" && input.appName.trim() ? input.appName.trim() : null;
   const screenshot = normalizeShotName(input.screenshot);
-  if (screenshot) {
-    const full = resolveScreenshotPath(root, screenshot);
-    if (!full || !fs.existsSync(full)) {
-      throw new Error(`Referenced screenshot "${screenshot}" does not exist`);
-    }
-  }
   const context: FeedbackContext =
     input.context && typeof input.context === "object" && !Array.isArray(input.context)
       ? { ...input.context }
       : {};
 
-  const store = readStore(root);
-  const ts = now.toISOString();
-  const item: FeedbackItem = {
-    id: store.nextId,
-    kind,
-    status: "new",
-    priority,
-    title,
-    notes,
-    project,
-    appName,
-    route,
-    context,
-    screenshot,
-    resolutionNote: "",
-    createdAt: ts,
-    updatedAt: ts,
-  };
-  store.nextId += 1;
-  store.items.push(item);
-  writeStore(root, store);
-  return item;
+  return withStoreLock(root, () => {
+    if (screenshot) {
+      const full = resolveScreenshotPath(root, screenshot);
+      if (!full || !fs.existsSync(full)) {
+        throw new Error(`Referenced screenshot "${screenshot}" does not exist`);
+      }
+    }
+    const store = readStore(root);
+    const ts = now.toISOString();
+    const item: FeedbackItem = {
+      id: store.nextId,
+      kind,
+      status: "new",
+      priority,
+      title,
+      notes,
+      project,
+      appName,
+      route,
+      context,
+      screenshot,
+      resolutionNote: "",
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    store.nextId += 1;
+    store.items.push(item);
+    writeStore(root, store);
+    return item;
+  });
 }
 
 export function getFeedback(root: string, id: number): FeedbackItem | undefined {
@@ -321,12 +403,11 @@ export function getFeedback(root: string, id: number): FeedbackItem | undefined 
   return readStore(root).items.find((it) => it.id === id);
 }
 
-export function listFeedback(root: string, filter: ListFeedbackFilter = {}): FeedbackItem[] {
+function queryMatching(root: string, filter: ListFeedbackFilter): FeedbackItem[] {
   const status = cleanFilter("status", filter.status, VALID_STATUSES);
   const kind = cleanFilter("kind", filter.kind, VALID_KINDS);
   const projectRaw = filter.project?.trim();
   const project = projectRaw && projectRaw.toLowerCase() !== "all" ? projectRaw : undefined;
-  const limit = Math.min(500, Math.max(1, Math.floor(filter.limit ?? 200)));
 
   const items = readStore(root).items.filter((it) => {
     if (status && it.status !== status) return false;
@@ -344,7 +425,30 @@ export function listFeedback(root: string, filter: ListFeedbackFilter = {}): Fee
     return b.id - a.id;
   });
 
-  return items.slice(0, limit);
+  return items;
+}
+
+/** Return a paginated slice along with `totalMatching` and `hasMore`. */
+export function listFeedbackPage(root: string, filter: ListFeedbackFilter = {}): FeedbackPage {
+  const all = queryMatching(root, filter);
+  const offset =
+    typeof filter.offset === "number" && Number.isFinite(filter.offset) && filter.offset > 0
+      ? Math.floor(filter.offset)
+      : 0;
+  const limit =
+    typeof filter.limit === "number" && Number.isFinite(filter.limit) && filter.limit > 0
+      ? Math.floor(filter.limit)
+      : undefined;
+  const items = limit !== undefined ? all.slice(offset, offset + limit) : all.slice(offset);
+  return {
+    items,
+    totalMatching: all.length,
+    hasMore: offset + items.length < all.length,
+  };
+}
+
+export function listFeedback(root: string, filter: ListFeedbackFilter = {}): FeedbackItem[] {
+  return listFeedbackPage(root, filter).items;
 }
 
 export function updateFeedback(
@@ -353,47 +457,49 @@ export function updateFeedback(
   patch: UpdateFeedbackInput,
   now = new Date(),
 ): FeedbackItem {
-  const store = readStore(root);
-  const idx = store.items.findIndex((it) => it.id === id);
-  const existing = idx >= 0 ? store.items[idx] : undefined;
-  if (!existing) throw new Error(`Feedback item #${id} not found`);
+  return withStoreLock(root, () => {
+    const store = readStore(root);
+    const idx = store.items.findIndex((it) => it.id === id);
+    const existing = idx >= 0 ? store.items[idx] : undefined;
+    if (!existing) throw new Error(`Feedback item #${id} not found`);
 
-  const status =
-    patch.status !== undefined
-      ? assertOneOf("status", patch.status, VALID_STATUSES)
-      : existing.status;
-  const kind =
-    patch.kind !== undefined ? assertOneOf("kind", patch.kind, VALID_KINDS) : existing.kind;
-  const priority =
-    patch.priority !== undefined
-      ? assertOneOf("priority", patch.priority, VALID_PRIORITIES)
-      : existing.priority;
-  let title = existing.title;
-  if (patch.title !== undefined) {
-    const t = String(patch.title).trim();
-    if (!t) throw new Error("Feedback title cannot be empty");
-    if (t.length > 240) throw new Error("Feedback title must be at most 240 characters");
-    title = t;
-  }
-  const notes = patch.notes !== undefined ? String(patch.notes).trim() : existing.notes;
-  const resolutionNote =
-    patch.resolutionNote !== undefined
-      ? String(patch.resolutionNote).trim()
-      : existing.resolutionNote;
+    const status =
+      patch.status !== undefined
+        ? assertOneOf("status", patch.status, VALID_STATUSES)
+        : existing.status;
+    const kind =
+      patch.kind !== undefined ? assertOneOf("kind", patch.kind, VALID_KINDS) : existing.kind;
+    const priority =
+      patch.priority !== undefined
+        ? assertOneOf("priority", patch.priority, VALID_PRIORITIES)
+        : existing.priority;
+    let title = existing.title;
+    if (patch.title !== undefined) {
+      const t = String(patch.title).trim();
+      if (!t) throw new Error("Feedback title cannot be empty");
+      if (t.length > 240) throw new Error("Feedback title must be at most 240 characters");
+      title = t;
+    }
+    const notes = patch.notes !== undefined ? String(patch.notes).trim() : existing.notes;
+    const resolutionNote =
+      patch.resolutionNote !== undefined
+        ? String(patch.resolutionNote).trim()
+        : existing.resolutionNote;
 
-  const updated: FeedbackItem = {
-    ...existing,
-    status,
-    kind,
-    priority,
-    title,
-    notes,
-    resolutionNote,
-    updatedAt: now.toISOString(),
-  };
-  store.items[idx] = updated;
-  writeStore(root, store);
-  return updated;
+    const updated: FeedbackItem = {
+      ...existing,
+      status,
+      kind,
+      priority,
+      title,
+      notes,
+      resolutionNote,
+      updatedAt: now.toISOString(),
+    };
+    store.items[idx] = updated;
+    writeStore(root, store);
+    return updated;
+  });
 }
 
 export function deleteFeedback(
@@ -401,23 +507,26 @@ export function deleteFeedback(
   id: number,
   { removeScreenshot = true }: { removeScreenshot?: boolean } = {},
 ): boolean {
-  const store = readStore(root);
-  const idx = store.items.findIndex((it) => it.id === id);
-  if (idx < 0) return false;
-  const [removed] = store.items.splice(idx, 1);
-  writeStore(root, store);
-  if (
-    removeScreenshot &&
-    removed?.screenshot &&
-    !store.items.some((it) => it.screenshot === removed.screenshot)
-  ) {
-    try {
-      discardScreenshot(root, removed.screenshot);
-    } catch {
-      // Ignore cleanup errors on already-removed or invalid files
+  return withStoreLock(root, () => {
+    const store = readStore(root);
+    const idx = store.items.findIndex((it) => it.id === id);
+    if (idx < 0) return false;
+    const [removed] = store.items.splice(idx, 1);
+    writeStore(root, store);
+    if (
+      removeScreenshot &&
+      removed?.screenshot &&
+      !store.items.some((it) => it.screenshot === removed.screenshot)
+    ) {
+      try {
+        const full = resolveScreenshotPath(root, removed.screenshot);
+        if (full && fs.existsSync(full)) fs.unlinkSync(full);
+      } catch {
+        // Ignore cleanup errors on already-removed or invalid files
+      }
     }
-  }
-  return true;
+    return true;
+  });
 }
 
 export function feedbackCounts(
@@ -467,12 +576,16 @@ export function feedbackProjects(root: string): string[] {
   return [...set].sort();
 }
 
-/** Format matching feedback items as an agent-ready Markdown backlog prompt. */
+/**
+ * Format matching feedback items as an agent-ready Markdown backlog prompt.
+ * Exports all matching items by default unless an explicit `limit` is passed.
+ */
 export function exportFeedbackMarkdown(
   root: string,
   filter: ListFeedbackFilter = {},
-): { markdown: string; count: number } {
-  const items = listFeedback(root, { ...filter, limit: filter.limit ?? 200 });
+): { markdown: string; count: number; totalMatching: number; truncated: boolean } {
+  const page = listFeedbackPage(root, filter);
+  const items = page.items;
   const scopeParts: string[] = [];
   const status = cleanFilter("status", filter.status, VALID_STATUSES);
   const kind = cleanFilter("kind", filter.kind, VALID_KINDS);
@@ -483,12 +596,12 @@ export function exportFeedbackMarkdown(
   if (project) scopeParts.push(`project:${project}`);
 
   const lines: string[] = [
-    `# demo-recording Feedback Backlog (${scopeParts.join(", ")} — ${items.length} ${items.length === 1 ? "item" : "items"})`,
+    `# demo-recording Feedback Backlog (${scopeParts.join(", ")} — ${items.length} ${items.length === 1 ? "item" : "items"}${page.hasMore ? ` of ${page.totalMatching}` : ""})`,
     "",
   ];
   if (items.length === 0) {
     lines.push("_No matching feedback items._", "");
-    return { markdown: lines.join("\n"), count: 0 };
+    return { markdown: lines.join("\n"), count: 0, totalMatching: 0, truncated: false };
   }
 
   for (const it of items) {
@@ -516,5 +629,10 @@ export function exportFeedbackMarkdown(
     lines.push("");
   }
 
-  return { markdown: lines.join("\n"), count: items.length };
+  return {
+    markdown: lines.join("\n"),
+    count: items.length,
+    totalMatching: page.totalMatching,
+    truncated: page.hasMore,
+  };
 }

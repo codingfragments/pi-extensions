@@ -2,6 +2,7 @@
  * Argument parsing & formatting for `/demo feedback ...`.
  */
 
+import { resolveFeedbackProjectMeta } from "./project-meta.ts";
 import {
   type FeedbackItem,
   createFeedback,
@@ -129,14 +130,15 @@ export function runFeedbackCommand(
           text: "usage: /demo feedback add <title…> [--kind …] [--priority …] [--notes …]",
           level: "warning",
         };
+      const meta = resolveFeedbackProjectMeta(root, flags.project, undefined, active);
       const item = createFeedback(root, {
         title,
         kind: flags.kind,
         priority: flags.priority,
         notes: flags.notes ?? flags.note,
         route: flags.route,
-        project: flags.project ?? active?.slug ?? null,
-        appName: active?.appName ?? null,
+        project: meta.project,
+        appName: meta.appName,
       });
       return {
         text: `saved feedback ${line(item)}`,

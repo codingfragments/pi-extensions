@@ -6,6 +6,7 @@ import { test } from "node:test";
 import extension from "../index.ts";
 import { resolveConfig } from "../src/config.ts";
 import { Runtime } from "../src/runtime.ts";
+import { ensureProject } from "../src/workdir/layout.ts";
 
 const PNG_1X1 = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
@@ -141,6 +142,40 @@ test("feedback panel HTTP routes, /media/feedback auth, body limit isolation, an
     const exported = (await expRes.json()) as { markdown: string; count: number };
     assert.equal(exported.count, 1);
     assert.match(exported.markdown, /Buttons wrap on 900px/);
+
+    // Create item with explicit project override different from active project: must NOT inherit active appName
+    ensureProject(root, {
+      project: "active-one",
+      appName: "Active App",
+      appUrl: "https://a.example",
+    });
+    ensureProject(root, {
+      project: "other-one",
+      appName: "Other App",
+      appUrl: "https://o.example",
+    });
+    rt.setActiveProject("active-one");
+    const overrideRes = await fetch(`${base}/api/feedback-create`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        title: "Override check",
+        project: "other-one",
+      }),
+    });
+    assert.equal(overrideRes.status, 200);
+    const overrideItem = (
+      (await overrideRes.json()) as {
+        item: { id: number; project: string; appName: string | null };
+      }
+    ).item;
+    assert.equal(overrideItem.project, "other-one");
+    assert.equal(overrideItem.appName, "Other App");
+    await fetch(`${base}/api/feedback-delete`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ id: overrideItem.id }),
+    });
 
     // Delete removes item and shot file
     const delRes = await fetch(`${base}/api/feedback-delete`, {

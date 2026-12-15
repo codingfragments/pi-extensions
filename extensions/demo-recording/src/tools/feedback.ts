@@ -6,6 +6,7 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { resolveFeedbackProjectMeta } from "../feedback/project-meta.ts";
 import {
   type FeedbackItem,
   VALID_KINDS,
@@ -130,14 +131,20 @@ export function registerFeedbackTool(pi: ExtensionAPI, rt: Runtime): void {
         if (!params.title?.trim()) throw new Error('"title" is required for create');
         if (params.kind === "all") throw new Error('Invalid kind "all" for create');
         const active = rt.activeProject();
+        const meta = resolveFeedbackProjectMeta(
+          root,
+          params.project,
+          undefined,
+          active ? { slug: active.slug, appName: active.app.name } : null,
+        );
         const item = createFeedback(root, {
           title: params.title,
           kind: params.kind,
           priority: params.priority,
           notes: params.notes,
           route: params.route,
-          project: params.project ?? active?.slug ?? null,
-          appName: active?.app.name ?? null,
+          project: meta.project,
+          appName: meta.appName,
         });
         rt.bus.publish(
           "feedback.changed",
@@ -190,7 +197,11 @@ export function registerFeedbackTool(pi: ExtensionAPI, rt: Runtime): void {
         project: params.project,
         limit: params.limit,
       });
-      return result(exported.markdown, { count: exported.count });
+      return result(exported.markdown, {
+        count: exported.count,
+        totalMatching: exported.totalMatching,
+        truncated: exported.truncated,
+      });
     },
   });
 }

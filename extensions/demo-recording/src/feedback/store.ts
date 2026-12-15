@@ -3,7 +3,7 @@
  *
  * Stored under `<root>/feedback/`:
  *   - `items.json`                     atomic JSON store `{ nextId, items }`
- *   - `.lock`                          cross-process advisory lock for read-modify-write
+ *   - `.tx.sqlite`                     OS-kernel SQLite `BEGIN EXCLUSIVE` transaction lock
  *   - `shots/shot-*.{png,jpg,webp}`    optional attached screenshots
  *
  * Lives at the demo-recording root (outside any single project) so feedback

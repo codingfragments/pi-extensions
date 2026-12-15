@@ -58,7 +58,7 @@ export function takeSummary(take: TakeResult, version: number): string {
   const improvised = take.events.filter((e) => e.type === "type-start" && e.data?.improvised);
   const resumes = take.segments.filter((s) => s.resumedAfter);
   return [
-    `Recorded ${take.takeId} of storyboard v${version}: ${(take.durationMs / 1000).toFixed(1)} s, ${take.capture.frames} frames (${take.capture.width}x${take.capture.height}).`,
+    `Recorded ${take.takeId} of storyboard v${version}: ${(take.durationMs / 1000).toFixed(1)} s, ${take.capture.frames} frames (${take.capture.width}x${take.capture.height})${take.parallel ? ` · ${take.parallel.workers} workers (~${take.parallel.speedup.toFixed(1)}× capture speedup)` : ""}.`,
     `scenes: ${take.scenes.map((s) => `${s.id} ${(s.start / 1000).toFixed(1)}–${(s.end / 1000).toFixed(1)}s`).join(", ")}`,
     `marks:\n${marks.join("\n") || "  (none)"}`,
     improvised.length
@@ -206,6 +206,14 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             "storyboard version to record (default: the working line's; must be accepted)",
         }),
       ),
+      workers: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          maximum: 4,
+          description:
+            "Opt-in parallel recording workers for independent scenes (1–4; default from recording.workers config; auto-falls back to 1 when headed)",
+        }),
+      ),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       rt.bindUi(ctx?.ui);
@@ -229,6 +237,10 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       const sb = readStoryboard(p.dir, version);
       if (!sb) throw new Error(`approved storyboard v${version} is missing on disk`);
       const cfg = rt.getConfig();
+      const requestedWorkers = params.workers ?? cfg.recording.workers;
+      if (!Number.isInteger(requestedWorkers) || requestedWorkers < 1 || requestedWorkers > 4) {
+        throw new Error(`"workers" must be a whole number from 1 to 4 (got ${requestedWorkers})`);
+      }
       if (rt.jobs.running("record")) throw new Error("a recording is already running");
       const target = spendTarget("take", version);
       if (!rt.grants.has("take", p.slug, target)) {
@@ -292,6 +304,10 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             fps: cfg.fps,
             capture: cfg.capture,
             signal,
+            workers: requestedWorkers,
+            onNotice: (message) => {
+              rt.bus.publish("take.progress", { job: j.id, message }, p.slug);
+            },
             maxRetriesPerScene: cfg.recording.maxRetriesPerScene,
             stepDeadlineMinMs: cfg.recording.stepDeadlineMinSec * 1000,
             maxStalls: cfg.recording.maxStalls,

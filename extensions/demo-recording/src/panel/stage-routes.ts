@@ -121,17 +121,44 @@ export function liveFrame(
     .sort()
     .reverse();
   for (const id of ids) {
-    const frames = path.join(takes, id, "frames");
-    if (!fs.existsSync(frames)) continue;
-    const newest = fs
-      .readdirSync(frames)
-      .filter((f) => f.endsWith(".jpg"))
-      .sort()
-      .at(-1);
-    if (!newest) continue;
-    const file = path.join(frames, newest);
-    if (Date.now() - fs.statSync(file).mtimeMs > maxAgeMs) return null;
-    return { take: id, media: rel(projectDir, file) };
+    // Check both serial `frames/` and active S6b parallel `workers/chain-*/frames/` directories.
+    const candidateDirs: string[] = [];
+    const serialFrames = path.join(takes, id, "frames");
+    if (fs.existsSync(serialFrames)) candidateDirs.push(serialFrames);
+    const workersDir = path.join(takes, id, "workers");
+    if (fs.existsSync(workersDir)) {
+      for (const entry of fs.readdirSync(workersDir)) {
+        const wf = path.join(workersDir, entry, "frames");
+        if (fs.existsSync(wf)) candidateDirs.push(wf);
+      }
+    }
+    const frameOrder = (name: string): [number, number] => {
+      const m = /^s(\d+)-(\d+)\.jpg$/.exec(name);
+      return m ? [Number(m[1]), Number(m[2])] : [0, 0];
+    };
+    let best: { file: string; mtimeMs: number } | null = null;
+    for (const dir of candidateDirs) {
+      const newest = fs
+        .readdirSync(dir)
+        .filter((f) => f.endsWith(".jpg"))
+        .sort((a, b) => {
+          const [sa, fa] = frameOrder(a);
+          const [sb, fb] = frameOrder(b);
+          return sa !== sb ? sa - sb : fa !== fb ? fa - fb : a.localeCompare(b);
+        })
+        .at(-1);
+      if (!newest) continue;
+      const file = path.join(dir, newest);
+      try {
+        const mtimeMs = fs.statSync(file).mtimeMs;
+        if (!best || mtimeMs > best.mtimeMs) best = { file, mtimeMs };
+      } catch {
+        // file may have been moved during stitch
+      }
+    }
+    if (!best) continue;
+    if (Date.now() - best.mtimeMs > maxAgeMs) return null;
+    return { take: id, media: rel(projectDir, best.file) };
   }
   return null;
 }

@@ -76,6 +76,8 @@ export interface ProgressSnapshot {
   phase: "setup" | "recording" | "recovering" | "encoding" | "done" | "failed";
   /** The running step has taken much longer than it should (set only then): a step that may be stuck. */
   slow?: { runMs: number; expectedMs: number };
+  /** S6b parallel recording worker status (present when workers > 1). */
+  workers?: { active: number; max: number };
 }
 
 export function stepLabel(step: Step): string {

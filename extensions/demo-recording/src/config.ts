@@ -61,6 +61,8 @@ export interface DemoRecConfig {
     maxStalls: number;
     /** Minor target/nav mismatches repaired in-flight per take before stopping and asking for discovery (0..10, 0 = off). */
     maxInFlightFixes: number;
+    /** Opt-in parallel browser workers for recording independent scenes (1..4, default 1 = serial; S6b). */
+    workers: number;
     /** Cap for one page's JavaScript heap in the recording browser, MB (0 = Chromium's own). */
     browserMemoryMb: number;
   };
@@ -208,6 +210,7 @@ export function defaultConfig(home: string): DemoRecConfig {
       stepDeadlineMinSec: 60,
       maxStalls: 3,
       maxInFlightFixes: 3,
+      workers: 1,
       browserMemoryMb: 4096,
     },
     tts: {
@@ -367,6 +370,7 @@ function applyFile(cfg: DemoRecConfig, raw: Record<string, unknown>, home: strin
       ["stepDeadlineMinSec", 0, 3600, "seconds (0 = no deadline)"],
       ["maxStalls", 0, 10, ""],
       ["maxInFlightFixes", 0, 10, ""],
+      ["workers", 1, 4, "parallel recording workers (1 = serial)"],
       ["browserMemoryMb", 0, 65536, "megabytes (0 = Chromium's own limit)"],
     ] as const) {
       const v = rec[key];

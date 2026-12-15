@@ -133,6 +133,7 @@ async function runReservedFanout(
       laneCount: tasks.length,
       model: primarySpec,
       areas: tasks.map((t) => t.area),
+      lanes: tasks.map((t) => ({ lane: `lane-${t.index}`, index: t.index, area: t.area })),
       perLaneBudget: sampleBudget,
       message: `started ${tasks.length} read-only discovery lanes on ${primarySpec} (${tasks.map((t) => t.area).join(" · ")}; ~${sampleBudget?.discoveryScreens ?? 0} screens/lane)`,
     },

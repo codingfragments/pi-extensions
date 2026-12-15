@@ -23,6 +23,7 @@ const ACTIVITY = new Set([
  */
 export function stallOf(events, now = Date.now()) {
   let open = false;
+  let lanesRunning = false;
   let lastAt = null;
   let settledAt = null;
   for (const e of events) {
@@ -30,13 +31,21 @@ export function stallOf(events, now = Date.now()) {
     if (!Number.isFinite(at)) continue;
     if (e.type === "discovery.opened") {
       open = true;
+      lanesRunning = false;
       settledAt = null;
-    } else if (e.type === "discovery.closed") open = false;
-    else if (e.type === "director.started") settledAt = null;
+    } else if (e.type === "discovery.closed") {
+      open = false;
+      lanesRunning = false;
+    } else if (e.type === "discovery.lanes-announced") {
+      lanesRunning = true;
+    } else if (e.type === "discovery.lanes-finished") {
+      lanesRunning = false;
+    } else if (e.type === "director.started") settledAt = null;
     else if (e.type === "director.settled") settledAt = at;
     if (ACTIVITY.has(e.type)) lastAt = at;
   }
-  if (!open || lastAt === null) return null;
+  // Parallel lane model calls can legitimately take up to 90s; suppress ordinary stall warnings while fanout runs.
+  if (!open || lanesRunning || lastAt === null) return null;
   if (settledAt !== null && settledAt >= lastAt && now - settledAt >= SETTLED_GRACE_MS)
     return { kind: "director-stopped", sinceMs: now - settledAt };
   if (now - lastAt >= STALL_MS) return { kind: "quiet", sinceMs: now - lastAt };
@@ -157,7 +166,11 @@ export function laneSnapshots(events) {
   let state = null;
   for (const e of events ?? []) {
     const d = e?.data ?? {};
-    if (e.type === "discovery.opened") {
+    if (
+      e.type === "discovery.opened" ||
+      e.type === "project.active" ||
+      e.type === "discovery.forgotten"
+    ) {
       state = null;
       continue;
     }
@@ -166,40 +179,67 @@ export function laneSnapshots(events) {
       continue;
     }
     if (e.type === "discovery.lanes-announced") {
+      const announcedLanes = Array.isArray(d.lanes) ? d.lanes : null;
       const areas = Array.isArray(d.areas) ? d.areas : [];
       const per = d.perLaneBudget ?? {};
       const byName = new Map();
-      areas.forEach((area, i) => {
-        const lane = `lane-${i + 1}`;
-        byName.set(lane, {
-          lane,
-          index: i + 1,
-          area: String(area),
-          status: "running",
-          screens: 0,
-          maxScreens: Number(per.discoveryScreens ?? 0),
-          actions: 0,
-          maxActions: Number(per.discoveryActions ?? 0),
-          findings: 0,
-          latestScreen: null,
-          latestMedia: null,
-          note: "starting…",
+      if (announcedLanes?.length) {
+        for (const item of announcedLanes) {
+          const index = Number(item.index ?? byName.size + 1);
+          const lane = String(item.lane ?? `lane-${index}`);
+          byName.set(lane, {
+            lane,
+            index,
+            area: String(item.area ?? lane),
+            status: "running",
+            screens: 0,
+            maxScreens: Number(per.discoveryScreens ?? 0),
+            actions: 0,
+            maxActions: Number(per.discoveryActions ?? 0),
+            findings: 0,
+            latestScreen: null,
+            latestMedia: null,
+            note: "starting…",
+          });
+        }
+      } else {
+        // Fallback for older events without explicit allocated indices: use distinct non-lane placeholder keys.
+        areas.forEach((area, i) => {
+          const key = `pending:${i}`;
+          byName.set(key, {
+            lane: `lane-${i + 1}`,
+            index: i + 1,
+            area: String(area),
+            status: "running",
+            screens: 0,
+            maxScreens: Number(per.discoveryScreens ?? 0),
+            actions: 0,
+            maxActions: Number(per.discoveryActions ?? 0),
+            findings: 0,
+            latestScreen: null,
+            latestMedia: null,
+            note: "starting…",
+          });
         });
-      });
+      }
       state = {
         session: d.session ?? null,
         fanoutSeq: Number(d.fanoutSeq ?? 1),
         model: d.model ?? null,
         running: true,
         status: "running",
-        laneCount: Number(d.laneCount ?? areas.length),
+        laneCount: Number(d.laneCount ?? byName.size),
         at: e.seq ?? 0,
         byName,
       };
       continue;
     }
     if (e.type === "discovery.lane-progress") {
-      if (!state || (d.session && state.session && d.session !== state.session)) {
+      if (
+        !state ||
+        (d.session && state.session && d.session !== state.session) ||
+        (d.fanoutSeq && state.fanoutSeq && Number(d.fanoutSeq) > state.fanoutSeq)
+      ) {
         state = {
           session: d.session ?? null,
           fanoutSeq: Number(d.fanoutSeq ?? 1),
@@ -212,17 +252,12 @@ export function laneSnapshots(events) {
         };
       }
       const lane = String(d.lane ?? `lane-${d.index ?? 1}`);
-      const prev = state.byName.get(lane);
-      // If a sequential fanout uses lane-3, lane-4, replace placeholder lane-1, lane-2 entries that never received progress.
-      if (
-        !prev &&
-        Number.isInteger(d.index) &&
-        d.index > 1 &&
-        state.byName.size >= state.laneCount &&
-        state.laneCount > 0
-      ) {
+      let prev = state.byName.get(lane);
+      // Replace any matching fallback `pending:*` placeholder by area cleanly.
+      if (!prev) {
         for (const [k, v] of state.byName) {
-          if (v.note === "starting…" && v.area === String(d.area ?? "")) {
+          if (k.startsWith("pending:") && v.area === String(d.area ?? "")) {
+            prev = v;
             state.byName.delete(k);
             break;
           }

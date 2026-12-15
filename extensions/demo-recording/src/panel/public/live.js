@@ -332,28 +332,43 @@ export function FramePreview({ events, recording, big = false }) {
       clearInterval(id);
     };
   }, [recording]);
+  const look = last(events, ["discovery.look"]);
   const laneSnap = !recording ? laneSnapshots(events) : null;
   const laneFrames = laneSnap?.lanes?.filter((l) => l.latestMedia) ?? [];
-  if (!big && laneSnap && (laneSnap.running || laneFrames.length > 0)) {
-    const activeLane = openLane ? laneSnap.lanes.find((l) => l.lane === openLane) : null;
+  // Show lane grid while lanes are running, OR after finish until a newer post-fanout serial `discovery.look` arrives.
+  const showLaneGrid =
+    !big &&
+    Boolean(laneSnap) &&
+    (laneSnap.running || (laneFrames.length > 0 && laneSnap.at >= (look?.seq ?? 0)));
+  // Scope preview modal selection to session + fanout so a new session/fanout never auto-reopens an old modal.
+  const laneScopeKey = laneSnap ? `${laneSnap.session ?? ""}:${laneSnap.fanoutSeq}` : "";
+  useEffect(() => {
+    if (openLane && openLane.scope !== laneScopeKey) setOpenLane(null);
+  }, [laneScopeKey, openLane]);
+  if (showLaneGrid) {
+    const activeLane =
+      openLane && openLane.scope === laneScopeKey
+        ? laneSnap.lanes.find((l) => l.lane === openLane.lane)
+        : null;
     return html`<div class="ds-lane-preview-grid" data-lane-previews>
       ${laneSnap.lanes.map((l) => {
         const [tone, icon, word] = LANE_WORDS[l.status] ?? LANE_WORDS.running;
-        return html`<figure class="frame ds-lane-mini" key=${l.lane} data-lane-preview=${l.lane}>
+        return html`<figure class="ds-lane-figure ds-lane-mini" key=${l.lane} data-lane-preview=${l.lane}>
           ${
             l.latestMedia
               ? html`<button
                   class="ds-preview-open"
                   type="button"
                   data-act="enlarge-lane-preview"
+                  data-lane-opener=${l.lane}
                   aria-label=${`Enlarge ${l.lane} (${l.area}) live preview`}
                   title="Enlarge: keeps updating while the lane explores"
-                  onClick=${() => setOpenLane(l.lane)}
+                  onClick=${() => setOpenLane({ scope: laneScopeKey, lane: l.lane })}
                 ><img src=${media("app", l.latestMedia)} alt=${`${l.area} live screen`} /><span class="ds-preview-hint" aria-hidden="true">⤢</span></button>`
               : html`<div class="ds-lane-placeholder ds-xs ds-muted">${l.note || "opening…"}</div>`
           }
           <figcaption class="ds-lane-mini-cap">
-            <span><strong>${l.area}</strong> <span class="mono ds-xs">${l.screens}${l.maxScreens ? `/${l.maxScreens}` : ""}</span></span>
+            <span><strong>${l.area}</strong> <span class="ds-mono ds-xs">${l.screens}${l.maxScreens ? `/${l.maxScreens}` : ""}</span></span>
             <span class="ds-badge" data-tone=${tone}><span class="ds-badge-ico" aria-hidden="true">${icon}</span>${word}</span>
           </figcaption>
         </figure>`;
@@ -361,16 +376,15 @@ export function FramePreview({ events, recording, big = false }) {
       ${
         activeLane?.latestMedia
           ? html`<${Modal} title=${`Live preview · ${activeLane.lane} (${activeLane.area})`} size="large" onClose=${closeLane}>
-              <figure class="frame frame--big" data-live-big>
+              <figure class="ds-lane-figure ds-lane-figure--big" data-live-big>
                 <img src=${media("app", activeLane.latestMedia)} alt=${`${activeLane.area} live screen`} />
-                <figcaption class="mono">${activeLane.latestScreen ?? activeLane.lane} · ${activeLane.note}</figcaption>
+                <figcaption class="ds-mono ds-xs ds-muted">${activeLane.latestScreen ?? activeLane.lane} · ${activeLane.note}</figcaption>
               </figure>
             <//>`
           : null
       }
     </div>`;
   }
-  const look = last(events, ["discovery.look"]);
   const shot = frame
     ? {
         src: media("project", frame.media),

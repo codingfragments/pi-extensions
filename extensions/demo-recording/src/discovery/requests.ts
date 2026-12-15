@@ -118,7 +118,10 @@ export const pendingRequest = (projectDir: string): DiscoveryRequest | undefined
 
 export function checkLanes(raw: unknown): number | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
-  const n = Number(raw);
+  let n: number;
+  if (typeof raw === "number") n = raw;
+  else if (typeof raw === "string" && /^\s*\d+\s*$/.test(raw)) n = Number(raw.trim());
+  else throw new Error("lanes must be a whole number from 1 to 6");
   if (!Number.isInteger(n) || n < 1 || n > 6) {
     throw new Error("lanes must be a whole number from 1 to 6");
   }

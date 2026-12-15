@@ -1990,6 +1990,23 @@ dialog.ds-dialog::backdrop {
   margin: 0;
   min-inline-size: 0;
 }
+.ds-lane-figure {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  min-inline-size: 0;
+}
+.ds-lane-figure img {
+  display: block;
+  inline-size: 100%;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-page);
+}
+.ds-lane-figure--big img {
+  max-block-size: 72vh;
+  object-fit: contain;
+}
 .ds-lane-mini-cap {
   display: flex;
   align-items: center;

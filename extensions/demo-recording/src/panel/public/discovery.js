@@ -100,11 +100,20 @@ function Lanes({ events, persisted, session }) {
   const live = laneSnapshots(events);
   const [preview, setPreview] = useState(null);
   const closePreview = useCallback(() => setPreview(null), []);
-  const liveMatches =
-    live &&
-    (!session || !live.session || live.session === session) &&
-    (live.running || !persisted?.lanes?.length);
-  const rows = liveMatches
+  // Reset lightbox whenever the displayed session changes so old session frames never linger.
+  useEffect(() => setPreview(null), [session]);
+
+  if (!session) return null;
+  const liveForSession = Boolean(live && live.session === session && live.lanes.length > 0);
+  const persistedForSession = Boolean(persisted?.lanes?.length && persisted.sessionId === session);
+  // Prefer persisted merge.json only when it matches this session AND is at least as new as the latest live fanout.
+  const usePersisted =
+    persistedForSession &&
+    (!liveForSession ||
+      (!live.running && Number(persisted.fanoutSeq ?? 0) >= Number(live.fanoutSeq ?? 0)));
+  const useLive = liveForSession && !usePersisted;
+
+  const rows = useLive
     ? live.lanes.map((l) => ({
         lane: l.lane,
         area: l.area,
@@ -117,7 +126,7 @@ function Lanes({ events, persisted, session }) {
         screenId: l.latestScreen,
         note: l.note,
       }))
-    : persisted?.lanes?.length
+    : usePersisted
       ? persisted.lanes.map((l) => {
           const lastScreen = Array.isArray(l.screens) ? l.screens.at(-1) : null;
           const file = lastScreen?.split("/")[1];
@@ -139,9 +148,9 @@ function Lanes({ events, persisted, session }) {
         })
       : [];
   if (!rows.length) return null;
-  const model = liveMatches ? live.model : persisted?.model;
+  const model = useLive ? live.model : persisted?.model;
   return html`<div class="ds-stack" data-discovery-lanes>
-    <h3>Parallel lanes${model ? html` <span class="ds-muted ds-small mono">· ${model}</span>` : null}</h3>
+    <h3>Parallel lanes${model ? html` <span class="ds-muted ds-small ds-mono">· ${model}</span>` : null}</h3>
     <div class="ds-lane-cards">
       ${rows.map((r) => {
         const [tone, icon, word] = LANE_WORDS[r.status] ?? LANE_WORDS.running;
@@ -156,6 +165,7 @@ function Lanes({ events, persisted, session }) {
                   type="button"
                   class="ds-lane-thumb"
                   data-act="enlarge-lane"
+                  data-lane-opener=${r.lane}
                   aria-label=${`Enlarge ${r.lane} (${r.area}) preview`}
                   onClick=${() => setPreview({ lane: r.lane, area: r.area, src: media("app", r.mediaPath), screenId: r.screenId })}
                 ><img src=${media("app", r.mediaPath)} alt=${`${r.area} screen`} /></button>`
@@ -169,7 +179,7 @@ function Lanes({ events, persisted, session }) {
     ${
       preview
         ? html`<${Modal} title=${`${preview.lane} · ${preview.area}${preview.screenId ? ` (${preview.screenId})` : ""}`} size="large" onClose=${closePreview}>
-            <figure class="frame frame--big" data-lane-big><img src=${preview.src} alt=${preview.area} /><figcaption class="mono">${preview.screenId ?? preview.area}</figcaption></figure>
+            <figure class="ds-lane-figure ds-lane-figure--big" data-lane-big><img src=${preview.src} alt=${preview.area} /><figcaption class="ds-mono ds-xs ds-muted">${preview.screenId ?? preview.area}</figcaption></figure>
           <//>`
         : null
     }
@@ -184,8 +194,8 @@ function AskModal({ mode, data, extend, onClose }) {
   // a first look at an app is a scout (the engine surveys the navigation, then a few deep looks); an enhance builds on it with the standard budget
   const firstPreset = extend ? "custom" : enhance ? "standard" : "scout";
   const start = extend?.budget ?? data.presets?.[firstPreset] ?? data.defaults;
-  const defaultLanes = Number(data.defaultLanes ?? 1);
-  const laneChoices = defaultLanes > 4 ? [1, 2, 3, 4, defaultLanes] : [1, 2, 3, 4];
+  const defaultLanes = Math.min(6, Math.max(1, Number(data.defaultLanes ?? 1)));
+  const laneChoices = Array.from({ length: Math.max(4, defaultLanes) }, (_, i) => i + 1);
   const [notes, setNotes] = useState("");
   const [areas, setAreas] = useState("");
   const [preset, setPreset] = useState(firstPreset);
@@ -315,7 +325,7 @@ export function Discovery({ events }) {
     <p>${line}</p>
     ${
       data.pending
-        ? html`<div class="ds-notice" role="status" data-pending><span class="ds-status" data-tone="info" aria-hidden="true">◔</span><div>Waiting for the Director to pick up your ${data.pending.mode === "enhance" ? "enhance" : data.pending.mode === "heal" ? "repair" : "start"} request (${data.pending.budget.discoveryScreens} screens, ${data.pending.budget.discoveryActions} actions, ${data.pending.budget.discoveryMinutes} minutes${data.pending.lanes && data.pending.lanes > 1 ? `, ${data.pending.lanes} parallel lanes` : ""}). <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="take-back" onClick=${takeBack}>Take it back</button></div></div>`
+        ? html`<div class="ds-notice" role="status" data-pending><span class="ds-status" data-tone="info" aria-hidden="true">◔</span><div>Waiting for the Director to pick up your ${data.pending.mode === "enhance" ? "enhance" : data.pending.mode === "heal" ? "repair" : "start"} request (${data.pending.budget.discoveryScreens} screens, ${data.pending.budget.discoveryActions} actions, ${data.pending.budget.discoveryMinutes} minutes${data.pending.lanes === 1 ? ", 1 lane · serial" : data.pending.lanes && data.pending.lanes > 1 ? `, ${data.pending.lanes} parallel lanes` : ""}). <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="take-back" onClick=${takeBack}>Take it back</button></div></div>`
         : null
     }
     <div class="ds-row-flex">

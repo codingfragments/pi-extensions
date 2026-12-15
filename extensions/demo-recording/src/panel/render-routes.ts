@@ -6,6 +6,7 @@
  * "Use no annotations" for the Annotations tab.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { annotationVersions, readAnnotations, writeAnnotations } from "../annotations/file.ts";
@@ -404,7 +405,7 @@ export function renderRoutes(rt: Runtime): {
         let entry = inflightInteractive.get(inflightKey);
         if (!entry) {
           const controller = new AbortController();
-          const job = `interactive-v${v}-${Date.now()}`;
+          const job = `interactive-v${v}-${crypto.randomUUID().slice(0, 8)}`;
           const promise = buildInteractiveForRender({
             projectDir: p.dir,
             appDir: appDir(cfg.root, p.app.slug),

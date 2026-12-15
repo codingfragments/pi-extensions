@@ -5,6 +5,7 @@
  * does those, in the panel's Render tab.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -266,7 +267,7 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
           if (v === undefined)
             throw new Error("No usable completed final render yet — render a final first.");
           const mode: Exclude<InteractiveMode, "none"> = params.interactive ?? "both";
-          const job = `interactive-v${v}-${Date.now()}`;
+          const job = `interactive-v${v}-${crypto.randomUUID().slice(0, 8)}`;
           let built: Awaited<ReturnType<typeof buildInteractiveForRender>>;
           try {
             built = await buildInteractiveForRender({

@@ -458,8 +458,9 @@ export async function runRender(o: {
           mode: iMode,
           ...(o.signal ? { signal: o.signal } : {}),
           onProgress: (prog) => {
+            const frac = prog.total > 0 ? Math.min(1, Math.max(0, prog.done / prog.total)) : 0;
             o.onProgress?.({
-              done: bi,
+              done: +(bi + 0.95 + 0.049 * frac).toFixed(3),
               total: plan.brands.length,
               label: `${key}: interactive (${prog.done}/${prog.total}) ${prog.label}`,
             });

@@ -72,7 +72,7 @@ export const STEPS = {
   "finding.recorded": { class: "progress" },
   "input.marked": { class: "quiet" },
   "input.recorded": { class: "quiet" },
-  "interactive.failed": { class: "alert" },
+  "interactive.failed": { class: "alert", when: notMine },
   "interactive.progress": { class: "progress" },
   "line.changed": { class: "quiet" },
   "model.warning": { class: "alert" },

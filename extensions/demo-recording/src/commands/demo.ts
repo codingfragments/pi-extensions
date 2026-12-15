@@ -5,6 +5,7 @@
  * brief with the demo-brief skill arrives in S2.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -255,7 +256,7 @@ async function cmdRender(
     if (targetV === undefined) {
       return report(ctx, "no completed final render yet — run /demo render final first", "warning");
     }
-    const job = `interactive-v${targetV}-${Date.now()}`;
+    const job = `interactive-v${targetV}-${crypto.randomUUID().slice(0, 8)}`;
     let built: Awaited<ReturnType<typeof buildInteractiveForRender>>;
     try {
       built = await buildInteractiveForRender({

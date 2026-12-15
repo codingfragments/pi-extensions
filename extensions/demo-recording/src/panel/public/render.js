@@ -9,6 +9,7 @@ import { Modal, api, media, post, useApi, useHashRoute, useRouteVersion } from "
 import { confirmAsk, errorToast, toast } from "./dialog.js";
 import { FixesPanel, FlagChips, FlagToolbar, useFixes } from "./fixes.js";
 import { logoBugNote } from "./logo-bug-core.js";
+import { latestInteractiveEvent } from "./logview.js";
 import { quickRenderPlan, runOptionLabel } from "./render-core.js";
 import { formatRoute } from "./route.js";
 import { StageSummary, VersionActions, runVersionAction, useHistory } from "./version-ui.js";
@@ -877,11 +878,7 @@ export function Render({ events }) {
   const rows = ordered.filter((r) => r.kind === "final" || draftsShown);
   const running = data.job?.status === "running";
   const progress = events.filter((e) => e.type === "render.progress").at(-1);
-  const intEv = events
-    .filter((e) =>
-      ["interactive.progress", "render.interactive", "interactive.failed"].includes(e.type),
-    )
-    .at(-1);
+  const intEv = latestInteractiveEvent(events, data.project);
   const intRunning = intEv?.type === "interactive.progress";
   const quick = quickRenderPlan(data);
   const startQuick = async () => {

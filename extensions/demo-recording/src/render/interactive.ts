@@ -176,6 +176,14 @@ interface StagedVariantBuild {
   warnings: string[];
 }
 
+function countVariantSteps(spanCount: number, mode: Exclude<InteractiveMode, "none">): number {
+  const perScene = spanCount > 12 ? 1 : 2;
+  const frameSteps = spanCount * perScene;
+  const bundleSteps = mode === "bundle" || mode === "both" ? 1 : 0;
+  const soloSteps = mode === "standalone" || mode === "both" ? 2 : 0;
+  return Math.max(1, frameSteps + bundleSteps + soloSteps + 1);
+}
+
 /** Build HTML/ZIP outputs entirely in an isolated temp staging directory (never mutating `variantDir`). */
 async function stageVariantBuild(opts: {
   root: string;
@@ -199,9 +207,7 @@ async function stageVariantBuild(opts: {
     const spans = resolveChapterSpans(projectDir, record, variant);
     const perScene = spans.length > 12 ? 1 : 2;
     const frameSteps = spans.length * perScene;
-    const bundleSteps = mode === "bundle" || mode === "both" ? 1 : 0;
-    const soloSteps = mode === "standalone" || mode === "both" ? 2 : 0;
-    const total = Math.max(1, frameSteps + bundleSteps + soloSteps + 1);
+    const total = countVariantSteps(spans.length, mode);
     let step = 0;
     const emit = (label: string) => onProgress?.({ done: step, total, label });
 
@@ -393,13 +399,23 @@ export async function buildInteractiveForRender(opts: {
   // Stage outside `variantDir` so a concurrent delete can never have its directory recreated.
   const stagedList: StagedVariantBuild[] = [];
   try {
-    const nTargets = targets.length;
+    // Precompute exact per-variant step counts so multi-variant progress totals are stable and monotonic.
+    const variantTotals = targets.map((v) =>
+      countVariantSteps(resolveChapterSpans(opts.projectDir, rec, v).length, opts.mode),
+    );
+    const grandTotal = Math.max(
+      1,
+      variantTotals.reduce((acc, n) => acc + n, 0),
+    );
+    let offset = 0;
     for (const [i, variant] of targets.entries()) {
       if (!variantPresent(opts.projectDir, variant)) {
         throw new Error(
           `video files missing for variant "${variant.key}" in render v${opts.version}`,
         );
       }
+      const baseOffset = offset;
+      const myTotal = variantTotals[i] ?? 1;
       stagedList.push(
         await stageVariantBuild({
           root: opts.config.root,
@@ -412,14 +428,18 @@ export async function buildInteractiveForRender(opts: {
           ...(opts.onProgress
             ? {
                 onProgress: (p) => {
-                  const done = i * p.total + p.done;
-                  const total = nTargets * p.total;
-                  opts.onProgress?.({ done, total, label: p.label });
+                  const clamped = Math.min(myTotal, Math.max(0, p.done));
+                  opts.onProgress?.({
+                    done: baseOffset + clamped,
+                    total: grandTotal,
+                    label: p.label,
+                  });
                 },
               }
             : {}),
         }),
       );
+      offset += myTotal;
     }
 
     // Publish and save atomically under per-version lock after re-verifying the render still exists.

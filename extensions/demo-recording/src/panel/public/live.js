@@ -5,7 +5,7 @@ import { confirmAsk, errorToast, toast } from "./dialog.js";
 // for what runs, a frame preview, safety, and the log with its popups. The strip and the
 // drawer that arrange them are in frame.js.
 import { LANE_WORDS, areaSegment, laneSnapshots } from "./discovery-core.js";
-import { collapseProgress } from "./logview.js";
+import { collapseProgress, latestInteractiveEvent } from "./logview.js";
 import { STOPPABLE } from "./stop-core.js";
 
 const last = (events, types) => events.filter((e) => types.includes(e.type)).at(-1);
@@ -185,9 +185,9 @@ function renderRow(events) {
   return jobRow(events, "render", "Render", "render.progress", "render.finished");
 }
 
-/** On-demand interactive HTML walkthrough build / rebuild (Item 34). */
-function interactiveRow(events) {
-  const ev = last(events, ["interactive.progress", "render.interactive", "interactive.failed"]);
+/** On-demand interactive HTML walkthrough build / rebuild (Item 34), scoped per project & job. */
+function interactiveRow(events, projectSlug) {
+  const ev = latestInteractiveEvent(events, projectSlug);
   if (!ev) return null;
   if (ev.type === "render.interactive")
     return {
@@ -300,7 +300,7 @@ function lanesRow(events) {
 }
 
 /** All activity rows; running ones first, then the most recent finished one. */
-export function activityRows(events) {
+export function activityRows(events, projectSlug) {
   const rows = [
     directorRow(events),
     discoveryRow(events),
@@ -318,7 +318,7 @@ export function activityRows(events) {
       "design.finished",
     ),
     renderRow(events),
-    interactiveRow(events),
+    interactiveRow(events, projectSlug),
   ].filter(Boolean);
   const running = rows.filter((r) => r.state === "running").sort((a, b) => a.at - b.at);
   const finished = rows.filter((r) => r.state !== "running").sort((a, b) => b.at - a.at);

@@ -13,7 +13,8 @@ import { writeAnnotations } from "../src/annotations/file.ts";
 import { defaultConfig } from "../src/config.ts";
 import { ffmpeg } from "../src/media/ffmpeg.ts";
 import { ROUTE_COST } from "../src/panel/cost.ts";
-import { collapseProgress } from "../src/panel/public/logview.js";
+import { collapseProgress, latestInteractiveEvent } from "../src/panel/public/logview.js";
+import { stepOf } from "../src/panel/public/steps.js";
 import { interactivePreviewCap } from "../src/panel/server.ts";
 import { deleteRenderFiles, saveRecord, startRecord } from "../src/render/store.ts";
 import { Runtime } from "../src/runtime.ts";
@@ -196,6 +197,61 @@ test("Item 34 PR 2: cost classification & scoped capability derivation", () => {
   assert.equal(capA.length, 32);
   assert.notEqual(capA, capB, "preview cap is scoped per project slug");
   assert.notEqual(capA, "panel-secret-token-1234", "preview cap never equals panel bearer token");
+});
+
+test("Item 34 PR 2: interactive activity tracking isolates concurrent jobs & projects, collapses cleanly, and suppresses duplicate panel alerts", () => {
+  const mk = (
+    seq: number,
+    type: string,
+    project: string,
+    job: string,
+    extra: Record<string, unknown> = {},
+  ) => ({
+    seq,
+    at: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
+    type,
+    project,
+    data: { job, message: `${type} ${job}`, ...extra },
+  });
+
+  // Interleaved concurrent jobs A and B in proj-a, plus C in proj-b:
+  // A finishes while B is still running -> B MUST stay active for proj-a, and proj-b only sees C!
+  const stream = [
+    mk(1, "interactive.progress", "proj-a", "job-A", { done: 1, total: 5 }),
+    mk(2, "interactive.progress", "proj-a", "job-B", { done: 1, total: 5 }),
+    mk(3, "interactive.progress", "proj-b", "job-C", { done: 2, total: 5 }),
+    mk(4, "render.interactive", "proj-a", "job-A", { by: "panel" }),
+    mk(5, "interactive.progress", "proj-a", "job-B", { done: 3, total: 5 }),
+  ];
+
+  const activeA = latestInteractiveEvent(stream, "proj-a");
+  assert.equal(
+    activeA?.type,
+    "interactive.progress",
+    "running job B is NOT hidden when A finishes",
+  );
+  assert.equal(activeA?.data?.job, "job-B");
+
+  const activeB = latestInteractiveEvent(stream, "proj-b");
+  assert.equal(activeB?.data?.job, "job-C", "project filter prevents cross-project leakage");
+
+  // Once job B fails, proj-a settles cleanly to failed (no stuck running state)
+  const afterFail = [...stream, mk(6, "interactive.failed", "proj-a", "job-B", { by: "panel" })];
+  const settledA = latestInteractiveEvent(afterFail, "proj-a");
+  assert.equal(settledA?.type, "interactive.failed");
+  assert.equal(settledA?.data?.job, "job-B");
+
+  // collapseProgress: A finishing does NOT split B's progress into 2 rows!
+  const collapsed = collapseProgress(afterFail);
+  const bProgRows = collapsed.filter(
+    (e) => e.type === "interactive.progress" && e.data?.job === "job-B",
+  );
+  assert.equal(bProgRows.length, 1, "interleaved A terminal did not split B's progress bucket");
+  assert.equal(bProgRows[0]?.ticks, 2, "both B progress ticks collapsed into one row");
+
+  // stepOf: panel-initiated interactive.failed is suppressed (local errorToast handles it), while agent-initiated alerts!
+  assert.equal(stepOf({ type: "interactive.failed", data: { by: "panel" } })?.class, "quiet");
+  assert.equal(stepOf({ type: "interactive.failed", data: { by: "agent" } })?.class, "alert");
 });
 
 test(

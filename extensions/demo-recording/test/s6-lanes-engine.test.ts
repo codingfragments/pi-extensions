@@ -356,6 +356,27 @@ test(
         "browser-context route aborted off-origin navigations before hitting off-origin server",
       );
 
+      const analyticsLane = res.lanes.find((l) => l.area === "Analytics");
+      assert.ok(analyticsLane);
+      assert.ok(
+        analyticsLane.blockedActions.some(
+          (b) =>
+            b.action === "click" &&
+            (b.target ?? "").includes("Max rows") &&
+            /mutable control/i.test(b.reason),
+        ),
+        "Analytics blockedActions explicitly proves direct click on number input 'Max rows' was blocked",
+      );
+      assert.ok(
+        analyticsLane.blockedActions.some(
+          (b) =>
+            b.action === "click" &&
+            (b.target ?? "").includes("Include archived") &&
+            /mutable control/i.test(b.reason),
+        ),
+        "Analytics blockedActions explicitly proves direct click on checkbox 'Include archived' was blocked",
+      );
+
       const billingLane = res.lanes.find((l) => l.area === "Billing");
       assert.ok(billingLane);
       assert.equal(billingLane.status, "done");

@@ -11,11 +11,13 @@ import path from "node:path";
 import { annotationVersions, readAnnotations, writeAnnotations } from "../annotations/file.ts";
 import { logoBugStatus } from "../brand/assets.ts";
 import { listBrands, loadBrandDir } from "../brand/brand.ts";
+import { INTERACTIVE_MODES, type InteractiveMode } from "../config.ts";
 import { listAnnotationDrafts, preferredAnnotationDraft } from "../drafts/annotations.ts";
 import { findingsFor } from "../qa/findings.ts";
 import { addIgnore, listIgnores, removeIgnore } from "../qa/ignores.ts";
 import { confirmItem, qaBlocker, readQa } from "../qa/run.ts";
 import type { IgnoreScope } from "../qa/types.ts";
+import { buildInteractiveForRender } from "../render/interactive.ts";
 import { type RenderRequest, finalBlocker, latestTimelineFor } from "../render/run.ts";
 import {
   deleteRenderFiles,
@@ -32,6 +34,7 @@ import type { Runtime } from "../runtime.ts";
 import { startQa, startRender } from "../tools/render.ts";
 import { openInBrowser } from "../util/open.ts";
 import { recordInput } from "../workdir/inputs.ts";
+import { appDir } from "../workdir/layout.ts";
 import { STAGES, type Stage } from "../workdir/stages.ts";
 import { isUsable } from "../workdir/stages.ts";
 import { readState } from "../workdir/state.ts";
@@ -55,6 +58,7 @@ export function rendersView(rt: Runtime) {
       subtitles: cfg.render.subtitles,
       logoBug: cfg.render.logoBug,
       annotationTypes: cfg.render.annotationTypes,
+      interactive: cfg.render.interactive,
       annotations: state.line.annotations ?? null,
       keepDrafts: cfg.render.keepDrafts,
     },
@@ -99,6 +103,9 @@ export function rendersView(rt: Runtime) {
           f.vtt,
           f.callouts,
           f.poster,
+          f.interactive,
+          f.interactiveStandalone,
+          f.interactiveZip,
           ...(f.scenes ?? []),
           ...(f.scenesSubtitled ?? []),
           ...(f.scenesVtt ?? []),
@@ -109,7 +116,11 @@ export function rendersView(rt: Runtime) {
             const file = path.join(p.dir, v.dir, rel);
             if (fs.existsSync(file)) sizes[rel] = fs.statSync(file).size;
           }
-        return { ...v, present, sizes };
+        const interactiveBase =
+          r.kind === "final" && r.status === "done" && !r.deleted && !r.pruned && present
+            ? `/interactive/${rt.interactiveCap(p.slug)}/${encodeURIComponent(p.slug)}/v${r.version}/${encodeURIComponent(v.key)}`
+            : undefined;
+        return { ...v, present, sizes, ...(interactiveBase ? { interactiveBase } : {}) };
       }),
     })),
     legacy: legacyRenders(p.dir),
@@ -332,6 +343,40 @@ export function renderRoutes(rt: Runtime): {
           p.slug,
         );
         return { deleted: v, bytes };
+      },
+      /** { version, variant?, mode? } → build interactive walkthrough HTML/zip on demand for a completed final render (no MP4 re-encode). */
+      "render-interactive": async (body, ctx) => {
+        const p = requireProject();
+        const cfg = rt.getConfig();
+        const v = Number(body.version);
+        if (!Number.isInteger(v) || v < 1) throw new Error('"version" must be a positive integer');
+        const rawMode = body.mode === undefined ? "both" : String(body.mode);
+        if (rawMode === "none" || !(INTERACTIVE_MODES as readonly string[]).includes(rawMode)) {
+          throw new Error('"mode" must be one of bundle, standalone, both');
+        }
+        const mode = rawMode as Exclude<InteractiveMode, "none">;
+        const variantKey =
+          typeof body.variant === "string" && body.variant.trim() ? body.variant.trim() : undefined;
+        const results = await buildInteractiveForRender({
+          projectDir: p.dir,
+          appDir: appDir(cfg.root, p.app.slug),
+          config: cfg,
+          version: v,
+          ...(variantKey ? { variantKey } : {}),
+          mode,
+          signal: ctx?.signal,
+        });
+        rt.bus.publish(
+          "render.interactive",
+          {
+            version: v,
+            mode,
+            variants: results.map((r) => r.variantKey),
+            message: `render v${v}: built interactive (${mode}) for ${results.map((r) => r.variantKey).join(", ")}`,
+          },
+          p.slug,
+        );
+        return { version: v, mode, results };
       },
       /** { version, variant } → one zip with everything of the variant (built once, cached). */
       "render-zip": async (body) => {

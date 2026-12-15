@@ -19,7 +19,7 @@ Decisions D59–D68 in [VISION.md](VISION.md).
 ## Contents
 
 - [Draft and final](#draft-and-final)
-- [Options](#options): [annotations](#annotation-selection) · [brands](#brands) · [subtitles](#subtitles) · [logo bug](#logo-bug)
+- [Options](#options): [annotations](#annotation-selection) · [brands](#brands) · [subtitles](#subtitles) · [logo bug](#logo-bug) · [interactive HTML walkthrough](#interactive-html-walkthrough)
 - [What a render produces](#what-a-render-produces)
 - [The Render tab](#the-render-tab)
 - [Accepting the deliverable](#accepting-the-deliverable)
@@ -141,7 +141,7 @@ names (`…_final-v8_…`), never the old one's.
   - **Annotations:** the version (accepted ones marked ✔, the working line
     marked; for drafts also *unsaved changes* and *none*), and which types to
     include.
-  - **Look:** brands (several at once), burn in subtitles, logo bug.
+  - **Look:** brands (several at once), burn in subtitles, logo bug, and **Interactive HTML walkthrough** (final renders only: `none`, `bundle`, `standalone`, or `both`).
 
   **Render** starts a background job (progress below and in the Activity drawer;
   **Cancel** stops it). One render at a time.
@@ -162,6 +162,17 @@ names (`…_final-v8_…`), never the old one's.
     below the header while the findings scroll; the variants table is below,
     full width. A draft, with no quality check, keeps one wide player.
 - **Legacy renders** — collapsed at the bottom ([below](#legacy-renders)).
+
+---
+
+## Interactive HTML walkthrough
+
+Final renders can also produce a self-contained, zero-CDN interactive HTML deliverable without re-encoding the MP4 (opt-in via `render.interactive` in Config, the **Custom render…** modal, **Download → Build interactive walkthrough**, `demo_rec_render(action="interactive")`, or `/demo render interactive [vN] [bundle|standalone|both]`):
+
+- **`bundle`** — `interactive/index.html` + sibling `./<full>.mp4` + downloadable `interactive.zip` (branded hero, synced chapters sidebar, KPI proof strip from `USE`/value/strength findings, redaction-safe screenshots extracted directly from the rendered MP4, lightbox, and searchable clickable transcript).
+- **`standalone`** — a single zero-MP4 `interactive/standalone.html` with a keyframe slide stage driven by embedded compact audio (or silent timer fallback), resolved callout overlays from `_callouts.srt`, chapters, gallery, and transcript.
+- **`<project>/interactive.json`** — optional strictly validated override file for custom `eyebrow`, `summary`, `kpis`, `referenceCards`, `ctaUrl` (`http`/`https` only), or `hideGallery`.
+- **Sandboxed panel preview** — the panel serves previews at `/interactive/<cap>/<slug>/v<N>/<variant>/<file>` using a per-project HMAC capability token (never the panel bearer token) and `Content-Security-Policy: sandbox allow-scripts allow-downloads` (opaque origin `null`, blocking `sessionStorage` and `/api/*`).
 
 ---
 

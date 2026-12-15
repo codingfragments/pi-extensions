@@ -20,20 +20,26 @@ export function quickRenderPlan(data) {
     const subtitles = defaults.subtitles === true;
     const logoBug = defaults.logoBug !== false;
     const annotationTypes = defaults.annotationTypes ?? "all";
+    const interactive = defaults.interactive ?? "none";
     const acc = (data.annotationVersions ?? []).find((v) => v.accepted && v.usable);
     const ann = defaults.annotations ?? acc?.version ?? null;
     const brandWord = brands.length > 1 ? `${brands.length} brands` : brands[0];
     return {
       kind: "final",
       label: `Render final · ${brandWord}${subtitles ? " · subtitles" : ""}`,
-      summary: `Final${ann !== null ? ` · annotations v${ann}` : ""} · ${brands.join(", ")}${subtitles ? " · subtitles" : ""}`,
+      summary: `Final${ann !== null ? ` · annotations v${ann}` : ""} · ${brands.join(", ")}${subtitles ? " · subtitles" : ""}${interactive !== "none" ? ` · interactive (${interactive})` : ""}`,
       disabled: !brands.length,
       blockedFinalWhy: null,
       body: {
         kind: "final",
         ...(ann !== null ? { annotations: ann } : {}),
         brands,
-        options: { annotationTypes, subtitles, logoBug },
+        options: {
+          annotationTypes,
+          subtitles,
+          logoBug,
+          ...(interactive !== "none" ? { interactive } : {}),
+        },
       },
     };
   }

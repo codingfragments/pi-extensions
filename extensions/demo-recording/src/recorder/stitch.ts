@@ -236,17 +236,18 @@ export function stitchChainCaptures(opts: {
       });
     }
 
+    const shiftEvent = (ev: TakeEvent): TakeEvent => {
+      const shifted: TakeEvent = { ...ev, t: Math.round((ev.t ?? 0) + offset) };
+      if (ev.type === "inflight-fix" && ev.data && typeof ev.data.atMs === "number") {
+        shifted.data = { ...ev.data, atMs: Math.round(ev.data.atMs + offset) };
+      }
+      return shifted;
+    };
+
     // Shift & merge events (drop per-chain take-start / take-end wrappers; shift nested inflight-fix atMs too).
     for (const ev of art.events) {
       if (ev.type === "take-start" || ev.type === "take-end") continue;
-      const shiftedEv: TakeEvent = {
-        ...ev,
-        t: Math.round(ev.t + offset),
-      };
-      if (ev.type === "inflight-fix" && ev.data && typeof ev.data.atMs === "number") {
-        shiftedEv.data = { ...ev.data, atMs: Math.round(ev.data.atMs + offset) };
-      }
-      stitchedEvents.push(shiftedEv);
+      stitchedEvents.push(shiftEvent(ev));
     }
 
     // Shift & merge layout snapshots.
@@ -264,7 +265,7 @@ export function stitchChainCaptures(opts: {
     );
     for (const att of chainAttempts) {
       const shiftedAttemptEvents = Array.isArray(att.events)
-        ? (att.events as TakeEvent[]).map((e) => ({ ...e, t: Math.round((e.t ?? 0) + offset) }))
+        ? (att.events as TakeEvent[]).map(shiftEvent)
         : att.events;
       stitchedAttempts.push({
         ...att,

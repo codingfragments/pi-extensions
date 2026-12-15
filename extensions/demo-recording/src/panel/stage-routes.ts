@@ -132,12 +132,20 @@ export function liveFrame(
         if (fs.existsSync(wf)) candidateDirs.push(wf);
       }
     }
+    const frameOrder = (name: string): [number, number] => {
+      const m = /^s(\d+)-(\d+)\.jpg$/.exec(name);
+      return m ? [Number(m[1]), Number(m[2])] : [0, 0];
+    };
     let best: { file: string; mtimeMs: number } | null = null;
     for (const dir of candidateDirs) {
       const newest = fs
         .readdirSync(dir)
         .filter((f) => f.endsWith(".jpg"))
-        .sort()
+        .sort((a, b) => {
+          const [sa, fa] = frameOrder(a);
+          const [sb, fb] = frameOrder(b);
+          return sa !== sb ? sa - sb : fa !== fb ? fa - fb : a.localeCompare(b);
+        })
         .at(-1);
       if (!newest) continue;
       const file = path.join(dir, newest);

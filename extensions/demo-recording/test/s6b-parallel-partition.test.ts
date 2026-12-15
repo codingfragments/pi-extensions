@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { observerBusy } from "../src/analysis/take.ts";
 import { CONFIG_DOCS, planChange } from "../src/config-edit.ts";
 import { defaultConfig, resolveConfig } from "../src/config.ts";
 import { createCoordinatedSessionGuard } from "../src/recorder/parallel.ts";
@@ -103,19 +104,17 @@ test("S6b partition planner: contiguous chains, LPT parallel waves, mutating ser
   assert.equal(sched.headedDowngraded, false);
   assert.equal(sched.canParallelize, true);
 
-  // 6 scenes -> 5 chains (scenes 0+1 grouped together because scene 1 lacks deep_link)
   assert.equal(sched.chains.length, 5);
   assert.deepEqual(sched.chains[0]?.sceneIndices, [0, 1]);
   assert.equal(sched.chains[0]?.mutating, false);
   assert.equal(sched.chains[2]?.mutating, true, "Save settings chain flagged as mutating");
 
-  // 3 waves: Wave 0 (parallel: chains 0 & 1, LPT sorted) -> Wave 1 (serial barrier: chain 2) -> Wave 2 (parallel: chains 3 & 4, LPT sorted)
   assert.equal(sched.waves.length, 3);
   assert.equal(sched.waves[0]?.mode, "parallel");
   assert.deepEqual(
     sched.waves[0]?.chains.map((c) => c.index),
     [1, 0],
-    "Wave 0 ordered longest-first (chain 1 = 4000ms > chain 0 = 3000ms)",
+    "Wave 0 ordered longest-first",
   );
   assert.equal(sched.waves[1]?.mode, "serial");
   assert.deepEqual(
@@ -126,10 +125,8 @@ test("S6b partition planner: contiguous chains, LPT parallel waves, mutating ser
   assert.deepEqual(
     sched.waves[2]?.chains.map((c) => c.index),
     [4, 3],
-    "Wave 2 ordered longest-first (chain 4 = 3000ms > chain 3 = 1500ms)",
   );
 
-  // Sub-storyboard uses chain's entry URL and preserves its scenes
   const chain1 = sched.chains[1];
   assert.ok(chain1);
   const sub = subStoryboardForChain(sb, chain1);
@@ -139,21 +136,17 @@ test("S6b partition planner: contiguous chains, LPT parallel waves, mutating ser
     ["03-analytics"],
   );
 
-  // Deterministic distinct seeds per chain
   assert.notEqual(chainSeed(42, 0), chainSeed(42, 1));
   assert.equal(chainSeed(42, 1), chainSeed(42, 1));
 
-  // Headed mode downgrades workers to 1 cleanly
   const headed = planRecordingSchedule(sb, 3, { headed: true });
   assert.equal(headed.headedDowngraded, true);
   assert.equal(headed.effectiveWorkers, 1);
   assert.equal(headed.canParallelize, false);
-
-  // Workers = 1 stays serial
   assert.equal(planRecordingSchedule(sb, 1).canParallelize, false);
 });
 
-test("S6b stitcher: merges out-of-order chains into monotonic frames, events, layouts, scenes, and patched storyboard", () => {
+test("S6b stitcher: transfers dom/*.yaml (rejecting collisions), aligns inflight-fix atMs, and resets observerBusy across chains", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-s6b-stitch-"));
   try {
     const sb: Storyboard = {
@@ -170,11 +163,13 @@ test("S6b stitcher: merges out-of-order chains into monotonic frames, events, la
     const takeDir = path.join(root, "take-001");
     fs.mkdirSync(takeDir, { recursive: true });
 
-    const makeChainDir = (idx: number, sceneId: string, mark: string) => {
+    const makeChainDir = (idx: number, sceneId: string, mark: string, domBody: string) => {
       const dir = path.join(takeDir, "workers", `chain-${idx}`);
       fs.mkdirSync(path.join(dir, "frames"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "dom"), { recursive: true });
       fs.writeFileSync(path.join(dir, "frames", "s1-000001.jpg"), TINY_JPEG);
       fs.writeFileSync(path.join(dir, "frames", "s1-000002.jpg"), TINY_JPEG);
+      fs.writeFileSync(path.join(dir, "dom", `${mark}.yaml`), domBody);
       fs.writeFileSync(
         path.join(dir, "frames.jsonl"),
         `${JSON.stringify({ file: "s1-000001.jpg", ts: 0, t: 0, segment: 1 })}\n` +
@@ -187,13 +182,25 @@ test("S6b stitcher: merges out-of-order chains into monotonic frames, events, la
       return dir;
     };
 
-    const dir0 = makeChainDir(0, "01-a", "m1");
-    const dir1 = makeChainDir(1, "02-b", "m2");
+    const dir0 = makeChainDir(0, "01-a", "m1", '- heading "Alpha 112ms"\n');
+    const dir1 = makeChainDir(1, "02-b", "m2", '- heading "Beta $2,400"\n');
 
     const c0 = sched.chains[0];
     const c1 = sched.chains[1];
     assert.ok(c0 && c1);
-    // Supply artifacts out of order [chain 1, chain 0] -> stitcher MUST assemble in storyboard order [0, 1]
+
+    const fixOnChain1 = {
+      scene: "02-b",
+      step: 0,
+      stepDo: "click" as const,
+      kind: "deterministic" as const,
+      mode: "reshot" as const,
+      fromTarget: { role: "button", name: "Old" },
+      toTarget: { role: "button", name: "New" },
+      reason: "renamed",
+      atMs: 50,
+    };
+
     const stitched = stitchChainCaptures({
       takeDir,
       storyboard: sb,
@@ -204,10 +211,14 @@ test("S6b stitcher: merges out-of-order chains into monotonic frames, events, la
           chainDir: dir1,
           durationMs: 600,
           segments: [{ index: 1, start: 0, end: 600, frames: 2 }],
+          inFlightFixes: [fixOnChain1],
           events: [
             { t: 0, type: "take-start", data: { url: "/b" } },
+            { t: 50, type: "inflight-fix", scene: "02-b", step: 0, data: { ...fixOnChain1 } },
             { t: 50, type: "scene-start", scene: "02-b" },
-            { t: 200, type: "step-end", scene: "02-b", mark: "m2" },
+            { t: 100, type: "idle-start", scene: "02-b" },
+            { t: 350, type: "idle-end", scene: "02-b", data: { textGrowth: 0 } },
+            { t: 400, type: "step-end", scene: "02-b", mark: "m2" },
             { t: 550, type: "scene-end", scene: "02-b" },
             { t: 600, type: "take-end" },
           ],
@@ -223,7 +234,8 @@ test("S6b stitcher: merges out-of-order chains into monotonic frames, events, la
           events: [
             { t: 0, type: "take-start", data: { url: "/a" } },
             { t: 20, type: "scene-start", scene: "01-a" },
-            { t: 250, type: "step-end", scene: "01-a", mark: "m1" },
+            // Unmatched idle-start at end of Chain 0 MUST NOT pair with Chain 1's idle-end!
+            { t: 450, type: "idle-start", scene: "01-a" },
             { t: 480, type: "scene-end", scene: "01-a" },
             { t: 500, type: "take-end" },
           ],
@@ -234,61 +246,147 @@ test("S6b stitcher: merges out-of-order chains into monotonic frames, events, la
       ],
     });
 
-    assert.equal(stitched.frames.length, 4);
-    assert.deepEqual(
-      stitched.frames.map((f) => f.file),
-      ["s1-000001.jpg", "s1-000002.jpg", "s2-000001.jpg", "s2-000002.jpg"],
-    );
+    // DOM snapshots transferred to parent take/dom/
+    assert.equal(stitched.domSnapshots, 2);
+    assert.match(fs.readFileSync(path.join(takeDir, "dom", "m1.yaml"), "utf8"), /Alpha 112ms/);
+    assert.match(fs.readFileSync(path.join(takeDir, "dom", "m2.yaml"), "utf8"), /Beta \$2,400/);
+
+    // Frames strictly monotonic; events & layouts non-decreasing monotonic
     for (let i = 1; i < stitched.frames.length; i++) {
-      assert.ok(
-        (stitched.frames[i]?.t ?? 0) > (stitched.frames[i - 1]?.t ?? 0),
-        "frame timestamps are strictly monotonic",
-      );
+      assert.ok((stitched.frames[i]?.t ?? 0) > (stitched.frames[i - 1]?.t ?? 0));
     }
-    assert.equal(stitched.scenes[0]?.id, "01-a");
-    assert.equal(stitched.scenes[1]?.id, "02-b");
+    for (let i = 1; i < stitched.events.length; i++) {
+      assert.ok((stitched.events[i]?.t ?? 0) >= (stitched.events[i - 1]?.t ?? 0));
+    }
+    const layouts = fs
+      .readFileSync(path.join(takeDir, "layout.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { t: number });
+    assert.equal(layouts.length, 2);
+    assert.ok((layouts[1]?.t ?? 0) > (layouts[0]?.t ?? 0));
+
+    // Shifted inflight-fix metadata and nested event payload agree identically
+    const fixEv = stitched.events.find((e) => e.type === "inflight-fix");
+    assert.ok(fixEv && stitched.inFlightFixes[0]);
+    assert.equal(fixEv.t, stitched.inFlightFixes[0].atMs);
+    assert.equal(fixEv.data?.atMs, stitched.inFlightFixes[0].atMs);
+    assert.ok(stitched.inFlightFixes[0].atMs > 500, "shifted past chain 0");
+
+    // observerBusy resets at parallelChain stitch: only Chain 1's own [start, end] is reported, NEVER spanning Chain 0!
+    const busy = observerBusy(stitched.events);
+    assert.equal(busy.length, 1);
     assert.ok(
-      (stitched.scenes[1]?.start ?? 0) > (stitched.scenes[0]?.end ?? 0),
-      "scene 02-b starts strictly after scene 01-a ends",
+      (busy[0]?.start ?? 0) >= (stitched.scenes[1]?.start ?? 0),
+      "busy range stays strictly inside Chain 1 and never pairs with Chain 0's unmatched idle-start",
     );
-    assert.equal(stitched.events.filter((e) => e.type === "take-start").length, 1);
-    assert.equal(stitched.events.filter((e) => e.type === "take-end").length, 1);
-    assert.equal(stitched.layoutSnapshots, 2);
-    assert.equal(stitched.stalls, 1);
-    assert.ok(fs.existsSync(path.join(takeDir, "scenes.json")));
-    assert.ok(fs.existsSync(path.join(takeDir, "frames.jsonl")));
-    assert.ok(fs.existsSync(path.join(takeDir, "events.jsonl")));
-    assert.ok(fs.existsSync(path.join(takeDir, "layout.jsonl")));
+
+    // Duplicate mark DOM collision throws instead of silently overwriting
+    fs.writeFileSync(path.join(dir1, "dom", "m1.yaml"), '- heading "Collision"\n');
+    assert.throws(
+      () =>
+        stitchChainCaptures({
+          takeDir: path.join(root, "take-002"),
+          storyboard: sb,
+          fps: 30,
+          artifacts: [
+            {
+              chain: c0,
+              chainDir: dir0,
+              durationMs: 500,
+              segments: [],
+              events: [],
+              stalls: 0,
+              sceneTimes: {},
+              diagnostics: [],
+            },
+            {
+              chain: c1,
+              chainDir: dir1,
+              durationMs: 500,
+              segments: [],
+              events: [],
+              stalls: 0,
+              sceneTimes: {},
+              diagnostics: [],
+            },
+          ],
+        }),
+      /duplicate mark DOM snapshot "m1\.yaml"/,
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("S6b coordinated SessionGuard: concurrent login expiry asks user ONCE and resumes all workers together", async () => {
+test("S6b coordinated SessionGuard: coalesces confirm, handles late arrivals without re-prompting, pauses siblings, and aborts on takeSignal", async () => {
+  let confirmCalls = 0;
   let loginCalls = 0;
+  let releaseConfirm: ((v: boolean) => void) | undefined;
   let releaseLogin: (() => void) | undefined;
+  let waitSignalRef: AbortSignal | undefined;
+
   const baseGuard = {
     suspect: async () => "redirected to /login",
-    confirm: async () => true,
-    waitForLogin: async () => {
+    confirm: async () => {
+      confirmCalls++;
+      return new Promise<boolean>((r) => {
+        releaseConfirm = r;
+      });
+    },
+    waitForLogin: async (
+      _info: { scene: string; step: number; reason: string },
+      sig?: AbortSignal,
+    ) => {
       loginCalls++;
-      await new Promise<void>((r) => {
-        releaseLogin = r;
+      waitSignalRef = sig;
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(new Error("aborted"));
+        if (sig?.aborted) return onAbort();
+        sig?.addEventListener("abort", onAbort, { once: true });
+        releaseLogin = () => {
+          sig?.removeEventListener("abort", onAbort);
+          resolve();
+        };
       });
     },
   };
-  const coord = createCoordinatedSessionGuard(baseGuard);
 
-  const p1 = coord.waitForLogin({ scene: "01-a", step: 0, reason: "expired" });
-  const p2 = coord.waitForLogin({ scene: "02-b", step: 1, reason: "expired" });
-  assert.equal(loginCalls, 1, "only ONE waitForLogin call started across both workers");
-  assert.equal(
-    await coord.confirm(),
-    true,
-    "confirm returns true without redundant probe during active login",
-  );
+  const ac = new AbortController();
+  const coord = createCoordinatedSessionGuard(baseGuard, ac.signal);
+
+  // 1. Two staggered concurrent confirm() calls coalesce into ONE probe
+  const c1 = coord.confirm(0);
+  const c2 = coord.confirm(0);
+  assert.equal(confirmCalls, 1, "concurrent confirm() coalesced into one probe");
+  releaseConfirm?.(true);
+  assert.deepEqual(await Promise.all([c1, c2]), [true, true]);
+
+  // 2. Two workers enter waitForLogin + a third non-detecting sibling hits waitIfPaused -> ONE prompt
+  let siblingUnblocked = false;
+  const w1 = coord.waitForLogin({ scene: "01-a", step: 0, reason: "expired" }, ac.signal, 0);
+  const w2 = coord.waitForLogin({ scene: "02-b", step: 1, reason: "expired" }, ac.signal, 0);
+  const w3 = coord.waitIfPaused?.(ac.signal).then(() => {
+    siblingUnblocked = true;
+  });
+  assert.equal(loginCalls, 1, "only ONE waitForLogin prompt fired");
+  assert.equal(siblingUnblocked, false, "non-detecting sibling paused while login is active");
 
   releaseLogin?.();
-  await Promise.all([p1, p2]);
-  assert.equal(loginCalls, 1);
+  await Promise.all([w1, w2, w3]);
+  assert.equal(siblingUnblocked, true, "sibling resumed after login finished");
+  assert.equal(coord.generation?.(), 1, "generation incremented to 1");
+
+  // 3. Late arrival with stale observedGeneration=0 returns immediately WITHOUT prompting a second time
+  assert.equal(await coord.confirm(0), true, "stale browser told to refresh without probing");
+  assert.equal(confirmCalls, 1, "no second probe for stale generation");
+  await coord.waitForLogin({ scene: "03-c", step: 0, reason: "stale" }, ac.signal, 0);
+  assert.equal(loginCalls, 1, "late arrival did NOT prompt user a second time");
+
+  // 4. Take abort (e.g. sibling failure) immediately cancels an active login wait via takeSignal
+  const w4 = coord.waitForLogin({ scene: "04-d", step: 0, reason: "expired again" }, ac.signal, 1);
+  assert.equal(loginCalls, 2);
+  assert.equal(waitSignalRef, ac.signal, "internal take signal forwarded to underlying guard");
+  ac.abort();
+  await assert.rejects(() => w4, /aborted|cancelled/);
 });

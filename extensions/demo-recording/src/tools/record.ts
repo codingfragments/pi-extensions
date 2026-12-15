@@ -207,7 +207,9 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
         }),
       ),
       workers: Type.Optional(
-        Type.Number({
+        Type.Integer({
+          minimum: 1,
+          maximum: 4,
           description:
             "Opt-in parallel recording workers for independent scenes (1–4; default from recording.workers config; auto-falls back to 1 when headed)",
         }),
@@ -235,6 +237,10 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       const sb = readStoryboard(p.dir, version);
       if (!sb) throw new Error(`approved storyboard v${version} is missing on disk`);
       const cfg = rt.getConfig();
+      const requestedWorkers = params.workers ?? cfg.recording.workers;
+      if (!Number.isInteger(requestedWorkers) || requestedWorkers < 1 || requestedWorkers > 4) {
+        throw new Error(`"workers" must be a whole number from 1 to 4 (got ${requestedWorkers})`);
+      }
       if (rt.jobs.running("record")) throw new Error("a recording is already running");
       const target = spendTarget("take", version);
       if (!rt.grants.has("take", p.slug, target)) {
@@ -284,10 +290,6 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       if (!rt.grants.consume("take", p.slug, target)) throw notAllowed("take", target);
       // the Recording tab's "show the browser window" reaches the take even when the Director does not pass it on
       const headed = params.headed ?? readTakeRequest(p.dir, version)?.headed ?? false;
-      const requestedWorkers = params.workers ?? cfg.recording.workers;
-      if (!Number.isInteger(requestedWorkers) || requestedWorkers < 1 || requestedWorkers > 4) {
-        throw new Error(`"workers" must be a whole number from 1 to 4 (got ${requestedWorkers})`);
-      }
       clearTakeRequest(p.dir);
       const job = rt.jobs.start<TakeResult>(
         "record",

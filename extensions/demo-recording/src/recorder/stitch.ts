@@ -1,8 +1,9 @@
 /**
  * S6b deterministic chain stitcher: merges isolated per-chain worker captures
  * (in exact storyboard order) into ONE standard `takes/take-NNN/` directory
- * (`frames/`, `frames.jsonl`, `events.jsonl`, `layout.jsonl`, `attempts.jsonl`,
- * `scenes.json`), ready for `encodeMaster()` and every downstream stage.
+ * (`frames/`, `dom/`, `frames.jsonl`, `events.jsonl`, `layout.jsonl`,
+ * `attempts.jsonl`, `scenes.json`), ready for `encodeMaster()` and every
+ * downstream consumer (`analyzeTake`, voice-over, sync edit, annotations, QA).
  */
 
 import fs from "node:fs";
@@ -41,6 +42,7 @@ export interface StitchedTake {
   scenes: SceneSpan[];
   durationMs: number;
   layoutSnapshots: number;
+  domSnapshots: number;
   stalls: number;
   sceneTimes: Record<string, { timeMs?: number; madeMs: number; heldMs: number; shortMs: number }>;
   inFlightFixes: InFlightFixRecord[];
@@ -81,9 +83,36 @@ export function computeSceneSpans(events: TakeEvent[], sb: Storyboard): SceneSpa
 }
 
 /**
+ * Collect rejected attempts from any worker chain directories into `<takeDir>/attempts.jsonl`
+ * (used on failure paths so `readFailedTake`, storyboard confidence, and the panel always find evidence).
+ */
+export function mergeWorkerAttempts(takeDir: string, workersRoot: string): number {
+  if (!fs.existsSync(workersRoot)) return 0;
+  const entries = fs
+    .readdirSync(workersRoot)
+    .filter((d) => /^chain-\d+$/.test(d))
+    .sort((a, b) => Number(a.slice(6)) - Number(b.slice(6)));
+  const merged: Record<string, unknown>[] = [];
+  for (const name of entries) {
+    const chainIdx = Number(name.slice(6));
+    const file = path.join(workersRoot, name, "attempts.jsonl");
+    for (const att of readJsonl<Record<string, unknown>>(file)) {
+      merged.push({ ...att, chain: chainIdx, localClock: true });
+    }
+  }
+  if (merged.length) {
+    fs.writeFileSync(
+      path.join(takeDir, "attempts.jsonl"),
+      merged.map((a) => `${JSON.stringify(a)}\n`).join(""),
+    );
+  }
+  return merged.length;
+}
+
+/**
  * Stitch ordered per-chain captures into `takeDir`, producing byte-compatible
- * take artifacts (`frames/`, `frames.jsonl`, `events.jsonl`, `layout.jsonl`,
- * `attempts.jsonl`, `scenes.json`).
+ * take artifacts (`frames/`, `dom/`, `frames.jsonl`, `events.jsonl`,
+ * `layout.jsonl`, `attempts.jsonl`, `scenes.json`).
  */
 export function stitchChainCaptures(opts: {
   takeDir: string;
@@ -93,7 +122,9 @@ export function stitchChainCaptures(opts: {
 }): StitchedTake {
   const ordered = [...opts.artifacts].sort((a, b) => a.chain.index - b.chain.index);
   const framesDir = path.join(opts.takeDir, "frames");
+  const domDir = path.join(opts.takeDir, "dom");
   fs.mkdirSync(framesDir, { recursive: true });
+  fs.mkdirSync(domDir, { recursive: true });
 
   const frameGapMs = Math.max(1, Math.round(1000 / Math.max(1, opts.fps)));
   const stitchedFrames: StitchedFrame[] = [];
@@ -108,10 +139,12 @@ export function stitchChainCaptures(opts: {
     { timeMs?: number; madeMs: number; heldMs: number; shortMs: number }
   > = {};
   const mergedStoryboard: Storyboard = structuredClone(opts.storyboard);
+  const seenDomMarks = new Set<string>();
 
   let offset = 0;
   let globalSeg = 0;
   let totalStalls = 0;
+  let domSnapshots = 0;
   let frameSize: { width: number; height: number } | undefined;
 
   const firstStartUrl =
@@ -139,6 +172,23 @@ export function stitchChainCaptures(opts: {
         const globalIdx = art.chain.sceneIndices[j] as number;
         const patchedScene = art.patchedStoryboard.scenes[j];
         if (patchedScene) mergedStoryboard.scenes[globalIdx] = structuredClone(patchedScene);
+      }
+    }
+
+    // Transfer mark DOM accessibility snapshots (`dom/*.yaml`) into parent `<take>/dom/` (reject collisions).
+    const chainDomDir = path.join(art.chainDir, "dom");
+    if (fs.existsSync(chainDomDir)) {
+      for (const file of fs.readdirSync(chainDomDir).filter((f) => f.endsWith(".yaml"))) {
+        if (seenDomMarks.has(file)) {
+          throw new Error(
+            `duplicate mark DOM snapshot "${file}" across parallel chains (marks must be unique across scenes)`,
+          );
+        }
+        seenDomMarks.add(file);
+        const src = path.join(chainDomDir, file);
+        const dst = path.join(domDir, file);
+        fs.copyFileSync(src, dst);
+        domSnapshots++;
       }
     }
 
@@ -186,13 +236,17 @@ export function stitchChainCaptures(opts: {
       });
     }
 
-    // Shift & merge events (drop per-chain take-start / take-end wrappers).
+    // Shift & merge events (drop per-chain take-start / take-end wrappers; shift nested inflight-fix atMs too).
     for (const ev of art.events) {
       if (ev.type === "take-start" || ev.type === "take-end") continue;
-      stitchedEvents.push({
+      const shiftedEv: TakeEvent = {
         ...ev,
         t: Math.round(ev.t + offset),
-      });
+      };
+      if (ev.type === "inflight-fix" && ev.data && typeof ev.data.atMs === "number") {
+        shiftedEv.data = { ...ev.data, atMs: Math.round(ev.data.atMs + offset) };
+      }
+      stitchedEvents.push(shiftedEv);
     }
 
     // Shift & merge layout snapshots.
@@ -204,15 +258,22 @@ export function stitchChainCaptures(opts: {
       });
     }
 
-    // Merge attempts.jsonl with chain metadata.
+    // Merge attempts.jsonl with chain metadata and shifted event timestamps onto the take clock.
     const chainAttempts = readJsonl<Record<string, unknown>>(
       path.join(art.chainDir, "attempts.jsonl"),
     );
     for (const att of chainAttempts) {
-      stitchedAttempts.push({ ...att, chain: art.chain.index });
+      const shiftedAttemptEvents = Array.isArray(att.events)
+        ? (att.events as TakeEvent[]).map((e) => ({ ...e, t: Math.round((e.t ?? 0) + offset) }))
+        : att.events;
+      stitchedAttempts.push({
+        ...att,
+        ...(shiftedAttemptEvents !== undefined ? { events: shiftedAttemptEvents } : {}),
+        chain: art.chain.index,
+      });
     }
 
-    // Shift & collect in-flight fixes in storyboard order.
+    // Shift & collect in-flight fixes in storyboard order (consistent with shifted inflight-fix events).
     for (const fix of art.inFlightFixes ?? []) {
       stitchedFixes.push({
         ...fix,
@@ -243,7 +304,7 @@ export function stitchChainCaptures(opts: {
   );
   stitchedEvents.push({ t: durationMs, type: "take-end" });
 
-  // Ensure monotonic sort on events and layouts.
+  // Non-decreasing monotonic order on events and layouts (same-ms boundary events keep insertion order).
   stitchedEvents.sort((a, b) => a.t - b.t);
   stitchedLayouts.sort((a, b) => a.t - b.t);
 
@@ -277,6 +338,7 @@ export function stitchChainCaptures(opts: {
     scenes,
     durationMs,
     layoutSnapshots: stitchedLayouts.length,
+    domSnapshots,
     stalls: totalStalls,
     sceneTimes: stitchedSceneTimes,
     inFlightFixes: stitchedFixes,

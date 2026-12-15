@@ -83,23 +83,38 @@ export interface FaultInjection {
  */
 export interface SessionGuard {
   suspect: (page: Page) => Promise<string | undefined>;
-  confirm: () => Promise<boolean>;
-  waitForLogin: (info: { scene: string; step: number; reason: string }) => Promise<void>;
+  confirm: (observedGeneration?: number) => Promise<boolean>;
+  waitForLogin: (
+    info: { scene: string; step: number; reason: string },
+    signal?: AbortSignal,
+    observedGeneration?: number,
+  ) => Promise<void>;
+  /** Optional (S6b): current take-wide login generation so stale browsers refresh without re-prompting. */
+  generation?: () => number;
+  /** Optional (S6b): pause at step/chain boundaries while another worker is handling login expiry. */
+  waitIfPaused?: (signal?: AbortSignal) => Promise<void>;
 }
 
 class SessionExpiredError extends Error {
   scene: string;
   step: number;
   reason: string;
-  constructor(scene: string, step: number, reason: string) {
+  observedGeneration: number;
+  constructor(scene: string, step: number, reason: string, observedGeneration = 0) {
     super(`the login expired in scene ${scene}, step ${step}: ${reason}`);
     this.scene = scene;
     this.step = step;
     this.reason = reason;
+    this.observedGeneration = observedGeneration;
   }
 }
 
 export interface SharedFixBudget {
+  used: number;
+  max: number;
+}
+
+export interface SharedStallBudget {
   used: number;
   max: number;
 }
@@ -175,6 +190,8 @@ export interface RecordOptions {
   overrideTakeDir?: string;
   /** Internal (S6b): shared atomic counter capping in-flight fixes across all parallel workers. */
   sharedFixBudget?: SharedFixBudget;
+  /** Internal (S6b): shared atomic counter enforcing `maxStalls` take-wide across all parallel workers. */
+  sharedStallBudget?: SharedStallBudget;
   /** Internal (S6b): omit initial lead-in pause on non-first chains. */
   skipLeadIn?: boolean;
   /** Internal (S6b): omit final tail pause on non-last chains. */
@@ -725,6 +742,8 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
   };
 
   let session: BrowserSession | undefined;
+  /** Login generation of the currently open browser context (S6b coordinated refresh). */
+  let browserAuthGen = opts.sessionGuard?.generation?.() ?? 0;
   /** Marks the processes of the current browser, so a frozen one can be found and killed. */
   let marker = newMarker();
   let capturing = false;
@@ -754,6 +773,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
   /** (Re)open the browser with the cursor overlay and observers wired to the log. */
   const openBrowser = async (): Promise<BrowserSession> => {
     marker = newMarker();
+    browserAuthGen = opts.sessionGuard?.generation?.() ?? 0;
     const s = await openSession({
       viewport: opts.viewport,
       marker,
@@ -973,6 +993,19 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
           let heldMs = 0;
           for (const [i, step] of scene.steps.entries()) {
             checkCancel();
+            if (opts.sessionGuard?.waitIfPaused) {
+              await opts.sessionGuard.waitIfPaused(opts.signal);
+              checkCancel();
+              const curGen = opts.sessionGuard.generation?.() ?? 0;
+              if (curGen > browserAuthGen) {
+                throw new SessionExpiredError(
+                  scene.id,
+                  i,
+                  "another worker refreshed the saved login",
+                  browserAuthGen,
+                );
+              }
+            }
             progress.startStep(k, i);
             report();
             const f = opts.faultInjection;
@@ -1096,14 +1129,26 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
             stepRun = undefined;
             // a saved login that has expired shows as a login page: look after every step, confirm only when it does
             if (opts.sessionGuard) {
+              const curGen = opts.sessionGuard.generation?.() ?? 0;
+              if (curGen > browserAuthGen) {
+                throw new SessionExpiredError(
+                  scene.id,
+                  i,
+                  "another worker refreshed the saved login",
+                  browserAuthGen,
+                );
+              }
               const url = c.page.url();
               const why = clearedUrls.has(url)
                 ? undefined
                 : await opts.sessionGuard.suspect(c.page);
               if (why) {
-                if (await opts.sessionGuard.confirm())
-                  throw new SessionExpiredError(scene.id, i, why);
-                clearedUrls.add(url); // a page that looks like a login but is not: not asked again
+                if (await opts.sessionGuard.confirm(browserAuthGen))
+                  throw new SessionExpiredError(scene.id, i, why, browserAuthGen);
+                // Only cache the URL as cleared when login generation did not advance during confirm.
+                if ((opts.sessionGuard.generation?.() ?? 0) === browserAuthGen) {
+                  clearedUrls.add(url); // a page that looks like a login but is not: not asked again
+                }
               }
             }
             const pk = points.indexOf(i);
@@ -1176,6 +1221,8 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
               scene: scene.id,
               data: { attempt, after: message, inFlightFix: true },
             });
+            // Re-anchor atMs onto the retained segment timeline (never pointing into the discarded failed attempt).
+            err.record.atMs = log.toTake(Date.now());
             log.log("inflight-fix", {
               scene: scene.id,
               step: err.record.step,
@@ -1186,16 +1233,18 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
           const expired = err instanceof SessionExpiredError;
           if (stalled) {
             stalls++;
-            if (stalls > maxStalls) {
+            const totalStalls = opts.sharedStallBudget ? ++opts.sharedStallBudget.used : stalls;
+            const limitStalls = opts.sharedStallBudget ? opts.sharedStallBudget.max : maxStalls;
+            if (totalStalls > limitStalls) {
               failureInfo = {
                 kind: "stalls",
                 scene: scene.id,
                 step: (err as StepStalledError).step,
-                stalls,
+                stalls: totalStalls,
                 message,
               };
               throw new Error(
-                `${message} (the browser froze ${stalls} times: more than the ${maxStalls} a take survives)`,
+                `${message} (the browser froze ${totalStalls} times: more than the ${limitStalls} a take survives)`,
               );
             }
           } else if (!expired) retriesUsed++;
@@ -1233,16 +1282,21 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
           if (err instanceof SessionExpiredError) {
             // paused, nothing lost: wait for the new login, then the same scene again (not a retry)
             try {
-              await (opts.sessionGuard as SessionGuard).waitForLogin({
-                scene: err.scene,
-                step: err.step,
-                reason: err.reason,
-              });
+              await (opts.sessionGuard as SessionGuard).waitForLogin(
+                {
+                  scene: err.scene,
+                  step: err.step,
+                  reason: err.reason,
+                },
+                opts.signal,
+                err.observedGeneration,
+              );
             } catch (waitErr) {
               if (opts.signal?.aborted) throw new CancelledError("recording cancelled");
               throw waitErr;
             }
             checkCancel();
+            clearedUrls.clear();
             await restoreTo(k, scenePos, true);
             await startSegment(cut, {
               scene: scene.id,
@@ -1318,8 +1372,9 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
   if (failure) {
     progress.phase = "failed";
     report();
-    takeMeta.status = failure instanceof CancelledError ? "cancelled" : "failed";
-    takeMeta.error = failure.message;
+    const isCancel = failure instanceof CancelledError || Boolean(opts.signal?.aborted);
+    takeMeta.status = isCancel ? "cancelled" : "failed";
+    takeMeta.error = isCancel ? "recording cancelled" : failure.message;
     // not a cancel: why it was given up, as data (the failed-take card and the Director's note read it)
     if (takeMeta.status === "failed")
       takeMeta.failure = failureInfo ?? {

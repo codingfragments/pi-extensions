@@ -231,6 +231,7 @@ export interface EncodeOptions {
   fps: number;
   crf?: number;
   preset?: string;
+  signal?: AbortSignal;
 }
 
 /** Encode frames into a CFR H.264 master at capture resolution. Returns encode ms. */
@@ -245,30 +246,33 @@ export async function encodeMaster(
   const runs = cfrSchedule(capture.frames, capture.t0, capture.endTs, opts.fps);
   const total = runs.reduce((n, r) => n + r.count, 0);
   fs.writeFileSync(script, buildConcatScript(runs, opts.fps));
-  const { ms } = await ffmpeg([
-    "-f",
-    "concat",
-    "-safe",
-    "0",
-    "-i",
-    script,
-    "-fps_mode",
-    "cfr",
-    "-r",
-    String(opts.fps),
-    "-frames:v",
-    String(total),
-    "-c:v",
-    "libx264",
-    "-preset",
-    opts.preset ?? "veryfast",
-    "-crf",
-    String(opts.crf ?? 16),
-    "-pix_fmt",
-    "yuv420p",
-    "-movflags",
-    "+faststart",
-    out,
-  ]);
+  const { ms } = await ffmpeg(
+    [
+      "-f",
+      "concat",
+      "-safe",
+      "0",
+      "-i",
+      script,
+      "-fps_mode",
+      "cfr",
+      "-r",
+      String(opts.fps),
+      "-frames:v",
+      String(total),
+      "-c:v",
+      "libx264",
+      "-preset",
+      opts.preset ?? "veryfast",
+      "-crf",
+      String(opts.crf ?? 16),
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+      out,
+    ],
+    opts.signal ? { signal: opts.signal } : {},
+  );
   return ms;
 }

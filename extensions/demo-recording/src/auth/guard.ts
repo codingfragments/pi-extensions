@@ -18,7 +18,7 @@ export function sessionGuardFor(rt: Runtime, p: ProjectHandle, signal: AbortSign
       return v.out ? v.reason : undefined;
     },
     confirm: async () => (await probeSession({ root, app: p.app })).state === "expired",
-    waitForLogin: async (info) => {
+    waitForLogin: async (info, callSignal) => {
       const message = `your login for ${p.app.name} expired while recording (scene ${info.scene}): log in again with /demo login (or on the Project page); the recording goes on from that scene`;
       rt.bus.publish("auth.expired", { app: p.app.slug, scene: info.scene, message }, p.slug);
       const q = askQuestion(p.dir, {
@@ -30,19 +30,27 @@ export function sessionGuardFor(rt: Runtime, p: ProjectHandle, signal: AbortSign
       });
       rt.publishQuestion(q);
       await new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          off();
+          signal.removeEventListener("abort", onAbort);
+          callSignal?.removeEventListener("abort", onAbort);
+        };
         const off = rt.bus.subscribe((e) => {
           if (e.type === "auth.saved" && (e.data as { app?: string }).app === p.app.slug) {
-            off();
-            signal.removeEventListener("abort", onAbort);
+            cleanup();
             resolve();
           }
         });
         const onAbort = () => {
-          off();
+          cleanup();
           reject(new Error("recording cancelled"));
         };
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
+        if (signal.aborted || callSignal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        callSignal?.addEventListener("abort", onAbort, { once: true });
       }).finally(() => {
         // whichever way it ended, the question is not left waiting
         try {

@@ -82,6 +82,11 @@ export function observerBusy(events: TakeEvent[]): (Range & { growth: number })[
   const out: (Range & { growth: number })[] = [];
   let open: number | undefined;
   for (const e of events) {
+    // Independent parallel browser chains never share an open observer busy range across stitch boundaries.
+    if (e.type === "stitch" && e.data?.parallelChain !== undefined) {
+      open = undefined;
+      continue;
+    }
     if (e.type === "idle-start" && open === undefined) open = e.t;
     if (e.type === "idle-end" && open !== undefined) {
       if (e.t - open >= 150)

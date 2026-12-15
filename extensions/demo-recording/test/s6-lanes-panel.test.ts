@@ -358,16 +358,20 @@ test(
       );
       for (const width of [1400, 900]) {
         await page.setViewportSize({ width, height: 900 });
-        const modalOverflow = (await page.evaluate(`(() => {
-          const docOver = document.documentElement.scrollWidth > document.documentElement.clientWidth;
+        const check = (await page.evaluate(`(() => {
           const body = document.querySelector(".modal-body");
-          const bodyOver = body ? body.scrollWidth > body.clientWidth + 1 : false;
-          return docOver || bodyOver;
-        })()`)) as boolean;
+          return {
+            hasBody: Boolean(body),
+            docOver: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            bodyOver: body ? body.scrollWidth > body.clientWidth : true,
+          };
+        })()`)) as { hasBody: boolean; docOver: boolean; bodyOver: boolean };
+        assert.equal(check.hasBody, true, `.modal-body exists at ${width}px`);
+        assert.equal(check.docOver, false, `document does not overflow at ${width}px`);
         assert.equal(
-          modalOverflow,
+          check.bodyOver,
           false,
-          `Start Discovery modal (and its .modal-body) with 6-lane picker does not overflow at ${width}px`,
+          `.modal-body scrollWidth <= clientWidth with 6-lane picker at ${width}px`,
         );
       }
       await page.setViewportSize({ width: 1400, height: 900 });

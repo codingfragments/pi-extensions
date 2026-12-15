@@ -248,7 +248,10 @@ async function cmdRender(
         );
     }
     const targetV =
-      version ?? listRenders(p.dir).find((r) => r.kind === "final" && r.status === "done")?.version;
+      version ??
+      listRenders(p.dir).find(
+        (r) => r.kind === "final" && r.status === "done" && !r.deleted && !r.pruned,
+      )?.version;
     if (targetV === undefined) {
       return report(ctx, "no completed final render yet — run /demo render final first", "warning");
     }

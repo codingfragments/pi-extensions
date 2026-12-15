@@ -3,17 +3,33 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { writeAnnotations } from "../src/annotations/file.ts";
 import { CONFIG_DOCS, planChange } from "../src/config-edit.ts";
 import { defaultConfig, resolveConfig } from "../src/config.ts";
-import { escHtml, safeJsonForScript } from "../src/render/interactive-html.ts";
+import {
+  escHtml,
+  renderInteractiveHtml,
+  safeJsonForScript,
+} from "../src/render/interactive-html.ts";
 import {
   OVERRIDE_FILE,
+  buildInteractiveModel,
   extractKpisFromFindings,
+  parseSrtCallouts,
   parseVttCues,
   readInteractiveOverride,
+  resolveChapterSpans,
   safeHttpUrl,
 } from "../src/render/interactive-model.ts";
+import { startRecord } from "../src/render/store.ts";
+import { writeStoryboard } from "../src/storyboard/store.ts";
 import type { Finding } from "../src/workdir/findings.ts";
+import { appDir, ensureProject } from "../src/workdir/layout.ts";
+
+const TINY_JPEG = Buffer.from(
+  "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=",
+  "base64",
+);
 
 test("Item 34 config: render.interactive validation, default, and config-edit", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-int-cfg-"));
@@ -49,7 +65,7 @@ test("Item 34 config: render.interactive validation, default, and config-edit", 
   }
 });
 
-test("Item 34 VTT parser handles MM:SS and HH:MM:SS timestamps, multi-line cues, and tags", () => {
+test("Item 34 VTT & SRT parsers handle timestamps, comma ms, multi-line cues, and tags", () => {
   const vtt = `WEBVTT
 
 NOTE intro comment
@@ -75,9 +91,16 @@ Latency drops to 112ms.
     end: 3727,
     text: "Latency drops to 112ms.",
   });
+
+  const srt = `1
+00:00:02,150 --> 00:00:04,650
+142ms orders query
+`;
+  const callouts = parseSrtCallouts(srt);
+  assert.deepEqual(callouts, [{ start: 2.15, end: 4.65, text: "142ms orders query" }]);
 });
 
-test("Item 34 KPI extraction prioritizes USE findings and extracts headline numbers", () => {
+test("Item 34 KPI extraction: skips identifier digits (P95 -> 112ms) and blocks ignored findings in report fallback", () => {
   const findings: Finding[] = [
     {
       id: "f-0001",
@@ -94,8 +117,8 @@ test("Item 34 KPI extraction prioritizes USE findings and extracts headline numb
       at: "2026-12-15T10:01:00Z",
       source: "agent",
       stage: "discovery",
-      kind: "strength",
-      text: "Zero-flake replay achieves 12.5× speedup across CI suites",
+      kind: "value",
+      text: "P95 latency drops to 112ms with index hint",
       evidence: [],
       state: "auto",
     },
@@ -113,10 +136,21 @@ test("Item 34 KPI extraction prioritizes USE findings and extracts headline numb
   const kpis = extractKpisFromFindings(findings);
   assert.equal(kpis.length, 2);
   assert.equal(kpis[0]?.value, "$4,820", "USE finding ranked first");
-  assert.equal(kpis[1]?.value, "12.5×");
+  assert.equal(kpis[1]?.value, "112ms", "extracts 112ms, NOT 95 from P95");
+
+  // Report fallback MUST skip items whose evidence cites an ignored finding
+  const ignoredOnly = findings.slice(0, 1);
+  const fallbackKpis = extractKpisFromFindings(ignoredOnly, {
+    found: [
+      { text: "Leaked ignored metric 999%", evidence: ["f-0001"] },
+      { text: "Clean highlight 42ms", evidence: ["20261215-100000/s001"] },
+    ],
+  });
+  assert.equal(fallbackKpis.length, 1);
+  assert.equal(fallbackKpis[0]?.value, "42ms");
 });
 
-test("Item 34 interactive.json override validation and XSS/URL safety", () => {
+test("Item 34 interactive.json strict override validation and XSS/URL safety", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-int-ovr-"));
   try {
     assert.equal(readInteractiveOverride(dir), undefined);
@@ -129,6 +163,8 @@ test("Item 34 interactive.json override validation and XSS/URL safety", () => {
         title: "Custom Walkthrough",
         ctaUrl: "https://acme.example/demo",
         ctaLabel: "Try Acme",
+        hideGallery: false,
+        hideTranscript: false,
         kpis: [{ label: "Speedup", value: "2.7×", sub: "3 parallel workers", tone: "ok" }],
         referenceCards: [
           { eyebrow: "CI", title: "Workflow", body: "Drop in:", code: "steps:\n  - run: npm test" },
@@ -141,18 +177,31 @@ test("Item 34 interactive.json override validation and XSS/URL safety", () => {
     assert.equal(ov?.kpis?.length, 1);
     assert.equal(ov?.referenceCards?.length, 1);
 
-    // Reject javascript: URL
+    // Strict rejection of bad types / unsupported enums / unsafe URLs
     fs.writeFileSync(
       path.join(dir, OVERRIDE_FILE),
       JSON.stringify({ ctaUrl: "javascript:alert(1)" }),
     );
     assert.throws(() => readInteractiveOverride(dir), /http\(s\) URL/);
 
-    // Reject missing KPI fields
-    fs.writeFileSync(path.join(dir, OVERRIDE_FILE), JSON.stringify({ kpis: [{ label: "Only" }] }));
-    assert.throws(() => readInteractiveOverride(dir), /label.*value/);
+    fs.writeFileSync(path.join(dir, OVERRIDE_FILE), JSON.stringify({ hideGallery: "yes" }));
+    assert.throws(() => readInteractiveOverride(dir), /"hideGallery" must be a boolean/);
 
-    // URL & script escaping helpers
+    fs.writeFileSync(
+      path.join(dir, OVERRIDE_FILE),
+      JSON.stringify({ kpis: [{ label: "A", value: "1", sub: "s", tone: "neon" }] }),
+    );
+    assert.throws(() => readInteractiveOverride(dir), /tone.*accent \| ok \| warn/);
+
+    fs.writeFileSync(
+      path.join(dir, OVERRIDE_FILE),
+      JSON.stringify({ referenceCards: [{ title: "X", code: 123 }] }),
+    );
+    assert.throws(
+      () => readInteractiveOverride(dir),
+      /"referenceCards\[0\]\.code" must be a string/,
+    );
+
     assert.equal(safeHttpUrl("javascript:alert(1)"), undefined);
     assert.equal(safeHttpUrl("https://example.com/a"), "https://example.com/a");
     assert.equal(
@@ -164,5 +213,117 @@ test("Item 34 interactive.json override validation and XSS/URL safety", () => {
     assert.doesNotMatch(json, /\u2028/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Item 34 redaction safety, non-overlapping fallback spans, and single-logo brand rendering", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-int-red-"));
+  try {
+    const proj = ensureProject(root, {
+      project: "red-test",
+      appName: "RedApp",
+      appUrl: "https://red.example",
+    });
+    writeStoryboard(
+      proj.dir,
+      `version: 1
+title: "Redacted Demo"
+app: "RedApp"
+start_url: "https://red.example"
+scenes:
+  - id: 01-a
+    title: "Scene A"
+    steps: [{ do: pause, ms: 1s }]
+  - id: 02-b
+    title: "Scene B"
+    steps: [{ do: pause, ms: 1s }]
+  - id: 03-c
+    title: "Scene C"
+    steps: [{ do: pause, ms: 1s }]
+`,
+    );
+    // Write raw keyframes in production analysis/keyframes path AND an enabled redaction annotation
+    const kfDir = path.join(proj.dir, "takes", "take-001", "analysis", "keyframes", "01-a");
+    fs.mkdirSync(kfDir, { recursive: true });
+    fs.writeFileSync(path.join(kfDir, "000500-raw.jpg"), TINY_JPEG);
+    fs.writeFileSync(
+      path.join(proj.dir, "takes", "take-001", "take.json"),
+      JSON.stringify({ take: "take-001", storyboardVersion: 1, status: "ok" }),
+    );
+    writeAnnotations(proj.dir, {
+      basedOn: { vo: 1 },
+      take: "take-001",
+      by: "agent",
+      items: [
+        {
+          id: "r-1",
+          type: "redact",
+          scene: "01-a",
+          anchor: { sceneStart: true },
+          target: { box: { x: 10, y: 10, w: 100, h: 30 } },
+          enabled: true,
+          weight: { value: 5, noise: 0 },
+          reason: "PII",
+          origin: "suggested",
+        },
+      ],
+    });
+
+    const rec = startRecord(proj.dir, {
+      kind: "final",
+      basedOn: { annotations: 1 },
+      timeline: 1,
+      voVersion: 1,
+      take: "take-001",
+      by: "panel",
+      options: { annotationTypes: "all", subtitles: false, logoBug: false },
+      brands: ["neutral"],
+      size: { width: 640, height: 360 },
+    });
+    const variant = {
+      key: "neutral",
+      brand: "neutral",
+      dir: "render/v1/neutral",
+      files: { full: "v.mp4", scenes: [] },
+      bytes: 10,
+      durationSec: 6,
+      reuseKey: "k",
+      // Deliberately omit `timing` to verify non-overlapping proportional fallback spans!
+    };
+    fs.mkdirSync(path.join(proj.dir, variant.dir), { recursive: true });
+
+    const spans = resolveChapterSpans(proj.dir, rec, variant);
+    assert.deepEqual(
+      spans.map((s) => [s.start, s.end]),
+      [
+        [0, 2],
+        [2, 4],
+        [4, 6],
+      ],
+      "proportional fallback chapter spans never overlap",
+    );
+
+    // Without renderedFramesByScene, an enabled redaction MUST NOT leak raw analysis/keyframes!
+    const model = buildInteractiveModel({
+      root,
+      projectDir: proj.dir,
+      appDir: appDir(root, proj.app.slug),
+      record: rec,
+      variant,
+    });
+    assert.equal(
+      model.gallery.length,
+      0,
+      "raw unredacted keyframes omitted when redactions enabled",
+    );
+
+    // Single-logo brand renders logo without theme-hiding class
+    model.brand.logoLightDataUrl = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";
+    model.brand.logoDarkDataUrl = undefined;
+    const html = renderInteractiveHtml(model, { mode: "bundle" });
+    assert.match(html, /class="brand-logo"/);
+    assert.doesNotMatch(html, /class="brand-logo logo-dark-bg"/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

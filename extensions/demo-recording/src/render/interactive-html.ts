@@ -96,9 +96,11 @@ export function renderInteractiveHtml(model: InteractiveModel, opts: RenderHtmlO
   };
 
   const brandLogoHtml =
-    model.brand.logoLightDataUrl || model.brand.logoDarkDataUrl
-      ? `${model.brand.logoLightDataUrl ? `<img class="brand-logo logo-dark-bg" src="${model.brand.logoLightDataUrl}" alt="${escHtml(model.brand.displayName)}">` : ""}${model.brand.logoDarkDataUrl ? `<img class="brand-logo logo-light-bg" src="${model.brand.logoDarkDataUrl}" alt="${escHtml(model.brand.displayName)}">` : ""}`
-      : `<span class="brand-dot" aria-hidden="true"></span>`;
+    model.brand.logoLightDataUrl && model.brand.logoDarkDataUrl
+      ? `<img class="brand-logo logo-dark-bg" src="${model.brand.logoLightDataUrl}" alt="${escHtml(model.brand.displayName)}"><img class="brand-logo logo-light-bg" src="${model.brand.logoDarkDataUrl}" alt="${escHtml(model.brand.displayName)}">`
+      : model.brand.logoLightDataUrl || model.brand.logoDarkDataUrl
+        ? `<img class="brand-logo" src="${model.brand.logoLightDataUrl ?? model.brand.logoDarkDataUrl}" alt="${escHtml(model.brand.displayName)}">`
+        : `<span class="brand-dot" aria-hidden="true"></span>`;
 
   const stageHtml = isStandalone
     ? `<div class="stage-wrap stage-wrap--slides" id="slide-stage">
@@ -295,6 +297,7 @@ kbd { font: 600 11px var(--font-mono); padding: 1px 5px; border-radius: 4px; bor
 .search-input { padding: 7px 12px; border-radius: var(--radius-sm); border: 1px solid var(--color-border); background: var(--color-surface); color: var(--color-text); font: 13px var(--font-sans); min-width: 220px; }
 .transcript-list { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-lg); max-height: 360px; overflow-y: auto; padding: 8px; display: grid; gap: 4px; }
 .transcript-row { width: 100%; text-align: left; padding: 8px 10px; border-radius: var(--radius-sm); border: 0; background: transparent; color: var(--color-text); cursor: pointer; display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 10px; font: 13.5px var(--font-sans); }
+.transcript-row[hidden] { display: none; }
 .transcript-row:hover { background: var(--color-hover); }
 .transcript-row.is-active { background: var(--color-tint); }
 .transcript-time { font: 500 12px var(--font-mono); color: var(--color-accent); }

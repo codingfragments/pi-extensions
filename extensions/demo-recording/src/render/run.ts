@@ -39,9 +39,11 @@ import {
   renderNames,
   saveRecord,
   startRecord,
+  updateRenderRecord,
   variantName,
   variantPresent,
   versionDir,
+  withRenderLock,
 } from "./store.ts";
 
 /** Bump when render output changes for the same inputs, so older variants aren't reused. */
@@ -278,13 +280,19 @@ export function reuseKey(plan: RenderPlan, brand: string, fps: number): string {
     .slice(0, 24);
 }
 
-/** Hard-link a variant folder (copy if linking fails), renaming its files from one base to another. */
-function linkTree(from: string, to: string, rename: (name: string) => string = (n) => n): void {
+/** Hard-link a variant folder (copy if linking fails), renaming its files from one base to another. Excludes interactive/ and interactive.zip so reused videos never carry stale interactive pages. */
+function linkTree(
+  from: string,
+  to: string,
+  rename: (name: string) => string = (n) => n,
+  rootLevel = true,
+): void {
   fs.mkdirSync(to, { recursive: true });
   for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+    if (rootLevel && (e.name === "interactive" || e.name === "interactive.zip")) continue;
     const a = path.join(from, e.name);
     const b = path.join(to, e.isDirectory() ? e.name : rename(e.name));
-    if (e.isDirectory()) linkTree(a, b, rename);
+    if (e.isDirectory()) linkTree(a, b, rename, false);
     else
       try {
         fs.linkSync(a, b);
@@ -465,13 +473,19 @@ export async function runRender(o: {
     // QA every final (D69): same job, right after the render.
     if (plan.kind === "final" && !o.request.skipQa) {
       o.onProgress?.({ done: plan.brands.length, total: plan.brands.length, label: "QA" });
-      rec.qa = await runQaSafe({
+      const qa = await runQaSafe({
         projectDir: o.projectDir,
         config: o.config,
         rec,
         ...(o.signal ? { signal: o.signal } : {}),
       });
-      saveRecord(o.projectDir, rec);
+      const merged = await withRenderLock(o.projectDir, rec.version, () =>
+        updateRenderRecord(o.projectDir, rec.version, (latest) => {
+          latest.qa = qa;
+        }),
+      );
+      rec.qa = merged.qa;
+      rec.variants = merged.variants;
     }
     pruneDrafts(o.projectDir, o.config.render.keepDrafts);
     return rec;

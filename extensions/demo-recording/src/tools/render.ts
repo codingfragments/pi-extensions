@@ -27,7 +27,8 @@ import {
   legacyRenders,
   listRenders,
   readRender,
-  saveRecord,
+  updateRenderRecord,
+  withRenderLock,
 } from "../render/store.ts";
 import { reportAs } from "../roles.ts";
 import type { Runtime } from "../runtime.ts";
@@ -110,9 +111,12 @@ export function startQa(rt: Runtime, version: number, by: RenderRecord["by"]): J
         },
         p.slug,
       );
-      rec.qa = await runQaSafe({ projectDir: p.dir, config: cfg, rec, signal });
-      saveRecord(p.dir, rec);
-      return rec;
+      const qa = await runQaSafe({ projectDir: p.dir, config: cfg, rec, signal });
+      return await withRenderLock(p.dir, version, () =>
+        updateRenderRecord(p.dir, version, (latest) => {
+          latest.qa = qa;
+        }),
+      );
     },
     (j: Job<RenderRecord>) => {
       rt.bus.publish(
@@ -249,13 +253,19 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
         }
         case "interactive": {
           const cfg = rt.getConfig();
+          if (params.interactive === "none") {
+            throw new Error(
+              'action "interactive" requires mode "bundle", "standalone", or "both" (not "none")',
+            );
+          }
           const v =
             params.version ??
-            listRenders(p.dir).find((r) => r.kind === "final" && r.status === "done")?.version;
+            listRenders(p.dir).find(
+              (r) => r.kind === "final" && r.status === "done" && !r.deleted && !r.pruned,
+            )?.version;
           if (v === undefined)
-            throw new Error("No completed final render yet — render a final first.");
-          const mode: Exclude<InteractiveMode, "none"> =
-            params.interactive && params.interactive !== "none" ? params.interactive : "both";
+            throw new Error("No usable completed final render yet — render a final first.");
+          const mode: Exclude<InteractiveMode, "none"> = params.interactive ?? "both";
           const built = await buildInteractiveForRender({
             projectDir: p.dir,
             appDir: appDir(cfg.root, p.app.slug),
@@ -266,11 +276,12 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
             ...(signal ? { signal } : {}),
           });
           rt.bus.publish(
-            "render.finished",
+            "render.interactive",
             {
               version: v,
               by: "agent",
-              interactive: mode,
+              mode,
+              variants: built.map((b) => b.variantKey),
               message: `built interactive walkthrough (${mode}) for render v${v}`,
             },
             p.slug,

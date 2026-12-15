@@ -82,22 +82,54 @@ function recordingRow(events) {
       detail: ev.data.message,
       at: ev.seq,
     };
-  const p = ev.data.progress;
+  const started = last(events, ["take.started"]);
+  const snapEv = events
+    .filter(
+      (e) =>
+        e.type === "take.progress" &&
+        e.data?.progress?.scenes &&
+        (!started || e.seq >= started.seq),
+    )
+    .at(-1);
+  const p = ev.data.progress?.scenes ? ev.data.progress : snapEv?.data?.progress;
+  const noticeOnly = !ev.data.progress?.scenes;
+  // Notice-only `take.progress` events (e.g. headed 1-worker fallback) preserve the latest snapshot's segments & fraction if any.
+  if (!p?.scenes) {
+    return {
+      key: "take",
+      title: "Recording",
+      state: "running",
+      fraction: 0,
+      detail: ev.data.message ?? "starting…",
+      at: ev.seq,
+    };
+  }
+  const parallel = p.workers && p.workers.max > 1;
   const segments = p.scenes.map((s, i) => ({
     key: s.id,
     label: `${i + 1}. ${s.title}${s.attempt > 1 ? ` (retry ${s.attempt - 1})` : ""}`,
     weight: s.weight,
     done: s.done,
-    state: s.done >= 0.999 ? "done" : i + 1 === p.scene.index ? "current" : "todo",
+    // In parallel mode, mark every scene actively making progress as `current`.
+    state:
+      s.done >= 0.999
+        ? "done"
+        : i + 1 === p.scene.index || (parallel && s.done > 0)
+          ? "current"
+          : "todo",
     restarted: s.attempt > 1,
   }));
+  const workerNote = parallel ? ` · ${p.workers.active}/${p.workers.max} workers` : "";
   return {
     key: "take",
-    title: "Recording",
+    title: parallel ? `Recording · ${p.workers.max}w` : "Recording",
     state: "running",
     fraction: p.fraction,
     segments,
-    detail: `scene ${p.scene.index}/${p.scene.total} · step ${p.step.index}/${p.step.total} · ${p.step.label} · ${mmss(p.elapsedMs)} elapsed · ~${mmss(p.etaMs)} left`,
+    detail:
+      noticeOnly && ev.data.message
+        ? ev.data.message
+        : `scene ${p.scene.index}/${p.scene.total} · step ${p.step.index}/${p.step.total} · ${p.step.label}${workerNote} · ${mmss(p.elapsedMs)} elapsed · ~${mmss(p.etaMs)} left`,
     at: ev.seq,
   };
 }

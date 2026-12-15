@@ -80,6 +80,7 @@ function TakeRow({ t, row, events, shown, onShow, reload }) {
       <${RunState} state=${t.state} />
       ${done && row ? html`<${RowBadges} row=${row} viewing=${false} />` : null}
       ${t.inFlightFixes?.fixes?.length ? html`<span class="ds-badge" data-tone="warn" data-inflight-badge title="Minor target/nav fixes were applied during recording; review the bugfix storyboard before approving"><span class="ds-badge-ico" aria-hidden="true">⚒</span>${t.inFlightFixes.fixes.length} in-flight fix${t.inFlightFixes.fixes.length === 1 ? "" : "es"}</span>` : null}
+      ${done && t.parallel?.workers > 1 ? html`<span class="ds-badge" data-tone="info" data-parallel-badge title=${`Recorded across ${t.parallel.workers} parallel workers (${t.parallel.chains} chain${t.parallel.chains === 1 ? "" : "s"}, ${t.parallel.waves} wave${t.parallel.waves === 1 ? "" : "s"})`}><span class="ds-badge-ico" aria-hidden="true">⚡</span>${t.parallel.workers}w${Number.isFinite(Number(t.parallel.speedup)) ? ` · ${Number(t.parallel.speedup).toFixed(1)}×` : ""}</span>` : null}
       ${done && t.length?.budget ? html`<span class="ds-badge" data-length=${t.length.verdict} data-tone=${t.length.verdict === "fits" ? "ok" : "warn"} title=${t.length.words}>final ~${clockMs(t.length.finalMs)} of ${clockMs(t.length.budget.targetSec * 1000)}</span>` : null}
       ${shown ? html`<span class="ds-badge" data-tone="accent" data-shown><span class="ds-badge-ico" aria-hidden="true">▼</span>Shown below</span>` : null}
       <span class="muted small-text">${t.durationMs ? `raw ${mmss(t.durationMs)}` : ""}${t.startedAt ? `${t.durationMs ? " · " : ""}recorded ${new Date(t.startedAt).toLocaleString()}` : ""}</span>
@@ -423,21 +424,42 @@ export function Recording({ events, stages }) {
   const { data, error, reload } = useApi(
     path,
     events,
-    /^(take|recording|storyboard|project|stage|line)\./,
+    /^(take|recording|storyboard|project|stage|line|config)\./,
   );
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState(null);
   const [note, setNote] = useState("");
   const [headed, setHeaded] = useState(false);
+  // Store only an explicit user override so Config `recording.workers` updates flow live to an untouched selector.
+  const [userWorkers, setUserWorkers] = useState(null);
   const [, go] = useHashRoute();
+  const defaultWorkers = Number(data?.defaultWorkers ?? 1);
+  const lastProject = useRef(null);
+  useEffect(() => {
+    if (!data?.project) return;
+    if (lastProject.current !== data.project) {
+      lastProject.current = data.project;
+      setUserWorkers(null);
+    }
+  }, [data?.project]);
   if (error) return html`<section class="card error">${error}</section>`;
   if (!data) return html`<section class="card muted">loading…</section>`;
   if (!data.project) return html`<section class="card muted">No active project.</section>`;
+  const selectedWorkers = userWorkers ?? defaultWorkers;
   const request = async () => {
     setBusy(true);
     try {
       if (!(await confirmCost("rerecord", { storyboard: data.storyboard }))) return;
-      await post("/api/rerecord", { storyboard: data.storyboard, note, headed });
+      const sendWorkers =
+        !headed && (selectedWorkers > 1 || selectedWorkers !== defaultWorkers)
+          ? selectedWorkers
+          : undefined;
+      await post("/api/rerecord", {
+        storyboard: data.storyboard,
+        note,
+        headed,
+        ...(sendWorkers !== undefined ? { workers: sendWorkers } : {}),
+      });
       setNote("");
       setFlash(`new take of storyboard v${data.storyboard} requested — the agent records it`);
     } catch (e) {
@@ -470,7 +492,26 @@ export function Recording({ events, stages }) {
     }
     <section class="card review-foot ds-inflow" data-request-take>
       <textarea placeholder="Notes for the next take (what to change, what to re-explore)…" aria-label="notes for the next take" value=${note} onInput=${(e) => setNote(e.target.value)}></textarea>
-      <label class="ds-check ds-small" data-headed-label title="A real browser window sometimes shows what a hidden one hides. The take is recorded the same way either way."><input type="checkbox" data-field="headed" checked=${headed} onChange=${(e) => setHeaded(e.target.checked)} /> Show the browser window while recording</label>
+      <div class="ds-take-opts">
+        <label class="ds-check ds-small" data-headed-label title="A real browser window sometimes shows what a hidden one hides. The take is recorded the same way either way."><input type="checkbox" data-field="headed" checked=${headed} onChange=${(e) => setHeaded(e.target.checked)} /> Show the browser window while recording</label>
+        <label class="ds-small ds-workers-field" data-workers-label title=${headed ? "Headed mode always runs with 1 serial worker so windows do not fight for desktop focus" : `Parallel browser workers for independent deep_link scenes (mutating scenes still run serially). Config default: ${defaultWorkers}`}>
+          <span class="ds-muted">Workers:</span>
+          <select
+            class="ds-select ds-workers-select"
+            data-field="workers"
+            aria-label="Parallel recording workers"
+            disabled=${headed}
+            value=${headed ? 1 : selectedWorkers}
+            onChange=${(e) => setUserWorkers(Number(e.target.value))}
+          >
+            <option value="1">1 · Serial</option>
+            <option value="2">2 workers</option>
+            <option value="3">3 workers</option>
+            <option value="4">4 workers</option>
+          </select>
+          ${headed ? html`<span class="ds-xs ds-muted" data-workers-headed-note>(1 while watching)</span>` : null}
+        </label>
+      </div>
       <div class="row">
         ${data.openNotes ? html`<span class="muted small-text" data-open-notes>${data.openNotes} open note${data.openNotes === 1 ? "" : "s"} will go with it</span>` : html`<span class="muted small-text">No open notes on the takes</span>`}
         <span class="grow"></span>

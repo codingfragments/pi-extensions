@@ -60,8 +60,8 @@ test(
       total("Project") <= PRE_PASS.Project,
       `Project (the summary): ${total("Project")} (was ${PRE_PASS.Project})`,
     );
-    // 23: three more controls on purpose: "Show the browser window while recording", "×" on the next-action band, and "Feedback" in the header
-    assert.ok(total("Recording") <= 23, `Recording: ${total("Recording")}`);
+    // 24: four more controls on purpose: "Show the browser window while recording", "Workers" selector (S6b), "×" on the next-action band, and "Feedback" in the header
+    assert.ok(total("Recording") <= 24, `Recording: ${total("Recording")}`);
     assert.ok(
       by("Render").frame >= 10 && by("Render").frame <= 17,
       "the frame is about fourteen controls on every screen",

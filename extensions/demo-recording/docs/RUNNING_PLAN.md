@@ -7,11 +7,11 @@
 phases in detail in [ROADMAP.md](ROADMAP.md), the ideas not scheduled in [FUTURE_IDEAS.md](FUTURE_IDEAS.md). If this page and another disagree,
 this page is right and the other one is out of date: fix it.
 
-Last updated: after item 32 (S6 parallel discovery lanes). Last merged on `main`: #192 (item 31b, embedded contextual feedback). The suite: 963 tests passing, 4 skipped.
+Last updated: after item 33 (S6b parallel recording sessions). Last merged on `main`: #194 (item 32, S6 parallel discovery lanes). The suite: 974 tests passing, 4 skipped.
 
 ## 1. Where we are
 
-The engine, the panel, the run-3 follow-ups (items 17 to 24), the core run-4 follow-ups (items 26 to 29 and item 31), the embedded contextual feedback loop (item 31b), and **item 32 (S6 parallel discovery lanes — PR 1 engine + PR 2 panel UI)** are all built and verified. **Next is item 33 (S6b parallel recording sessions)**, followed by **item 33b (Interactive recording alternative to MP4, Feedback `#1`)**, the run-3 long tail (item 34), manual storybook & live presenter mode (item 35), and S8 native capture (item 36).
+The engine, the panel, the run-3 follow-ups (items 17 to 24), the core run-4 follow-ups (items 26 to 29 and item 31), the embedded contextual feedback loop (item 31b), **item 32 (S6 parallel discovery lanes)**, and **item 33 (S6b parallel recording sessions — PR 1 engine + PR 2 panel UI)** are all built and verified. **Next is item 34 (Interactive recording alternative to MP4, Feedback `#1`)**, followed by the run-3 long tail (item 35), manual storybook & live presenter mode (item 36), and S8 native capture (item 37).
 
 ## 2. Done
 
@@ -71,11 +71,11 @@ M 2 to 4, L about 5 to 6): an order of magnitude, never a date. Σ is the runnin
 | 31 | **Pipeline wall-time profiling** (R4-9) | live `profile.jsonl` listener + retroactive profiler merging discovery/take/render/QA artifacts, parallel-worker speedup estimator, `/demo profile`, `GET /api/profile`, and Project History Wall-time card. Measured on Run 3 (`sentry`: 87 % Discovery+Recording) and Run 4 (`meticulous`: 76 %, 18/18 scenes parallel-safe, 3w cuts 15m45s → ~5m52s) | R4-9 | done | 2 | 109 |
 | 31b | **Embedded contextual feedback loop** | global project-tagged backlog under `<root>/feedback/` (SQLite `BEGIN EXCLUSIVE` transaction lock, Yarvis taxonomy), header icon + `Cmd/Ctrl+Shift+F` capture modal (tab capture, Playwright route snapshot, `Cmd/Ctrl+V` paste, file upload), `#/feedback` backlog & triage with lightbox and Copy Approved Markdown, `/demo feedback` CLI, and `demo_rec_feedback` Pi tool | user | done | 2 | 111 |
 | 32 | **S6 Parallel discovery lanes** | opt-in (`discovery.lanes`, `roles.researcher.model` vision-checked → session fallback); read-only isolated lane workers with multi-hop origin confinement, parent budget debit & monotonic lane IDs, conservative cross-lane finding dedupe, `demo_rec_browser(fanout)`, Start Discovery Lanes picker, per-lane live Activity progress/previews & Cancel, and persisted Project lane cards | F6 | done | 6 | 115 |
-| 33 | **S6b Parallel recording sessions** (R4-9) | PR 1 (engine) built: `recording.workers` (1..4, default 1), chain partitioner + mutating serial barriers, deterministic stitcher (`raw.mp4`, `dom/*.yaml`, monotonic logs), shared `maxInFlightFixes`/`maxStalls` budgets, fail-fast + generation-aware S7 login coordinator, and headed auto-fallback. PR 2 (Recording tab Workers picker + Activity multi-worker UI) next | R4-9 | **next** | 6 | 121 |
-| 33b | **Interactive recording alternative to MP4** (Feedback `#1`) | self-contained interactive HTML walkthrough deliverable as an output alternative to MP4 (e.g. chonk-style interactive recording) | feedback `#1` | later | 4 | 125 |
-| 34 | **The run-3 long tail** | progress for the take encode and the quality check (check after the first full GA); a Discard button for a take that did not finish; editing a scene's `time:` directly on the Storyboard tab; a QA check of the rendered final against the length budget | R3-21, R3-16, R3-25 | later | 5 | 126 |
-| 35 | **Manual storybook & live presenter mode** (R4-7) | export combined storyboard + narrative (screenshots, action/input prompts, abstract talk track for live delivery and on-the-fly edits), plus interactive companion screen/app with global hotkey progression and auto-proceed on changes | R4-7 | later | 6 | 132 |
-| 36 | **S8 Native capture** | optional | | later | | |
+| 33 | **S6b Parallel recording sessions** (R4-9) | opt-in `recording.workers` (1..4, default 1) + Recording tab Workers picker (disabled when headed); automatic chain partitioning + exclusive serial barriers for mutating scenes, deterministic stitcher (`raw.mp4`, `dom/*.yaml`, monotonic logs, `analyzeTake`-compatible), shared `maxInFlightFixes`/`maxStalls` budgets, generation-aware S7 login coordinator, fail-fast sibling cancel, Activity concurrent segments & take speedup badge | R4-9 | done | 6 | 121 |
+| 34 | **Interactive recording alternative to MP4** (Feedback `#1`) | self-contained interactive HTML walkthrough deliverable as an output alternative to MP4 (e.g. chonk-style interactive recording) | feedback `#1` | **next** | 4 | 125 |
+| 35 | **The run-3 long tail** | progress for the take encode and the quality check (check after the first full GA); a Discard button for a take that did not finish; editing a scene's `time:` directly on the Storyboard tab; a QA check of the rendered final against the length budget | R3-21, R3-16, R3-25 | later | 5 | 130 |
+| 36 | **Manual storybook & live presenter mode** (R4-7) | export combined storyboard + narrative (screenshots, action/input prompts, abstract talk track for live delivery and on-the-fly edits), plus interactive companion screen/app with global hotkey progression and auto-proceed on changes | R4-7 | later | 6 | 136 |
+| 37 | **S8 Native capture** | optional | | later | | |
 
 What moved on the way: L1, L3 and L6 are absorbed into items 3, 4 and 9; the early checks and the discovery checks left the plan (long tail,
 section 6); the filmstrip and step-through (8) follow the recording review (7) because they reuse its chapter and frame component.
@@ -391,7 +391,7 @@ Details and slice sizes are in [ROADMAP.md](ROADMAP.md#w3-discovery); only the s
 - **P5 (12):** L4 the logo bug option explained (S), L5 zoom limits as settings (M). Compare (L6) moved to item 9.
 - **Run-3 prep (13) and E (14), decided with you (D146):** see section 4.
 - **S7 (15):** `/demo login`, a login probe, re-login on expiry, session checks before discovery and recording; needs the real app. **Run 3 (16):** a full run on that
-  more complicated app, every screen at 1400 and 900 px; its findings feed S6 and S8. **Run 4 (25):** done on a new app; its findings became items 26 to 29, 31, 33 and 35. **Wall-time profiling (31):** measure every stage first to cross-check where wall-time goes before planning parallelization. **S6 (32):** parallel discovery lanes, opt-in, one bar per lane. **S6b (33):** parallel recording sessions for independent scenes, stitched into one take. **The run-3 long tail (34):** the small things left over from items 20 to 22. **Manual storybook & live presenter mode (35):** combined human-deliverable export and interactive companion ahead of native capture. **S8 (36):**
+  more complicated app, every screen at 1400 and 900 px; its findings feed S6 and S8. **Run 4 (25):** done on a new app; its findings became items 26 to 29, 31, 33 and 36. **Wall-time profiling (31):** measure every stage first to cross-check where wall-time goes before planning parallelization. **S6 (32):** parallel discovery lanes, opt-in, one bar per lane. **S6b (33):** parallel recording sessions for independent scenes, stitched into one take. **Interactive recording alternative to MP4 (34):** self-contained interactive HTML walkthrough output (Feedback `#1`). **The run-3 long tail (35):** the small things left over from items 20 to 22. **Manual storybook & live presenter mode (36):** combined human-deliverable export and interactive companion ahead of native capture. **S8 (37):**
   native capture, optional.
 
 ## 6. Long tail (not scheduled)
@@ -400,7 +400,7 @@ The thin **early checks** (P1d; described in [FUTURE_IDEAS.md](FUTURE_IDEAS.md#e
 a switch per phase, off by default), the **coherence review** (Q8), **extra QA checks** (Q9), **discovery checks** (QS-disc), **compare** for
 recording, annotations and render, a **stored suggestion history**, pending fixes **superseded** and **stale**, a **map node** for fix sets, a
 **setting for the draft after the voice**, and the two flaky tests ([KNOWN_ISSUES.md](KNOWN_ISSUES.md)). Each says in FUTURE_IDEAS what would make
-it worth building. (The progress for the take encode and the quality check moved into item 34 with the other run-3 leftovers.)
+it worth building. (The progress for the take encode and the quality check moved into item 35 with the other run-3 leftovers.)
 
 ## 7. Where the decisions are
 

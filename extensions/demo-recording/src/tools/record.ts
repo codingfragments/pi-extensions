@@ -34,7 +34,7 @@ import { firstLine, jobFacts, secs } from "../util/events.ts";
 import { briefFieldValue } from "../workdir/brief.ts";
 import { type ProjectHandle, appDir } from "../workdir/layout.ts";
 import { readState, requireSelected, setPhase } from "../workdir/state.ts";
-import { clearTakeRequest, readTakeRequest } from "../workdir/take-request.ts";
+import { checkWorkers, clearTakeRequest, readTakeRequest } from "../workdir/take-request.ts";
 import { result } from "./common.ts";
 import { askFirst, notAllowed, spendTarget } from "./spend.ts";
 import { listTakes } from "./take.ts";
@@ -237,10 +237,10 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       const sb = readStoryboard(p.dir, version);
       if (!sb) throw new Error(`approved storyboard v${version} is missing on disk`);
       const cfg = rt.getConfig();
-      const requestedWorkers = params.workers ?? cfg.recording.workers;
-      if (!Number.isInteger(requestedWorkers) || requestedWorkers < 1 || requestedWorkers > 4) {
-        throw new Error(`"workers" must be a whole number from 1 to 4 (got ${requestedWorkers})`);
-      }
+      const explicitWorkers = checkWorkers(params.workers);
+      const initialReq = readTakeRequest(p.dir, version);
+      // Validate request-supplied workers up front (before phase/grant side effects).
+      checkWorkers(initialReq?.workers);
       if (rt.jobs.running("record")) throw new Error("a recording is already running");
       const target = spendTarget("take", version);
       if (!rt.grants.has("take", p.slug, target)) {
@@ -284,12 +284,23 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
         : "";
       const context = briefContext(brief);
       const latest = readStoryboard(p.dir);
+      // Re-check take-request immediately before consuming the grant: if a newer /api/rerecord arrived
+      // (either writing newer settings or clearing an earlier override to default serial) during async
+      // discovery/login checks, do not consume its grant or overwrite its settings.
+      const latestReq = readTakeRequest(p.dir, version);
+      if (latestReq?.at !== initialReq?.at) {
+        throw new Error(
+          "a newer take request arrived while preparing to record — retry demo_rec_record to use the latest settings",
+        );
+      }
+      const requestedWorkers =
+        explicitWorkers ?? checkWorkers(latestReq?.workers) ?? cfg.recording.workers;
       if (["brief", "discovery", "storyboard-review"].includes(state.phase))
         setPhase(p.dir, "recording");
 
       if (!rt.grants.consume("take", p.slug, target)) throw notAllowed("take", target);
-      // the Recording tab's "show the browser window" reaches the take even when the Director does not pass it on
-      const headed = params.headed ?? readTakeRequest(p.dir, version)?.headed ?? false;
+      // the Recording tab's "show the browser window" & "workers" reach the take even when the Director does not pass them on
+      const headed = params.headed ?? latestReq?.headed ?? false;
       clearTakeRequest(p.dir);
       const job = rt.jobs.start<TakeResult>(
         "record",

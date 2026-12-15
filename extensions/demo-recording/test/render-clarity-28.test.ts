@@ -83,6 +83,48 @@ test("quickRenderPlan picks final with Config defaults when ready, and falls bac
     brands: [{ name: "neutral" }],
   });
   assert.equal(noEdit.disabled, true);
+
+  // Interactive defaults pass through for finals across bundle/standalone/both, omitted for "none" & drafts
+  for (const mode of ["bundle", "standalone", "both"]) {
+    const withInt = quickRenderPlan({
+      hasEdit: true,
+      finalBlocker: null,
+      defaults: {
+        brand: "neutral",
+        brands: ["neutral"],
+        subtitles: false,
+        logoBug: true,
+        annotationTypes: "all",
+        interactive: mode,
+        annotations: 2,
+      },
+      brands: [{ name: "neutral" }],
+      annotationVersions: [{ version: 2, accepted: true, usable: true }],
+    });
+    assert.equal((withInt.body.options as Record<string, unknown>).interactive, mode);
+    assert.match(withInt.summary, new RegExp(`interactive \\(${mode}\\)`));
+  }
+  const withNone = quickRenderPlan({
+    hasEdit: true,
+    finalBlocker: null,
+    defaults: {
+      brand: "neutral",
+      brands: ["neutral"],
+      interactive: "none",
+      annotations: 2,
+    },
+    brands: [{ name: "neutral" }],
+    annotationVersions: [{ version: 2, accepted: true, usable: true }],
+  });
+  assert.equal("interactive" in (withNone.body.options as Record<string, unknown>), false);
+  const draftFallback = quickRenderPlan({
+    hasEdit: true,
+    finalBlocker: "approve annotations first",
+    defaults: { brand: "neutral", interactive: "both", annotations: null },
+    brands: [{ name: "neutral" }],
+  });
+  assert.equal(draftFallback.kind, "draft");
+  assert.equal("interactive" in (draftFallback.body.options as Record<string, unknown>), false);
 });
 
 test("runOptionLabel summarizes kind, version, and standing concisely", () => {

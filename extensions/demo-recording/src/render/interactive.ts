@@ -338,9 +338,13 @@ export async function buildInteractiveForRender(opts: {
   if (rec.deleted || rec.pruned) {
     throw new Error(`render v${opts.version}'s video files are no longer on disk`);
   }
-  const targets = opts.variantKey
-    ? rec.variants.filter((v) => v.key === opts.variantKey || v.brand === opts.variantKey)
+  const exactMatches = opts.variantKey
+    ? rec.variants.filter((v) => v.key === opts.variantKey)
     : rec.variants;
+  const targets =
+    opts.variantKey && exactMatches.length === 0
+      ? rec.variants.filter((v) => v.brand === opts.variantKey)
+      : exactMatches;
   if (!targets.length) {
     throw new Error(
       opts.variantKey

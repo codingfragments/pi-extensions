@@ -40,6 +40,9 @@ import { isUsable } from "../workdir/stages.ts";
 import { readState } from "../workdir/state.ts";
 import type { GetRoute, PostRoute } from "./server.ts";
 
+/** Deduplicates simultaneous on-demand interactive builds for the exact same (project, version, variant, mode). */
+const inflightInteractive = new Map<string, ReturnType<typeof buildInteractiveForRender>>();
+
 export function rendersView(rt: Runtime) {
   const p = rt.activeProject();
   if (!p) return { project: null };
@@ -111,16 +114,33 @@ export function rendersView(rt: Runtime) {
           ...(f.scenesVtt ?? []),
         ].filter((x): x is string => !!x);
         const sizes: Record<string, number> = {};
+        let interactiveRev = 0;
         if (present)
           for (const rel of all) {
             const file = path.join(p.dir, v.dir, rel);
-            if (fs.existsSync(file)) sizes[rel] = fs.statSync(file).size;
+            if (fs.existsSync(file)) {
+              const st = fs.statSync(file);
+              sizes[rel] = st.size;
+              if (
+                rel === f.interactive ||
+                rel === f.interactiveStandalone ||
+                rel === f.interactiveZip
+              ) {
+                interactiveRev = Math.max(interactiveRev, Math.trunc(st.mtimeMs));
+              }
+            }
           }
         const interactiveBase =
           r.kind === "final" && r.status === "done" && !r.deleted && !r.pruned && present
             ? `/interactive/${rt.interactiveCap(p.slug)}/${encodeURIComponent(p.slug)}/v${r.version}/${encodeURIComponent(v.key)}`
             : undefined;
-        return { ...v, present, sizes, ...(interactiveBase ? { interactiveBase } : {}) };
+        return {
+          ...v,
+          present,
+          sizes,
+          ...(interactiveBase ? { interactiveBase } : {}),
+          ...(interactiveRev > 0 ? { interactiveRev } : {}),
+        };
       }),
     })),
     legacy: legacyRenders(p.dir),
@@ -348,29 +368,56 @@ export function renderRoutes(rt: Runtime): {
       "render-interactive": async (body, ctx) => {
         const p = requireProject();
         const cfg = rt.getConfig();
-        const v = Number(body.version);
-        if (!Number.isInteger(v) || v < 1) throw new Error('"version" must be a positive integer');
-        const rawMode = body.mode === undefined ? "both" : String(body.mode);
-        if (rawMode === "none" || !(INTERACTIVE_MODES as readonly string[]).includes(rawMode)) {
-          throw new Error('"mode" must be one of bundle, standalone, both');
+        if (
+          typeof body.version !== "number" ||
+          !Number.isInteger(body.version) ||
+          body.version < 1
+        ) {
+          throw new Error('"version" must be a positive integer');
         }
-        const mode = rawMode as Exclude<InteractiveMode, "none">;
-        const variantKey =
-          typeof body.variant === "string" && body.variant.trim() ? body.variant.trim() : undefined;
-        const results = await buildInteractiveForRender({
-          projectDir: p.dir,
-          appDir: appDir(cfg.root, p.app.slug),
-          config: cfg,
-          version: v,
-          ...(variantKey ? { variantKey } : {}),
-          mode,
-          signal: ctx?.signal,
-        });
+        const v = body.version;
+        let mode: Exclude<InteractiveMode, "none">;
+        if (body.mode === undefined) {
+          mode = "both";
+        } else if (
+          typeof body.mode !== "string" ||
+          body.mode === "none" ||
+          !(INTERACTIVE_MODES as readonly string[]).includes(body.mode)
+        ) {
+          throw new Error('"mode" must be one of bundle, standalone, both');
+        } else {
+          mode = body.mode as Exclude<InteractiveMode, "none">;
+        }
+        let variantKey: string | undefined;
+        if (body.variant !== undefined) {
+          if (typeof body.variant !== "string" || !body.variant.trim()) {
+            throw new Error('"variant" must be a non-empty string when provided');
+          }
+          variantKey = body.variant.trim();
+        }
+        const inflightKey = `${p.dir}\0${v}\0${variantKey ?? "*"}\0${mode}`;
+        let pending = inflightInteractive.get(inflightKey);
+        if (!pending) {
+          pending = buildInteractiveForRender({
+            projectDir: p.dir,
+            appDir: appDir(cfg.root, p.app.slug),
+            config: cfg,
+            version: v,
+            ...(variantKey ? { variantKey } : {}),
+            mode,
+            signal: ctx?.signal,
+          }).finally(() => {
+            inflightInteractive.delete(inflightKey);
+          });
+          inflightInteractive.set(inflightKey, pending);
+        }
+        const results = await pending;
         rt.bus.publish(
           "render.interactive",
           {
             version: v,
             mode,
+            by: "panel",
             variants: results.map((r) => r.variantKey),
             message: `render v${v}: built interactive (${mode}) for ${results.map((r) => r.variantKey).join(", ")}`,
           },

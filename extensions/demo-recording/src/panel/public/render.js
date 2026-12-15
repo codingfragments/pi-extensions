@@ -301,7 +301,7 @@ function ZipButton({ r, v }) {
       setBusy(false);
     }
   };
-  return html`<button class="ds-btn ds-btn--ghost ds-btn--sm zip" disabled=${busy} title="download everything of this variant as one zip: videos (clean + subtitled), scenes, transcripts, callouts, poster" onClick=${go}>${busy ? "zipping…" : "⬇ zip (all)"}</button>`;
+  return html`<button class="ds-btn ds-btn--ghost ds-btn--sm zip" disabled=${busy} title="download video & companion files of this variant as one zip: videos (clean + subtitled), scenes, transcripts, callouts, poster (interactive HTML walkthroughs download separately)" onClick=${go}>${busy ? "zipping…" : "⬇ zip (video)"}</button>`;
 }
 
 function FlavorPlayer({ r, seek, rows, sel, setSel, cur }) {
@@ -357,49 +357,68 @@ function FlavorPlayer({ r, seek, rows, sel, setSel, cur }) {
     </div>`;
 }
 
-/** Build interactive walkthrough HTML/zip on demand for a completed final variant. */
-async function buildInteractive(r, v, mode = "both") {
-  const res = await post("/api/render-interactive", {
-    version: r.version,
-    variant: v.key,
-    mode,
-  });
-  toast(`Interactive walkthrough (${mode}) built for ${v.key}`, { kind: "ok" });
-  return res;
+/**
+ * Individual interactive artifact availability from actual on-disk `v.sizes` (not just stored filenames),
+ * plus cache-busted download URLs so rebuilds never hand back a stale cached zip/HTML file.
+ */
+function interactiveArtifacts(r, v) {
+  if (r.kind !== "final" || r.status !== "done" || !v.present) {
+    return {
+      eligible: false,
+      hasBundle: false,
+      hasZip: false,
+      hasStandalone: false,
+      hasAll: false,
+      bundleHref: null,
+      zipHref: null,
+      standaloneHref: null,
+      standaloneDlHref: null,
+    };
+  }
+  const f = v.files ?? {};
+  const sizes = v.sizes ?? {};
+  const base = v.interactiveBase;
+  const rev = v.interactiveRev ? `&v=${v.interactiveRev}` : "";
+  const hasBundle = !!(base && f.interactive && sizes[f.interactive] !== undefined);
+  const hasZip = !!(hasBundle && f.interactiveZip && sizes[f.interactiveZip] !== undefined);
+  const hasStandalone = !!(
+    base &&
+    f.interactiveStandalone &&
+    sizes[f.interactiveStandalone] !== undefined
+  );
+  return {
+    eligible: true,
+    hasBundle,
+    hasZip,
+    hasStandalone,
+    hasAll: hasBundle && hasZip && hasStandalone,
+    bundleHref: hasBundle ? `${base}/index.html` : null,
+    zipHref: hasZip ? `${media("project", join(v.dir, f.interactiveZip))}${rev}` : null,
+    standaloneHref: hasStandalone ? `${base}/standalone.html` : null,
+    standaloneDlHref: hasStandalone ? `${base}/standalone.html?download=1${rev}` : null,
+  };
 }
 
 /** Interactive walkthrough actions inside the Variants table (completed final variants only). */
-function InteractiveCell({ r, v, reload }) {
-  const [busy, setBusy] = useState(false);
-  if (r.kind !== "final" || r.status !== "done" || !v.present) return null;
+function InteractiveCell({ r, v, building, onBuild }) {
+  const info = interactiveArtifacts(r, v);
+  if (!info.eligible) return null;
   const f = v.files ?? {};
-  const base = v.interactiveBase;
-  const hasBundle = !!(f.interactive && base);
-  const hasStandalone = !!(f.interactiveStandalone && base);
   const stop = (e) => e.stopPropagation();
-  const run = async (e) => {
+  const run = (e) => {
     e.stopPropagation();
-    if (busy) return;
-    setBusy(true);
-    try {
-      await buildInteractive(r, v, "both");
-      reload?.();
-    } catch (err) {
-      errorToast(err);
-    } finally {
-      setBusy(false);
-    }
+    if (!building) onBuild?.(v, "both");
   };
   return html`
-    ${hasBundle ? html`<a href=${`${base}/index.html`} target="_blank" rel="noopener noreferrer" data-act="open-interactive-bundle" title="open sandboxed interactive showcase" onClick=${stop}>showcase</a>` : null}
-    ${hasBundle && f.interactiveZip ? html`<a href=${media("project", join(v.dir, f.interactiveZip))} download=${fileName(f.interactiveZip)} data-act="dl-interactive-zip" title="download showcase bundle zip" onClick=${stop}>bundle.zip</a>` : null}
-    ${hasStandalone ? html`<a href=${`${base}/standalone.html`} target="_blank" rel="noopener noreferrer" data-act="open-interactive-standalone" title="open sandboxed standalone interactive HTML" onClick=${stop}>standalone</a>` : null}
-    ${hasStandalone ? html`<a href=${`${base}/standalone.html?download=1`} download data-act="dl-interactive-standalone" title="download single-file standalone HTML" onClick=${stop}>standalone.html</a>` : null}
-    <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" data-act="build-interactive" disabled=${busy} title="build interactive showcase bundle & single-file standalone HTML (no MP4 re-encode)" onClick=${run}>${busy ? "building…" : hasBundle && hasStandalone ? "rebuild interactive" : "build interactive"}</button>
+    ${info.hasBundle ? html`<a href=${info.bundleHref} target="_blank" rel="noopener noreferrer" data-act="open-interactive-bundle" title="open sandboxed interactive showcase" onClick=${stop}>showcase</a>` : null}
+    ${info.hasZip ? html`<a href=${info.zipHref} download=${fileName(f.interactiveZip)} data-act="dl-interactive-zip" title="download showcase bundle zip" onClick=${stop}>bundle.zip</a>` : null}
+    ${info.hasStandalone ? html`<a href=${info.standaloneHref} target="_blank" rel="noopener noreferrer" data-act="open-interactive-standalone" title="open sandboxed standalone interactive HTML" onClick=${stop}>standalone</a>` : null}
+    ${info.hasStandalone ? html`<a href=${info.standaloneDlHref} download data-act="dl-interactive-standalone" title="download single-file standalone HTML" onClick=${stop}>standalone.html</a>` : null}
+    <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" data-act="build-interactive" data-variant=${v.key} disabled=${building} title="build interactive showcase bundle & single-file standalone HTML (no MP4 re-encode)" onClick=${run}>${building ? "building…" : info.hasAll ? "rebuild interactive" : "build interactive"}</button>
   `;
 }
 
-function FlavorVariants({ r, rows, setSel, cur, reload }) {
+function FlavorVariants({ r, rows, setSel, cur, buildingVariants, onBuildInteractive }) {
   const pick = (row, file, vtt, label) => setSel(playing(row, file, vtt, label));
   const curRow = rows.find((x) => x.key === cur?.row);
   const inScenes = !!curRow && curRow.scenes.some((sc) => sc.file === cur.file);
@@ -423,7 +442,7 @@ function FlavorVariants({ r, rows, setSel, cur, reload }) {
               <td>${v.present ? size(v, row.file) : ""}</td>
               <td>${v.present ? html`<span class="extras">${dl(v, row.file, "⬇ mp4")}${row.key.endsWith("#sub") ? null : html`<${ZipButton} r=${r} v=${v} />`}</span>` : html`<span class="muted small-text">${r.deleted ? "deleted" : "pruned"}</span>`}</td>
               <td><span class="extras">${v.present ? row.extras.map(([l, rel]) => dl(v, rel, l)) : null}
-                ${v.present && !row.key.endsWith("#sub") ? html`<${InteractiveCell} r=${r} v=${v} reload=${reload} />` : null}
+                ${v.present && !row.key.endsWith("#sub") ? html`<${InteractiveCell} r=${r} v=${v} building=${!!buildingVariants?.[v.key]} onBuild=${onBuildInteractive} />` : null}
                 ${
                   v.present && !row.key.endsWith("#sub")
                     ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" title="open this variant's folder" onClick=${(
@@ -606,9 +625,8 @@ function RunSection({ title, state, tone, open = true, children }) {
  * Download ▾ in the decision bar: what is playing (the video, its transcript, poster and callouts), everything
  * of the variant as one zip, and its folder.
  */
-function DownloadMenu({ r, rows, cur, reload }) {
+function DownloadMenu({ r, rows, cur, buildingVariants, onBuildInteractive }) {
   const [busy, setBusy] = useState(false);
-  const [intBusy, setIntBusy] = useState(false);
   const row = rows.find((x) => x.key === cur?.row);
   if (!cur || !row?.v.present) return null;
   const v = row.v;
@@ -621,38 +639,28 @@ function DownloadMenu({ r, rows, cur, reload }) {
     ["Poster", row.poster],
   ].filter(([, rel]) => rel);
   const main = !row.key.endsWith("#sub");
-  const finalDone = r.kind === "final" && r.status === "done";
   const f = v.files ?? {};
-  const base = v.interactiveBase;
-  const hasBundle = !!(finalDone && f.interactive && base);
-  const hasStandalone = !!(finalDone && f.interactiveStandalone && base);
+  const info = interactiveArtifacts(r, v);
+  const intBusy = !!buildingVariants?.[v.key];
   return html`<details class="ds-menu ds-menu--btn ds-menu--up render-download" onKeyDown=${(e) => e.key === "Escape" && e.currentTarget.removeAttribute("open")}>
     <summary data-act="download">Download</summary>
     <ul>
       <li class="ds-menu-head ds-xs ds-muted">${cur.label}</li>
       ${files.map(([label, rel]) => html`<li key=${label}><a href=${href(rel)} download=${fileName(rel)} onClick=${close}>${label} <span class="ds-muted ds-xs">${fileName(rel)}</span></a></li>`)}
       ${
-        main && finalDone
+        main && info.eligible
           ? html`
             <li class="ds-menu-head ds-xs ds-muted">Interactive HTML walkthrough</li>
-            ${hasBundle ? html`<li><a href=${`${base}/index.html`} target="_blank" rel="noopener noreferrer" data-act="menu-open-bundle" onClick=${close}>Open interactive showcase</a></li>` : null}
-            ${hasBundle && f.interactiveZip ? html`<li><a href=${href(f.interactiveZip)} download=${fileName(f.interactiveZip)} data-act="menu-dl-zip" onClick=${close}>Download showcase bundle <span class="ds-muted ds-xs">.zip</span></a></li>` : null}
-            ${hasStandalone ? html`<li><a href=${`${base}/standalone.html`} target="_blank" rel="noopener noreferrer" data-act="menu-open-standalone" onClick=${close}>Open standalone HTML</a></li>` : null}
-            ${hasStandalone ? html`<li><a href=${`${base}/standalone.html?download=1`} download data-act="menu-dl-standalone" onClick=${close}>Download standalone HTML <span class="ds-muted ds-xs">no MP4</span></a></li>` : null}
-            <li><button type="button" data-act="menu-build-interactive" disabled=${intBusy} onClick=${async (
+            ${info.hasBundle ? html`<li><a href=${info.bundleHref} target="_blank" rel="noopener noreferrer" data-act="menu-open-bundle" onClick=${close}>Open interactive showcase</a></li>` : null}
+            ${info.hasZip ? html`<li><a href=${info.zipHref} download=${fileName(f.interactiveZip)} data-act="menu-dl-zip" onClick=${close}>Download showcase bundle <span class="ds-muted ds-xs">.zip</span></a></li>` : null}
+            ${info.hasStandalone ? html`<li><a href=${info.standaloneHref} target="_blank" rel="noopener noreferrer" data-act="menu-open-standalone" onClick=${close}>Open standalone HTML</a></li>` : null}
+            ${info.hasStandalone ? html`<li><a href=${info.standaloneDlHref} download data-act="menu-dl-standalone" onClick=${close}>Download standalone HTML <span class="ds-muted ds-xs">no MP4</span></a></li>` : null}
+            <li><button type="button" data-act="menu-build-interactive" data-variant=${v.key} disabled=${intBusy} onClick=${(
               e,
             ) => {
               close(e);
-              setIntBusy(true);
-              try {
-                await buildInteractive(r, v, "both");
-                reload?.();
-              } catch (err) {
-                errorToast(err);
-              } finally {
-                setIntBusy(false);
-              }
-            }}>${intBusy ? "Building interactive…" : hasBundle && hasStandalone ? "Rebuild interactive walkthrough" : "Build interactive walkthrough"}</button></li>
+              if (!intBusy) onBuildInteractive?.(v, "both");
+            }}>${intBusy ? "Building interactive…" : info.hasAll ? "Rebuild interactive walkthrough" : "Build interactive walkthrough"}</button></li>
           `
           : null
       }
@@ -670,7 +678,7 @@ function DownloadMenu({ r, rows, cur, reload }) {
               } finally {
                 setBusy(false);
               }
-            }}>Everything of this variant (zip)</button></li>
+            }}>Video & companion files (zip)</button></li>
             <li><button type="button" data-act="open-folder" onClick=${(e) => {
               close(e);
               post("/api/render-open", { version: r.version, variant: v.key }).catch((err) =>
@@ -686,8 +694,27 @@ function DownloadMenu({ r, rows, cur, reload }) {
 function RunInspector({ r, row, events, viewed, reload, allRuns = [], onSelect }) {
   const [seek, setSeek] = useState(null);
   const [sel, setSel] = useState(null);
+  const [buildingVariants, setBuildingVariants] = useState({});
   const rows = flavorRows(r);
   const cur = currentOf(rows, sel);
+  const buildInteractiveVariant = async (v, mode = "both") => {
+    const key = v.key;
+    if (buildingVariants[key]) return;
+    setBuildingVariants((prev) => ({ ...prev, [key]: true }));
+    try {
+      await post("/api/render-interactive", { version: r.version, variant: key, mode });
+      toast(`Interactive walkthrough (${mode}) built for ${key}`, { kind: "ok" });
+      reload?.();
+    } catch (err) {
+      errorToast(err);
+    } finally {
+      setBuildingVariants((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
   const del = async () => {
     const size = mb(r.variants.reduce((n, v) => n + (v.present ? v.bytes : 0), 0));
     if (
@@ -767,13 +794,13 @@ function RunInspector({ r, row, events, viewed, reload, allRuns = [], onSelect }
       }
       ${finalDone ? html`<${RunSection} title="Quality check" state=${qa} tone=${qaTone}><${QaSection} r=${r} onSeek=${(t) => setSeek({ t, n: Date.now() })} reload=${reload} events=${events} /></${RunSection}>` : null}
     </div>
-    ${r.variants.length ? html`<${RunSection} title="Variants" state=${`${r.variants.length} variant${r.variants.length === 1 ? "" : "s"} · ${mb(bytesOf(r))}`} open=${r.variants.length > 1}><${FlavorVariants} r=${r} rows=${rows} setSel=${setSel} cur=${cur} reload=${reload} /></${RunSection}>` : null}
+    ${r.variants.length ? html`<${RunSection} title="Variants" state=${`${r.variants.length} variant${r.variants.length === 1 ? "" : "s"} · ${mb(bytesOf(r))}`} open=${r.variants.length > 1}><${FlavorVariants} r=${r} rows=${rows} setSel=${setSel} cur=${cur} buildingVariants=${buildingVariants} onBuildInteractive=${buildInteractiveVariant} /></${RunSection}>` : null}
     ${warnings.length ? html`<${RunSection} title="Warnings" state=${String(warnings.length)} tone="warn" open=${false}><ul class="ds-small">${warnings.map((w) => html`<li>${w}</li>`)}</ul></${RunSection}>` : null}
     <div class="ds-actionbar render-actionbar">
       <span class="ds-small ds-muted render-consequence" data-consequence>${consequence}</span>
       <span class="ds-grow"></span>
       <a class="ds-btn ds-btn--ghost show-in-map" href=${formatRoute({ screen: "map", query: { sel: `render:${r.version}`, focus: "1" } })}>Show in map</a>
-      ${!gone && r.status !== "running" ? html`<${DownloadMenu} r=${r} rows=${rows} cur=${cur} reload=${reload} />` : null}
+      ${!gone && r.status !== "running" ? html`<${DownloadMenu} r=${r} rows=${rows} cur=${cur} buildingVariants=${buildingVariants} onBuildInteractive=${buildInteractiveVariant} />` : null}
       ${!gone && r.status !== "running" ? html`<button class="ds-btn ds-btn--danger" type="button" data-act="delete-files" onClick=${del}>Delete files…</button>` : null}
       ${finalDone ? html`<${VersionActions} stage="render" row=${row} events=${events} eager=${false} knownWhy=${r.accepted ? "" : (r.qaBlocker ?? "")} label=${`final render v${r.version}`} onDone=${reload} />` : null}
     </div>

@@ -151,9 +151,10 @@ names (`…_final-v8_…`), never the old one's.
   started it), **Accept** (finals) and **Delete files**, and:
   - a **flavor table** — one row per flavor (each brand, and its subtitled
     version): length, size, **⬇ mp4** (the video itself, under its full name),
-    **⬇ zip (all)** (everything of that brand in one archive — clean and
-    subtitled videos, scenes, transcripts, callouts, poster; built on the
-    first click, then cached) and the extras as downloads (**transcript**, **callouts**, **poster**) plus
+    **⬇ zip (video & companions)** (video, subtitled video, scenes, transcripts,
+    callouts, poster in one archive — built on the first click, then cached;
+    interactive HTML deliverables are downloaded separately as `bundle.zip` or
+    `standalone.html`) and the extras as downloads (**transcript**, **callouts**, **poster**) plus
     **folder** (opens it in Finder / the file manager); **▸ scenes** expands
     the per-scene clips with their own ⬇ mp4 and transcript;
   - a **player** for the selected row (click a row or ▶; scenes too), with the

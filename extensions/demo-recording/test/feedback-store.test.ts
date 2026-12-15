@@ -21,6 +21,7 @@ import {
   saveScreenshotBuffer,
   saveScreenshotDataUrl,
   updateFeedback,
+  withStoreLock,
 } from "../src/feedback/store.ts";
 import {
   backLabelFor,
@@ -234,6 +235,38 @@ test("feedback store: concurrent multi-process writes lose zero updates and keep
     assert.equal(all.length, 30, "all 30 concurrent writes persisted");
     const ids = new Set(all.map((it) => it.id));
     assert.equal(ids.size, 30, "all 30 IDs are unique");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("feedback store lock: recovers dead-PID lock but never breaks a paused live-PID holder", () => {
+  const root = tmpRoot();
+  try {
+    const dir = path.join(root, "feedback");
+    fs.mkdirSync(dir, { recursive: true });
+    const lockFile = path.join(dir, ".lock");
+
+    // 1. Dead PID lock is recovered automatically via atomic rename+unlink
+    fs.writeFileSync(lockFile, "999999:deadbeef\n", "utf8");
+    const created = createFeedback(root, { title: "Recovered after dead PID" });
+    assert.equal(created.id, 1);
+    assert.equal(fs.existsSync(lockFile), false, "lock released cleanly after recovery");
+
+    // 2. Live PID lock with an old mtime (60s ago) must NOT be broken
+    fs.writeFileSync(lockFile, `${process.pid}:liveholder\n`, "utf8");
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(lockFile, old, old);
+    assert.throws(
+      () => withStoreLock(root, () => "should-not-run", { timeoutMs: 80 }),
+      /Timed out waiting for feedback store lock/,
+    );
+    assert.equal(
+      fs.readFileSync(lockFile, "utf8").trim(),
+      `${process.pid}:liveholder`,
+      "live holder's lock file remains untouched",
+    );
+    fs.unlinkSync(lockFile);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

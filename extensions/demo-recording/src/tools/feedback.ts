@@ -95,7 +95,9 @@ export function registerFeedbackTool(pi: ExtensionAPI, rt: Runtime): void {
         Type.String({ description: "Triage decision, PR link, or commit note (update)" }),
       ),
       limit: Type.Optional(
-        Type.Number({ description: "Max items to return (list/export, default 200)" }),
+        Type.Number({
+          description: "Optional max items to return (list/export; omit for all matching items)",
+        }),
       ),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {

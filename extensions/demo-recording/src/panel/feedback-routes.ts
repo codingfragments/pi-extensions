@@ -80,25 +80,16 @@ async function capturePanelWithPlaywright(
       }, opts.theme);
       const target = `${panelUrl.replace(/#.*$/, "")}${route}`;
       await page.goto(target, { waitUntil: "domcontentloaded", timeout: 15_000 });
-      // Wait for explicit shell state readiness and main content to finish initial loading placeholders.
+      // Wait for shell boot, initial /api/state, and all in-flight screen useApi fetches to settle.
       await page.waitForFunction(
-        "window.__panelUp === true && window.__panelStateReady === true",
+        "window.__panelUp === true && window.__panelStateReady === true && (window.__panelPendingApis ?? 0) === 0",
         null,
         { timeout: 10_000 },
       );
-      await page
-        .waitForFunction(
-          `(() => {
-            const main = document.querySelector("main");
-            if (!main) return false;
-            const txt = (main.textContent || "").trim();
-            return txt.length > 0 && !/^loading\\b/i.test(txt);
-          })()`,
-          null,
-          { timeout: 4_000 },
-        )
-        .catch(() => undefined);
-      await page.waitForTimeout(120);
+      // Let one animation frame paint the settled screen before capturing.
+      await page.evaluate(
+        "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
+      );
       return await page.screenshot({ type: "png" });
     },
     { deadlineMs: 25_000 },

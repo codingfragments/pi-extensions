@@ -136,16 +136,21 @@ export function useApi(path, events, re) {
     if (current.current !== path) return;
     const mine = ++latest.current;
     const stale = () => current.current !== path || latest.current !== mine;
-    api(path).then(
-      (d) => {
-        if (stale()) return;
-        setData(d);
-        setError(null);
-      },
-      (e) => {
-        if (!stale()) setError(String(e));
-      },
-    );
+    window.__panelPendingApis = (window.__panelPendingApis ?? 0) + 1;
+    api(path)
+      .then(
+        (d) => {
+          if (stale()) return;
+          setData(d);
+          setError(null);
+        },
+        (e) => {
+          if (!stale()) setError(String(e));
+        },
+      )
+      .finally(() => {
+        window.__panelPendingApis = Math.max(0, (window.__panelPendingApis ?? 1) - 1);
+      });
   }, [path]);
   // Refetch whenever a relevant bus event arrives (relevant changes).
   useEffect(() => reload(), [reload, relevant]);
@@ -230,7 +235,12 @@ function ModalBox({ title, onClose, size = "medium", actions, footer, children }
         e.stopPropagation();
         onCloseRef.current?.();
       } else if (e.key === "Tab" && el) {
-        const items = [...el.querySelectorAll(MODAL_FOCUSABLE)];
+        const items = [...el.querySelectorAll(MODAL_FOCUSABLE)].filter(
+          (node) =>
+            !node.closest("[hidden], [inert]") &&
+            node.getClientRects().length > 0 &&
+            getComputedStyle(node).visibility !== "hidden",
+        );
         if (!items.length) return;
         const first = items[0];
         const last = items[items.length - 1];

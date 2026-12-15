@@ -284,17 +284,74 @@ test(
       await page.waitForSelector("[data-feedback-modal]", { state: "detached" });
       assert.equal(listFeedback(seed.root)[0]?.project, "keycraft");
 
-      // 2. Playwright server-side "Snapshot route" renders a real PNG preview, and Escape cleans it up on disk
+      // 2. Playwright server-side "Snapshot route" renders a settled PNG preview, and Escape cleans it up + restores opener focus
       await page.click("[data-act=feedback]");
       await page.waitForSelector("[data-act=fb-snapshot-route]");
       await page.click("[data-act=fb-snapshot-route]");
       await page.waitForSelector(".ds-fb-preview img", { timeout: 25_000 });
       const shotsDir = feedbackShotsDir(seed.root);
-      assert.equal(fs.readdirSync(shotsDir).length, 1, "snapshot created one PNG on disk");
+      const shotFiles = fs.readdirSync(shotsDir);
+      assert.equal(shotFiles.length, 1, "snapshot created one PNG on disk");
+      const snapBytes = fs.statSync(path.join(shotsDir, shotFiles[0] as string)).size;
+      assert.ok(snapBytes > 5_000, `snapshot PNG has real rendered content (${snapBytes} B)`);
+      assert.equal(
+        await page.evaluate("window.__panelPendingApis ?? 0"),
+        0,
+        "all panel API fetches settled",
+      );
       await page.keyboard.press("Escape");
       await page.waitForSelector("[data-feedback-modal]", { state: "detached" });
+      assert.equal(
+        await page.evaluate("document.activeElement?.dataset?.act"),
+        "feedback",
+        "Escape restores focus to the header feedback button",
+      );
       await page.waitForTimeout(150);
       assert.equal(fs.readdirSync(shotsDir).length, 0, "Escape cleaned up unsaved snapshot file");
+
+      // 2b. Tab / Shift+Tab focus trap stays inside visible dialog controls even while Save is pending (hidden file input excluded)
+      let delayCreateOnce = true;
+      await page.route("**/api/feedback-create", async (route) => {
+        if (delayCreateOnce) {
+          delayCreateOnce = false;
+          await new Promise((r) => setTimeout(r, 450));
+        }
+        await route.continue();
+      });
+      await page.click("[data-act=feedback]");
+      await page.waitForSelector("[data-feedback-modal]");
+      await page.locator("[data-fb-title]").click();
+      await page.keyboard.type("Tab trap check");
+      await page.click("[data-act=feedback-save]");
+      // While save is pending, footer and screenshot buttons are disabled; Tab & Shift+Tab must stay in visible dialog controls
+      await page.locator("[data-fb-notes]").focus();
+      await page.keyboard.press("Tab");
+      const afterForwardTab = (await page.evaluate(`(() => {
+        const el = document.activeElement;
+        const inModal = Boolean(el?.closest(".modal"));
+        const hidden = Boolean(el?.closest("[hidden]") || el?.hasAttribute("hidden"));
+        return { inModal, hidden };
+      })()`)) as { inModal: boolean; hidden: boolean };
+      assert.equal(afterForwardTab.inModal, true, "forward Tab stays inside modal during save");
+      assert.equal(afterForwardTab.hidden, false, "forward Tab never lands on hidden file input");
+      await page.keyboard.press("Shift+Tab");
+      const afterReverseTab = (await page.evaluate(`(() => {
+        const el = document.activeElement;
+        const inModal = Boolean(el?.closest(".modal"));
+        const hidden = Boolean(el?.closest("[hidden]") || el?.hasAttribute("hidden"));
+        return { inModal, hidden };
+      })()`)) as { inModal: boolean; hidden: boolean };
+      assert.equal(
+        afterReverseTab.inModal,
+        true,
+        "reverse Shift+Tab stays inside modal during save",
+      );
+      assert.equal(
+        afterReverseTab.hidden,
+        false,
+        "reverse Shift+Tab never lands on hidden file input",
+      );
+      await page.waitForSelector("[data-feedback-modal]", { state: "detached" });
 
       // 3. Cancel during an in-flight delayed screenshot upload discards the late-arriving shot
       let delayShotOnce = true;

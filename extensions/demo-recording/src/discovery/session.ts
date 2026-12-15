@@ -1382,7 +1382,10 @@ export class DiscoverySession {
             "time",
           ]);
           if (MUTABLE_CLICK_ROLES.has(info.role) || MUTABLE_CLICK_TYPES.has(info.inputType)) {
-            const reason = `clicking mutable control "${info.name || info.role}" (role=${info.role}, type=${info.inputType || "none"}) is blocked in a read-only parallel lane`;
+            const roLabel = this.opts.lane
+              ? "a read-only parallel lane"
+              : "a read-only repair look";
+            const reason = `clicking mutable control "${info.name || info.role}" (role=${info.role}, type=${info.inputType || "none"}) is blocked in ${roLabel}`;
             this.append("audit.jsonl", {
               action: "click",
               target: describeTarget(target),
@@ -1418,9 +1421,12 @@ export class DiscoverySession {
         const info = await this.describe(p.target);
         if (this.opts.readOnly) {
           if (!isEditableSearchInfo(info)) {
+            const roLabel = this.opts.lane
+              ? "a read-only parallel lane"
+              : "a read-only repair look";
             const reason = !info
-              ? "could not inspect target input before typing in a read-only session"
-              : `typing into non-search target "${info.name || info.role}" (role=${info.role}, type=${info.inputType || "none"}) is blocked in a read-only parallel lane`;
+              ? `could not inspect target input before typing in ${roLabel}`
+              : `typing into non-search target "${info.name || info.role}" (role=${info.role}, type=${info.inputType || "none"}) is blocked in ${roLabel}`;
             this.append("audit.jsonl", {
               action: "type",
               ...(p.target ? { target: describeTarget(p.target) } : {}),
@@ -1504,7 +1510,10 @@ export class DiscoverySession {
             p.key === "Escape" ||
             (SCROLL_ONLY_KEYS.has(p.key) && (!info || !MUTABLE_CONTROL_ROLES.has(info.role)));
           if (!allowed) {
-            const reason = `pressing "${p.key}"${info?.role ? ` on focused ${info.role}` : ""} is blocked in a read-only parallel lane`;
+            const roLabel = this.opts.lane
+              ? "a read-only parallel lane"
+              : "a read-only repair look";
+            const reason = `pressing "${p.key}"${info?.role ? ` on focused ${info.role}` : ""} is blocked in ${roLabel}`;
             this.append("audit.jsonl", {
               action: "press",
               key: p.key,

@@ -398,12 +398,13 @@ test(
         const span = okTake.scenes.find((s) => s.id === fix.scene);
         assert.ok(span);
         assert.ok(
-          fix.atMs >= span.start - 50 && fix.atMs <= span.end,
-          `fix atMs (${fix.atMs}) lies inside retained ${fix.scene} [${span.start}, ${span.end}]`,
+          fix.atMs >= span.start && fix.atMs <= span.end,
+          `fix atMs (${fix.atMs}) lies strictly inside retained ${fix.scene} [${span.start}, ${span.end}]`,
         );
         const ev = okTake.events.find((e) => e.type === "inflight-fix" && e.scene === fix.scene);
         assert.ok(ev);
-        assert.equal(ev.data?.atMs, fix.atMs, "stitched event payload matches take.json atMs");
+        assert.equal(ev.t, fix.atMs, "stitched event.t equals take.json atMs");
+        assert.equal(ev.data?.atMs, fix.atMs, "stitched event.data.atMs equals take.json atMs");
       }
       assert.equal(
         (okTake.patchedStoryboard?.scenes[0]?.steps[0] as { target?: { name?: string } })?.target

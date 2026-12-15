@@ -76,13 +76,36 @@ export function createCoordinatedSessionGuard(
 ): SessionGuard {
   let gen = 0;
   let inFlightConfirm: { gen: number; promise: Promise<boolean> } | undefined;
+  let confirmedExpiry: { gen: number; promise: Promise<void>; release: () => void } | undefined;
   let inFlightLogin: { gen: number; promise: Promise<void> } | undefined;
+
+  const ensurePauseGate = (myGen: number) => {
+    if (confirmedExpiry && confirmedExpiry.gen === myGen) return confirmedExpiry;
+    let release!: () => void;
+    const promise = new Promise<void>((r) => {
+      release = r;
+    });
+    confirmedExpiry = { gen: myGen, promise, release };
+    return confirmedExpiry;
+  };
+
+  const clearPauseGate = (myGen: number) => {
+    if (confirmedExpiry && confirmedExpiry.gen === myGen) {
+      const gate = confirmedExpiry;
+      confirmedExpiry = undefined;
+      gate.release();
+    }
+  };
 
   const waitIfPaused = async (signal?: AbortSignal): Promise<void> => {
     const sig = signal ?? takeSignal;
     if (sig?.aborted) throw new Error("recording cancelled");
     if (inFlightLogin) {
       await raceAbort(inFlightLogin.promise, sig);
+      return;
+    }
+    if (confirmedExpiry && confirmedExpiry.gen === gen) {
+      await raceAbort(confirmedExpiry.promise, sig);
     }
   };
 
@@ -95,14 +118,21 @@ export function createCoordinatedSessionGuard(
         // Another worker already refreshed the saved login: this stale browser must reopen without probing.
         return true;
       }
-      if (inFlightLogin) return true;
+      if (inFlightLogin || (confirmedExpiry && confirmedExpiry.gen === gen)) return true;
       if (inFlightConfirm && inFlightConfirm.gen === gen) {
         return inFlightConfirm.promise;
       }
       const myGen = gen;
-      const p = guard.confirm(myGen).finally(() => {
-        if (inFlightConfirm?.promise === p) inFlightConfirm = undefined;
-      });
+      const p = guard
+        .confirm(myGen)
+        .then((expired) => {
+          // Immediately latch pause gate on positive confirmation so no second probe or new step runs during segment cleanup.
+          if (expired && gen === myGen) ensurePauseGate(myGen);
+          return expired;
+        })
+        .finally(() => {
+          if (inFlightConfirm?.promise === p) inFlightConfirm = undefined;
+        });
       inFlightConfirm = { gen: myGen, promise: p };
       return p;
     },
@@ -118,11 +148,13 @@ export function createCoordinatedSessionGuard(
         return;
       }
       const myGen = gen;
+      ensurePauseGate(myGen);
       const p = (async () => {
         await guard.waitForLogin(info, takeSignal ?? signal, myGen);
         if (gen === myGen) gen = myGen + 1;
       })().finally(() => {
         if (inFlightLogin?.promise === p) inFlightLogin = undefined;
+        clearPauseGate(myGen);
       });
       inFlightLogin = { gen: myGen, promise: p };
       await raceAbort(p, sig);

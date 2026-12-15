@@ -970,6 +970,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
 
     for (let k = 0; k < workingStoryboard.scenes.length; k++) {
       let attempt = 1;
+      let pendingReshotFix: InFlightFixRecord | undefined;
       for (;;) {
         const scene = workingStoryboard.scenes[k] as Scene;
         checkCancel();
@@ -979,6 +980,16 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
           scene: scene.id,
           data: { title: scene.title, attempt, cursor: scenePos },
         });
+        if (pendingReshotFix) {
+          // Anchor reshot fix timestamp exactly to the replacement scene-start so atMs, event.t, and scene.start agree.
+          pendingReshotFix.atMs = startEvent.t;
+          log.log("inflight-fix", {
+            scene: scene.id,
+            step: pendingReshotFix.step,
+            data: { ...pendingReshotFix },
+          });
+          pendingReshotFix = undefined;
+        }
         try {
           const c: RunCtx = {
             page: (session as BrowserSession).page,
@@ -1221,13 +1232,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
               scene: scene.id,
               data: { attempt, after: message, inFlightFix: true },
             });
-            // Re-anchor atMs onto the retained segment timeline (never pointing into the discarded failed attempt).
-            err.record.atMs = log.toTake(Date.now());
-            log.log("inflight-fix", {
-              scene: scene.id,
-              step: err.record.step,
-              data: { ...err.record },
-            });
+            pendingReshotFix = err.record;
             continue;
           }
           const expired = err instanceof SessionExpiredError;

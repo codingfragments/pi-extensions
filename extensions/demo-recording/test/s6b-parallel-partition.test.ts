@@ -362,6 +362,21 @@ test("S6b coordinated SessionGuard: coalesces confirm, handles late arrivals wit
   releaseConfirm?.(true);
   assert.deepEqual(await Promise.all([c1, c2]), [true, true]);
 
+  // 1b. Gap AFTER confirm() resolved true and BEFORE waitForLogin() starts:
+  // a staggered worker's confirm(0) returns true with ZERO extra probes, AND waitIfPaused() already blocks siblings!
+  assert.equal(await coord.confirm(0), true);
+  assert.equal(confirmCalls, 1, "no second probe during post-confirm discard gap");
+  let gapSiblingUnblocked = false;
+  const gapWait = coord.waitIfPaused?.(ac.signal).then(() => {
+    gapSiblingUnblocked = true;
+  });
+  await Promise.resolve();
+  assert.equal(
+    gapSiblingUnblocked,
+    false,
+    "sibling paused immediately after confirm() before waitForLogin() begins",
+  );
+
   // 2. Two workers enter waitForLogin + a third non-detecting sibling hits waitIfPaused -> ONE prompt
   let siblingUnblocked = false;
   const w1 = coord.waitForLogin({ scene: "01-a", step: 0, reason: "expired" }, ac.signal, 0);
@@ -373,7 +388,8 @@ test("S6b coordinated SessionGuard: coalesces confirm, handles late arrivals wit
   assert.equal(siblingUnblocked, false, "non-detecting sibling paused while login is active");
 
   releaseLogin?.();
-  await Promise.all([w1, w2, w3]);
+  await Promise.all([w1, w2, w3, gapWait]);
+  assert.equal(gapSiblingUnblocked, true, "gap-paused sibling resumed once login finished");
   assert.equal(siblingUnblocked, true, "sibling resumed after login finished");
   assert.equal(coord.generation?.(), 1, "generation incremented to 1");
 

@@ -46,11 +46,34 @@ test("S6 panel pure helpers: 2->3 sequential fanout, project/forget reset, >60s 
   const t1 = "2026-12-15T14:00:10.000Z";
   const t2 = "2026-12-15T14:00:20.000Z";
 
-  // 2 -> 3 sequential fanout: fanout 1 ran lane-1, lane-2; fanout 2 allocates lane-3, lane-4, lane-5
+  // Full 2 -> 3 sequential fanout: fanout 1 runs lane-1 & lane-2 to completion, then fanout 2 allocates lane-3, lane-4, lane-5
   const seqEvs = [
     { seq: 1, at: t0, type: "discovery.opened", data: { session: "20261215-140000" } },
     {
       seq: 2,
+      at: t0,
+      type: "discovery.lanes-announced",
+      data: {
+        session: "20261215-140000",
+        fanoutSeq: 1,
+        laneCount: 2,
+        model: "anthropic/claude-sonnet-4-5",
+        areas: ["Home", "Settings"],
+        lanes: [
+          { lane: "lane-1", index: 1, area: "Home" },
+          { lane: "lane-2", index: 2, area: "Settings" },
+        ],
+        perLaneBudget: { discoveryScreens: 6, discoveryActions: 15, discoveryMinutes: 5 },
+      },
+    },
+    {
+      seq: 3,
+      at: t0,
+      type: "discovery.lanes-finished",
+      data: { session: "20261215-140000", fanoutSeq: 1, status: "done", message: "2 lanes done" },
+    },
+    {
+      seq: 4,
       at: t1,
       type: "discovery.lanes-announced",
       data: {
@@ -68,7 +91,7 @@ test("S6 panel pure helpers: 2->3 sequential fanout, project/forget reset, >60s 
       },
     },
     {
-      seq: 3,
+      seq: 5,
       at: t2,
       type: "discovery.lane-progress",
       data: {
@@ -333,14 +356,20 @@ test(
         ["1", "2", "3", "4", "5", "6"],
         "continuous 1..6 range rendered when Config discovery.lanes = 6",
       );
-      await page.setViewportSize({ width: 900, height: 900 });
-      assert.equal(
-        await page.evaluate(
-          "document.documentElement.scrollWidth > document.documentElement.clientWidth",
-        ),
-        false,
-        "Start Discovery modal with 6-lane picker does not overflow at 900px",
-      );
+      for (const width of [1400, 900]) {
+        await page.setViewportSize({ width, height: 900 });
+        const modalOverflow = (await page.evaluate(`(() => {
+          const docOver = document.documentElement.scrollWidth > document.documentElement.clientWidth;
+          const body = document.querySelector(".modal-body");
+          const bodyOver = body ? body.scrollWidth > body.clientWidth + 1 : false;
+          return docOver || bodyOver;
+        })()`)) as boolean;
+        assert.equal(
+          modalOverflow,
+          false,
+          `Start Discovery modal (and its .modal-body) with 6-lane picker does not overflow at ${width}px`,
+        );
+      }
       await page.setViewportSize({ width: 1400, height: 900 });
 
       // Pick explicit 1 · Serial override and verify pending notice shows "1 lane · serial"

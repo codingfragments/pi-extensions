@@ -240,7 +240,7 @@ test("feedback store: concurrent multi-process writes lose zero updates and keep
   }
 });
 
-test("feedback store lock: recovers dead-PID lock but never breaks a paused live-PID holder", () => {
+test("feedback store lock: recovers dead-PID lock, protects live holder, and serializes competing recovery", async () => {
   const root = tmpRoot();
   try {
     const dir = path.join(root, "feedback");
@@ -267,6 +267,42 @@ test("feedback store lock: recovers dead-PID lock but never breaks a paused live
       "live holder's lock file remains untouched",
     );
     fs.unlinkSync(lockFile);
+
+    // 3. Competing stale-lock recovery: 4 concurrent processes start against the same dead-PID lock
+    fs.writeFileSync(lockFile, "999999:crashed-owner\n", "utf8");
+  } finally {
+    // cleaned up below after async subtest
+  }
+  const storeModule = path.resolve(import.meta.dirname, "..", "src", "feedback", "store.ts");
+  const script = `
+    import { createFeedback } from ${JSON.stringify(storeModule)};
+    const root = process.argv[1];
+    const worker = process.argv[2];
+    for (let i = 0; i < 10; i++) {
+      createFeedback(root, { title: worker + "-" + i, project: worker });
+    }
+  `;
+  const runWorker = (name: string) =>
+    new Promise<void>((resolve, reject) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script, root, name], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      child.stderr.on("data", (c) => {
+        stderr += String(c);
+      });
+      child.on("close", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`worker ${name} exited ${code}: ${stderr}`));
+      });
+    });
+
+  try {
+    await Promise.all([runWorker("r1"), runWorker("r2"), runWorker("r3"), runWorker("r4")]);
+    // 1 item from step 1 + 40 items from the 4 competing-recovery workers = 41
+    const all = listFeedback(root);
+    assert.equal(all.length, 41, "competing stale-lock recovery lost zero updates");
+    assert.equal(new Set(all.map((it) => it.id)).size, 41, "all 41 IDs are unique");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

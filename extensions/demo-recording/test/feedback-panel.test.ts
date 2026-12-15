@@ -16,6 +16,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { resolveConfig } from "../src/config.ts";
 import { feedbackShotsDir, listFeedback } from "../src/feedback/store.ts";
+import { feedbackRoutes } from "../src/panel/feedback-routes.ts";
+import { startPanel } from "../src/panel/server.ts";
 import { Runtime } from "../src/runtime.ts";
 import { seedPanelProject } from "./helpers/panel-seed.ts";
 
@@ -395,6 +397,88 @@ test(
       assert.deepEqual(errors, []);
     } finally {
       await browser.close();
+      await rt.shutdown();
+      fs.rmSync(seed.root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "embedded feedback Playwright snapshot waits for delayed cascading screen API before capturing",
+  { skip: !browserType && "needs Playwright Chromium", timeout: 120_000 },
+  async () => {
+    process.env.DEMO_REC_NO_OPEN = "1";
+    const seed = seedPanelProject();
+    const rt = new Runtime(
+      () => ({
+        ...resolveConfig({ env: { DEMO_REC_CONFIG: path.join(seed.root, "none.json") } }),
+        root: seed.root,
+        panelPort: 0,
+      }),
+      {
+        sendUserMessage: () => undefined,
+        sendMessage: () => undefined,
+        appendEntry: () => undefined,
+      } as never,
+    );
+    rt.setActiveProject(seed.slug);
+
+    // Delay dependent `/api/login` (conditionally mounted by Project -> LoginCard) by 600ms
+    // so we prove server-side Playwright snapshot waits until cascading fetches settle.
+    const tables = rt.routeTables();
+    const origLogin = tables.get.login;
+    assert.ok(origLogin);
+    let loginFinishedAt = 0;
+    tables.get.login = async (q) => {
+      await new Promise((r) => setTimeout(r, 600));
+      const res = await origLogin(q);
+      loginFinishedAt = Date.now();
+      return res;
+    };
+
+    const panelRef: { url?: string } = {};
+    const fb = feedbackRoutes({
+      root: () => seed.root,
+      bus: rt.bus,
+      activeProject: () => rt.activeProject(),
+      panelUrl: () => panelRef.url,
+    });
+    const customPanel = await startPanel({
+      bus: rt.bus,
+      port: 0,
+      getState: () => rt.snapshot(),
+      get: { ...tables.get, ...fb.get },
+      post: { ...tables.post, ...fb.post },
+    });
+    panelRef.url = customPanel.url;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${customPanel.port}/api/feedback-shot`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${customPanel.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          mode: "playwright",
+          route: "#/project",
+          width: 1200,
+          height: 800,
+          theme: "macchiato",
+        }),
+      });
+      const finishedAt = Date.now();
+      assert.equal(res.status, 200);
+      const { screenshot } = (await res.json()) as { screenshot: string };
+      assert.ok(loginFinishedAt > 0, "dependent /api/login route ran on the capture page");
+      assert.ok(
+        finishedAt >= loginFinishedAt,
+        `snapshot completed (${finishedAt}) after delayed cascading /api/login finished (${loginFinishedAt})`,
+      );
+      const full = path.join(feedbackShotsDir(seed.root), screenshot);
+      assert.ok(fs.statSync(full).size > 5_000, "rendered PNG has non-trivial content");
+    } finally {
+      await customPanel.close();
       await rt.shutdown();
       fs.rmSync(seed.root, { recursive: true, force: true });
     }

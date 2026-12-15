@@ -150,6 +150,7 @@ export function useApi(path, events, re) {
       )
       .finally(() => {
         window.__panelPendingApis = Math.max(0, (window.__panelPendingApis ?? 1) - 1);
+        window.__panelApiSettledSeq = (window.__panelApiSettledSeq ?? 0) + 1;
       });
   }, [path]);
   // Refetch whenever a relevant bus event arrives (relevant changes).

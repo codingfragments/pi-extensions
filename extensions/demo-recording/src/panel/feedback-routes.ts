@@ -80,16 +80,32 @@ async function capturePanelWithPlaywright(
       }, opts.theme);
       const target = `${panelUrl.replace(/#.*$/, "")}${route}`;
       await page.goto(target, { waitUntil: "domcontentloaded", timeout: 15_000 });
-      // Wait for shell boot, initial /api/state, and all in-flight screen useApi fetches to settle.
-      await page.waitForFunction(
-        "window.__panelUp === true && window.__panelStateReady === true && (window.__panelPendingApis ?? 0) === 0",
-        null,
-        { timeout: 10_000 },
-      );
-      // Let one animation frame paint the settled screen before capturing.
-      await page.evaluate(
-        "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
-      );
+      // Wait for shell boot, initial /api/state, and cascading screen useApi fetches to settle cleanly:
+      // confirm two consecutive paint cycles + 120 ms pass with pending === 0 and no new API completions.
+      const readyDeadline = Date.now() + 12_000;
+      let settled = false;
+      while (Date.now() < readyDeadline) {
+        const remaining = Math.max(250, readyDeadline - Date.now());
+        await page.waitForFunction(
+          "window.__panelUp === true && window.__panelStateReady === true && (window.__panelPendingApis ?? 0) === 0",
+          null,
+          { timeout: remaining },
+        );
+        const beforeSeq = (await page.evaluate("window.__panelApiSettledSeq ?? 0")) as number;
+        await page.evaluate(
+          "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 120))))",
+        );
+        const after = (await page.evaluate(
+          "({ ready: window.__panelUp === true && window.__panelStateReady === true, pending: window.__panelPendingApis ?? 0, seq: window.__panelApiSettledSeq ?? 0 })",
+        )) as { ready: boolean; pending: number; seq: number };
+        if (after.ready && after.pending === 0 && after.seq === beforeSeq) {
+          settled = true;
+          break;
+        }
+      }
+      if (!settled) {
+        throw new Error(`Timed out waiting for route ${route} to settle before snapshot`);
+      }
       return await page.screenshot({ type: "png" });
     },
     { deadlineMs: 25_000 },

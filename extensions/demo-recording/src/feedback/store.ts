@@ -133,6 +133,7 @@ export const feedbackDir = (root: string) => path.join(root, "feedback");
 export const feedbackShotsDir = (root: string) => path.join(feedbackDir(root), "shots");
 const storePath = (root: string) => path.join(feedbackDir(root), "items.json");
 const lockPath = (root: string) => path.join(feedbackDir(root), ".lock");
+const recoverLockPath = (root: string) => path.join(feedbackDir(root), ".lock.recover");
 
 function sleepMs(ms: number): void {
   Atomics.wait(SLEEP_ARR, 0, 0, ms);
@@ -149,12 +150,74 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function isLockStale(file: string): { stale: boolean; raw: string } {
+  const raw = fs.readFileSync(file, "utf8").trim();
+  const pid = Number(raw.split(":")[0]);
+  const st = fs.statSync(file);
+  const deadHolder = Number.isInteger(pid) && pid > 0 && !isPidAlive(pid);
+  const corruptAndStale =
+    (!raw || !Number.isInteger(pid) || pid <= 0) && Date.now() - st.mtimeMs > LOCK_STALE_MS;
+  return { stale: deadHolder || corruptAndStale, raw };
+}
+
+/**
+ * Serialize stale-lock cleanup through `.lock.recover` and re-verify the exact
+ * observed owner token before unlinking, so two contenders racing to recover a
+ * dead lock can never delete a freshly acquired lock.
+ */
+function tryRecoverStaleLock(root: string, expectedRaw: string): void {
+  const file = lockPath(root);
+  const rec = recoverLockPath(root);
+  const recOwner = `${process.pid}:${crypto.randomBytes(6).toString("hex")}`;
+  let recFd: number | undefined;
+  try {
+    recFd = fs.openSync(rec, "wx");
+    fs.writeFileSync(recFd, `${recOwner}\n`, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") return;
+    // If a previous recovery holder crashed, clear dead `.lock.recover` opportunistically.
+    try {
+      const info = isLockStale(rec);
+      if (info.stale) {
+        const trash = `${rec}.dead.${process.pid}.${crypto.randomBytes(3).toString("hex")}`;
+        fs.renameSync(rec, trash);
+        fs.unlinkSync(trash);
+      }
+    } catch {
+      // Another contender handled it.
+    }
+    return;
+  }
+
+  try {
+    const current = isLockStale(file);
+    if (current.stale && current.raw === expectedRaw) {
+      fs.unlinkSync(file);
+    }
+  } catch {
+    // Already removed or replaced.
+  } finally {
+    try {
+      fs.closeSync(recFd);
+    } catch {
+      // ignore
+    }
+    try {
+      if (fs.readFileSync(rec, "utf8").trim() === recOwner) {
+        fs.unlinkSync(rec);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
 /**
  * Serialize read-modify-write transactions across concurrent Node/Pi processes
  * using an ownership-verified exclusive lock file:
  * - Never breaks a lock held by a live PID (even if old/paused).
- * - Recovers dead-PID locks via atomic rename-then-unlink so contenders cannot
- *   delete a freshly acquired lock.
+ * - Serializes dead-PID recovery through `.lock.recover` with exact owner
+ *   re-verification so racing contenders can never remove a freshly acquired lock.
  * - Verifies exact owner token on release before unlinking.
  */
 export function withStoreLock<T>(
@@ -176,22 +239,10 @@ export function withStoreLock<T>(
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== "EEXIST") throw err;
-      // Check whether the lock holder is dead (or file is empty/corrupt past LOCK_STALE_MS).
       try {
-        const raw = fs.readFileSync(file, "utf8").trim();
-        const pid = Number(raw.split(":")[0]);
-        const st = fs.statSync(file);
-        const deadHolder = Number.isInteger(pid) && pid > 0 && !isPidAlive(pid);
-        const corruptAndStale =
-          (!raw || !Number.isInteger(pid) || pid <= 0) && Date.now() - st.mtimeMs > LOCK_STALE_MS;
-        if (deadHolder || corruptAndStale) {
-          const trash = `${file}.stale.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-          try {
-            fs.renameSync(file, trash);
-            fs.unlinkSync(trash);
-          } catch {
-            // Another contender already quarantined or removed it.
-          }
+        const info = isLockStale(file);
+        if (info.stale) {
+          tryRecoverStaleLock(root, info.raw);
           continue;
         }
       } catch {

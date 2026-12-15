@@ -225,7 +225,7 @@ function AskModal({ mode, data, extend, onClose }) {
         areas: areas.split("\n"),
         budget: b,
         preset,
-        lanes,
+        ...(lanes > 1 || lanes !== defaultLanes ? { lanes } : {}),
         headed,
         ...(enhance && base ? { base } : {}),
       });

@@ -269,7 +269,7 @@ kbd { font: 600 11px var(--font-mono); padding: 1px 5px; border-radius: 4px; bor
 .chapters-panel { position: absolute; inset: 0; display: flex; flex-direction: column; min-height: 0; }
 .panel-header { padding: 12px 14px; border-bottom: 1px solid var(--color-border); display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; font-size: 14px; flex: none; }
 .panel-header > span:first-child { flex: none; }
-#active-pill { min-width: 0; max-width: 65%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#active-pill { display: block; min-width: 0; max-width: 65%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chapter-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 8px; display: grid; gap: 6px; align-content: start; }
 @media (max-width: 960px) {
   .player-grid { grid-template-columns: minmax(0, 1fr); }

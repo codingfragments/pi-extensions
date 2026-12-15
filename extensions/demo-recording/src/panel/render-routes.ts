@@ -428,7 +428,9 @@ export function renderRoutes(rt: Runtime): {
               return results;
             })
             .finally(() => {
-              inflightInteractive.delete(inflightKey);
+              if (inflightInteractive.get(inflightKey) === entry) {
+                inflightInteractive.delete(inflightKey);
+              }
             });
           entry = { controller, waiters: 0, promise };
           inflightInteractive.set(inflightKey, entry);
@@ -439,7 +441,12 @@ export function renderRoutes(rt: Runtime): {
           if (released || !entry) return;
           released = true;
           entry.waiters = Math.max(0, entry.waiters - 1);
-          if (abortIfEmpty && entry.waiters === 0) entry.controller.abort();
+          if (abortIfEmpty && entry.waiters === 0) {
+            if (inflightInteractive.get(inflightKey) === entry) {
+              inflightInteractive.delete(inflightKey);
+            }
+            entry.controller.abort();
+          }
         };
         const onAbort = () => release(true);
         ctx?.signal?.addEventListener("abort", onAbort, { once: true });

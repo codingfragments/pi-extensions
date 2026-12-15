@@ -457,6 +457,13 @@ export async function runRender(o: {
           variant,
           mode: iMode,
           ...(o.signal ? { signal: o.signal } : {}),
+          onProgress: (prog) => {
+            o.onProgress?.({
+              done: bi,
+              total: plan.brands.length,
+              label: `${key}: interactive (${prog.done}/${prog.total}) ${prog.label}`,
+            });
+          },
         });
         variant.files = { ...variant.files, ...built.files };
         if (built.warnings.length) {

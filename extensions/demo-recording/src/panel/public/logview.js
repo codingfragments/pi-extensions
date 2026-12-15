@@ -1,10 +1,16 @@
 // Log view helpers (no imports, so tests can load this module in Node).
 
 /** Events that end a progress run of their family ("take.finished" ends the "take.progress" run). */
-const RUN_END = /\.(started|finished|opened|closed)$/;
+const RUN_END = /\.(started|finished|opened|closed|failed)$/;
 
 const isProgress = (e) => e.type.endsWith(".progress");
 const runKey = (e) => `${e.type}|${e.project ?? ""}|${e.data?.job ?? ""}`;
+
+function closedFamily(type) {
+  if (type === "render.interactive") return "interactive.";
+  if (RUN_END.test(type)) return `${type.split(".")[0]}.`;
+  return null;
+}
 
 /**
  * Collapse progress ticks: of each run of the same progress type (same project
@@ -32,8 +38,8 @@ export function collapseProgress(events) {
       }
       continue;
     }
-    if (RUN_END.test(e.type)) {
-      const family = `${e.type.split(".")[0]}.`;
+    const family = closedFamily(e.type);
+    if (family) {
       for (const k of [...open.keys()]) if (k.startsWith(family)) open.delete(k);
     }
     out.push(e);

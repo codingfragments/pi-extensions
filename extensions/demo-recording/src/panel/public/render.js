@@ -877,6 +877,12 @@ export function Render({ events }) {
   const rows = ordered.filter((r) => r.kind === "final" || draftsShown);
   const running = data.job?.status === "running";
   const progress = events.filter((e) => e.type === "render.progress").at(-1);
+  const intEv = events
+    .filter((e) =>
+      ["interactive.progress", "render.interactive", "interactive.failed"].includes(e.type),
+    )
+    .at(-1);
+  const intRunning = intEv?.type === "interactive.progress";
   const quick = quickRenderPlan(data);
   const startQuick = async () => {
     if (running || quickBusy || quick.disabled) return;
@@ -919,6 +925,11 @@ export function Render({ events }) {
     ${
       running
         ? html`<div class="ds-notice" role="status" data-tone="info" data-render-running><span class="ds-status" data-tone="info" aria-hidden="true">◔</span><div class="ds-grow">🎞 ${progress?.data?.label ?? "rendering…"}</div><button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" onClick=${() => post("/api/render-cancel", {})}>Cancel</button></div>`
+        : null
+    }
+    ${
+      intRunning
+        ? html`<div class="ds-notice" role="status" data-tone="info" data-interactive-running><span class="ds-status" data-tone="info" aria-hidden="true">◔</span><div class="ds-grow">🌐 ${intEv?.data?.message ?? intEv?.data?.label ?? "building interactive walkthrough…"}</div></div>`
         : null
     }
     ${data.job?.status === "failed" ? html`<div class="ds-notice" role="alert" data-tone="err"><span class="ds-status" data-tone="err" aria-hidden="true">!</span><div>Last render failed: ${data.job.error}</div></div>` : null}

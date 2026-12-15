@@ -13,6 +13,7 @@ import { writeAnnotations } from "../src/annotations/file.ts";
 import { defaultConfig } from "../src/config.ts";
 import { ffmpeg } from "../src/media/ffmpeg.ts";
 import { ROUTE_COST } from "../src/panel/cost.ts";
+import { collapseProgress } from "../src/panel/public/logview.js";
 import { interactivePreviewCap } from "../src/panel/server.ts";
 import { deleteRenderFiles, saveRecord, startRecord } from "../src/render/store.ts";
 import { Runtime } from "../src/runtime.ts";
@@ -287,6 +288,36 @@ test(
         intEvents[0]?.data.by,
         "panel",
         'panel-initiated render.interactive event carries by: "panel" (suppresses duplicate toast)',
+      );
+      const progEvents = events.filter((e) => e.type === "interactive.progress");
+      assert.ok(
+        progEvents.length >= 3,
+        `interactive build emits live interactive.progress ticks (got ${progEvents.length})`,
+      );
+      assert.ok(
+        progEvents.every(
+          (e) =>
+            typeof e.data.done === "number" &&
+            typeof e.data.total === "number" &&
+            (e.data.total as number) > 0 &&
+            typeof e.data.message === "string",
+        ),
+        "every interactive.progress tick has done/total/message for Activity bar",
+      );
+      // collapseProgress collapses all interactive.progress ticks of one build job into a single log row and closes on render.interactive
+      const winningJob = intEvents[0]?.data.job;
+      const jobEvents = events
+        .filter(
+          (e) =>
+            (e.type === "interactive.progress" || e.type === "render.interactive") &&
+            e.data.job === winningJob,
+        )
+        .map((e, idx) => ({ ...e, seq: idx + 1, at: new Date(Date.now() + idx).toISOString() }));
+      const collapsed = collapseProgress(jobEvents);
+      assert.equal(
+        collapsed.filter((e: { type: string }) => e.type === "interactive.progress").length,
+        1,
+        "collapseProgress keeps one summarized progress row per interactive build",
       );
 
       // 4. interactive.zip served via /media/ carries Cache-Control: no-store + interactiveRev populated!

@@ -185,6 +185,40 @@ function renderRow(events) {
   return jobRow(events, "render", "Render", "render.progress", "render.finished");
 }
 
+/** On-demand interactive HTML walkthrough build / rebuild (Item 34). */
+function interactiveRow(events) {
+  const ev = last(events, ["interactive.progress", "render.interactive", "interactive.failed"]);
+  if (!ev) return null;
+  if (ev.type === "render.interactive")
+    return {
+      key: "interactive",
+      title: "Interactive HTML",
+      state: "done",
+      fraction: 1,
+      detail: ev.data?.message ?? "done",
+      at: ev.seq,
+    };
+  if (ev.type === "interactive.failed")
+    return {
+      key: "interactive",
+      title: "Interactive HTML",
+      state: "failed",
+      fraction: 1,
+      detail: ev.data?.message ?? "failed",
+      at: ev.seq,
+    };
+  const d = ev.data ?? {};
+  const frac = d.total > 0 ? Math.min(0.99, Math.max(0, (d.done ?? 0) / d.total)) : null;
+  return {
+    key: "interactive",
+    title: "Interactive HTML",
+    state: "running",
+    fraction: frac,
+    detail: d.message ?? d.label ?? "building…",
+    at: ev.seq,
+  };
+}
+
 /** The Director's own task (P1a A2): running while it works, then how it ended. */
 function directorRow(events) {
   const ev = last(events, ["director.started", "director.step", "director.settled"]);
@@ -284,6 +318,7 @@ export function activityRows(events) {
       "design.finished",
     ),
     renderRow(events),
+    interactiveRow(events),
   ].filter(Boolean);
   const running = rows.filter((r) => r.state === "running").sort((a, b) => a.at - b.at);
   const finished = rows.filter((r) => r.state !== "running").sort((a, b) => b.at - a.at);

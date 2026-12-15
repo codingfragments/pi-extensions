@@ -255,13 +255,58 @@ async function cmdRender(
     if (targetV === undefined) {
       return report(ctx, "no completed final render yet — run /demo render final first", "warning");
     }
-    const built = await buildInteractiveForRender({
-      projectDir: p.dir,
-      appDir: appDir(cfg.root, p.app.slug),
-      config: cfg,
-      version: targetV,
-      mode,
-    });
+    const job = `interactive-v${targetV}-${Date.now()}`;
+    let built: Awaited<ReturnType<typeof buildInteractiveForRender>>;
+    try {
+      built = await buildInteractiveForRender({
+        projectDir: p.dir,
+        appDir: appDir(cfg.root, p.app.slug),
+        config: cfg,
+        version: targetV,
+        mode,
+        onProgress: (prog) => {
+          rt.bus.publish(
+            "interactive.progress",
+            {
+              job,
+              version: targetV,
+              mode,
+              done: prog.done,
+              total: prog.total,
+              label: prog.label,
+              message: `render v${targetV} interactive (${prog.done}/${prog.total}): ${prog.label}`,
+            },
+            p.slug,
+          );
+        },
+      });
+    } catch (err) {
+      rt.bus.publish(
+        "interactive.failed",
+        {
+          job,
+          version: targetV,
+          mode,
+          by: "cli",
+          status: "failed",
+          message: `render v${targetV}: interactive failed — ${(err as Error).message}`,
+        },
+        p.slug,
+      );
+      throw err;
+    }
+    rt.bus.publish(
+      "render.interactive",
+      {
+        job,
+        version: targetV,
+        mode,
+        by: "cli",
+        variants: built.map((b) => b.variantKey),
+        message: `render v${targetV}: built interactive (${mode}) for ${built.map((b) => b.variantKey).join(", ")}`,
+      },
+      p.slug,
+    );
     const summary = built
       .map(
         (b) =>

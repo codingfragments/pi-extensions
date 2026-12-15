@@ -404,6 +404,7 @@ export function renderRoutes(rt: Runtime): {
         let entry = inflightInteractive.get(inflightKey);
         if (!entry) {
           const controller = new AbortController();
+          const job = `interactive-v${v}-${Date.now()}`;
           const promise = buildInteractiveForRender({
             projectDir: p.dir,
             appDir: appDir(cfg.root, p.app.slug),
@@ -412,11 +413,27 @@ export function renderRoutes(rt: Runtime): {
             ...(variantKey ? { variantKey } : {}),
             mode,
             signal: controller.signal,
+            onProgress: (prog) => {
+              rt.bus.publish(
+                "interactive.progress",
+                {
+                  job,
+                  version: v,
+                  mode,
+                  done: prog.done,
+                  total: prog.total,
+                  label: prog.label,
+                  message: `render v${v} interactive (${prog.done}/${prog.total}): ${prog.label}`,
+                },
+                p.slug,
+              );
+            },
           })
             .then((results) => {
               rt.bus.publish(
                 "render.interactive",
                 {
+                  job,
                   version: v,
                   mode,
                   by: "panel",
@@ -426,6 +443,21 @@ export function renderRoutes(rt: Runtime): {
                 p.slug,
               );
               return results;
+            })
+            .catch((err: Error) => {
+              rt.bus.publish(
+                "interactive.failed",
+                {
+                  job,
+                  version: v,
+                  mode,
+                  by: "panel",
+                  status: "failed",
+                  message: `render v${v}: interactive failed — ${err.message}`,
+                },
+                p.slug,
+              );
+              throw err;
             })
             .finally(() => {
               if (inflightInteractive.get(inflightKey) === entry) {

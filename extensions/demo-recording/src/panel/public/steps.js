@@ -102,6 +102,7 @@ export const STEPS = {
   "render.approved": { class: "quiet" },
   "render.deleted": { class: "quiet" },
   "render.finished": { class: "run-and-tell", tab: "render" },
+  "render.interactive": { class: "run-and-tell", tab: "render", when: notMine },
   "render.progress": { class: "progress" },
   // the QA that runs by itself after a final; your own confirm or ignore is a note of yours
   "render.qa": {

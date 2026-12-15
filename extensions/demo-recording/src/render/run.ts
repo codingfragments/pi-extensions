@@ -18,7 +18,7 @@ import {
   type AnnotationType,
 } from "../annotations/types.ts";
 import { effectiveBrand, resolveBrand } from "../brand/brand.ts";
-import type { DemoRecConfig } from "../config.ts";
+import { type DemoRecConfig, INTERACTIVE_MODES, type InteractiveMode } from "../config.ts";
 import { preferredAnnotationDraft, readAnnotationDraft } from "../drafts/annotations.ts";
 import { type CutResult, renderCut } from "../edit/pipeline.ts";
 import type { Timeline } from "../edit/timeline.ts";
@@ -26,6 +26,7 @@ import { runQaSafe } from "../qa/run.ts";
 import { isUsable } from "../workdir/stages.ts";
 import { readState } from "../workdir/state.ts";
 import { listVersions } from "../workdir/versioning.ts";
+import { buildInteractiveIntoVariant } from "./interactive.ts";
 import { writeSidecars } from "./sidecars.ts";
 import {
   type RenderKind,
@@ -38,9 +39,11 @@ import {
   renderNames,
   saveRecord,
   startRecord,
+  updateRenderRecord,
   variantName,
   variantPresent,
   versionDir,
+  withRenderLock,
 } from "./store.ts";
 
 /** Bump when render output changes for the same inputs, so older variants aren't reused. */
@@ -97,7 +100,12 @@ export function latestTimelineFor(projectDir: string, vo?: number): number | und
 export function normalizeOptions(
   o: Partial<RenderOptionsRec> | undefined,
   /** What a field the request leaves out starts from (a final: the config's `render` section). */
-  defaults?: { subtitles?: boolean; logoBug?: boolean; annotationTypes?: "all" | string[] },
+  defaults?: {
+    subtitles?: boolean;
+    logoBug?: boolean;
+    annotationTypes?: "all" | string[];
+    interactive?: InteractiveMode;
+  },
 ): RenderOptionsRec {
   const t =
     o?.annotationTypes ?? (defaults?.annotationTypes as RenderOptionsRec["annotationTypes"]);
@@ -107,10 +115,19 @@ export function normalizeOptions(
     (!Array.isArray(t) || t.some((x) => !ANNOTATION_TYPES.includes(x)))
   )
     throw new Error(`annotationTypes must be "all" or a list of ${ANNOTATION_TYPES.join(", ")}`);
+  const interactiveRaw = o?.interactive ?? defaults?.interactive;
+  if (
+    interactiveRaw !== undefined &&
+    !(INTERACTIVE_MODES as readonly string[]).includes(interactiveRaw)
+  ) {
+    throw new Error(`interactive must be one of ${INTERACTIVE_MODES.join(" | ")}`);
+  }
+  const interactive = (interactiveRaw as InteractiveMode | undefined) ?? "none";
   return {
     annotationTypes: t === undefined ? "all" : Array.isArray(t) ? [...new Set(t)].sort() : "all",
     subtitles: (o?.subtitles ?? defaults?.subtitles) === true,
     logoBug: (o?.logoBug ?? defaults?.logoBug) !== false,
+    ...(interactive !== "none" ? { interactive } : {}),
   };
 }
 
@@ -236,8 +253,13 @@ export function planRender(
   };
 }
 
-/** What a variant is made of: equal keys render identical files (D68). */
+/** What a variant's VIDEO is made of: equal keys reuse identical MP4 files (D68); interactive HTML is built post-render without busting video reuse. */
 export function reuseKey(plan: RenderPlan, brand: string, fps: number): string {
+  const videoOpts = {
+    annotationTypes: plan.options.annotationTypes,
+    subtitles: plan.options.subtitles,
+    logoBug: plan.options.logoBug,
+  };
   return crypto
     .createHash("sha256")
     .update(
@@ -247,7 +269,7 @@ export function reuseKey(plan: RenderPlan, brand: string, fps: number): string {
         plan.timeline.take,
         plan.file?.items ?? [],
         brand,
-        plan.options,
+        videoOpts,
         plan.size,
         [], // was the render overrides (retired, Q7); kept so the keys of variants made before stay the same
         fps,
@@ -258,13 +280,19 @@ export function reuseKey(plan: RenderPlan, brand: string, fps: number): string {
     .slice(0, 24);
 }
 
-/** Hard-link a variant folder (copy if linking fails), renaming its files from one base to another. */
-function linkTree(from: string, to: string, rename: (name: string) => string = (n) => n): void {
+/** Hard-link a variant folder (copy if linking fails), renaming its files from one base to another. Excludes interactive/ and interactive.zip so reused videos never carry stale interactive pages. */
+function linkTree(
+  from: string,
+  to: string,
+  rename: (name: string) => string = (n) => n,
+  rootLevel = true,
+): void {
   fs.mkdirSync(to, { recursive: true });
   for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+    if (rootLevel && (e.name === "interactive" || e.name === "interactive.zip")) continue;
     const a = path.join(from, e.name);
     const b = path.join(to, e.isDirectory() ? e.name : rename(e.name));
-    if (e.isDirectory()) linkTree(a, b, rename);
+    if (e.isDirectory()) linkTree(a, b, rename, false);
     else
       try {
         fs.linkSync(a, b);
@@ -276,6 +304,7 @@ function linkTree(from: string, to: string, rename: (name: string) => string = (
 
 export async function runRender(o: {
   projectDir: string;
+  appDir?: string;
   config: DemoRecConfig;
   request: RenderRequest;
   signal?: AbortSignal;
@@ -412,6 +441,28 @@ export async function runRender(o: {
           `the configured brand "${plan.brandFallback.wanted}" was not found under ${path.join(o.config.root, "brands")}: rendered with ${plan.brandFallback.used}`,
           ...(variant.warnings ?? []),
         ];
+      // Build interactive HTML walkthrough deliverable(s) for finals when requested (item 34).
+      const iMode = plan.kind === "final" ? (plan.options.interactive ?? "none") : "none";
+      if (iMode !== "none") {
+        o.onProgress?.({
+          done: bi + 0.95,
+          total: plan.brands.length,
+          label: `${key}: building interactive walkthrough (${iMode})`,
+        });
+        const built = await buildInteractiveIntoVariant({
+          root: o.config.root,
+          projectDir: o.projectDir,
+          appDir: o.appDir ?? path.join(o.config.root, "apps", path.basename(o.projectDir)),
+          record: rec,
+          variant,
+          mode: iMode,
+          ...(o.signal ? { signal: o.signal } : {}),
+        });
+        variant.files = { ...variant.files, ...built.files };
+        if (built.warnings.length) {
+          variant.warnings = [...(variant.warnings ?? []), ...built.warnings];
+        }
+      }
       variant.bytes = dirBytes(dir);
       rec.variants.push(variant);
       saveRecord(o.projectDir, rec);
@@ -422,13 +473,19 @@ export async function runRender(o: {
     // QA every final (D69): same job, right after the render.
     if (plan.kind === "final" && !o.request.skipQa) {
       o.onProgress?.({ done: plan.brands.length, total: plan.brands.length, label: "QA" });
-      rec.qa = await runQaSafe({
+      const qa = await runQaSafe({
         projectDir: o.projectDir,
         config: o.config,
         rec,
         ...(o.signal ? { signal: o.signal } : {}),
       });
-      saveRecord(o.projectDir, rec);
+      const merged = await withRenderLock(o.projectDir, rec.version, () =>
+        updateRenderRecord(o.projectDir, rec.version, (latest) => {
+          latest.qa = qa;
+        }),
+      );
+      rec.qa = merged.qa;
+      rec.variants = merged.variants;
     }
     pruneDrafts(o.projectDir, o.config.render.keepDrafts);
     return rec;

@@ -10,10 +10,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AnnotationType } from "../annotations/types.ts";
+import type { InteractiveMode } from "../config.ts";
 import { hasLegacyLevels, legacyLevels, summarize } from "../qa/summary.ts";
 import type { QaReport, QaSummary } from "../qa/types.ts";
 import { writeZip } from "../util/zip.ts";
-import { listVersions, writeNextVersion } from "../workdir/versioning.ts";
+import { listVersions, writeFileAtomic, writeNextVersion } from "../workdir/versioning.ts";
 
 export type RenderKind = "draft" | "final";
 export type RenderStatus = "running" | "done" | "failed" | "cancelled";
@@ -24,6 +25,8 @@ export interface RenderOptionsRec {
   /** Also write *.subtitled.mp4 with burned-in subtitles (D61). */
   subtitles: boolean;
   logoBug: boolean;
+  /** Interactive walkthrough output mode (item 34): none | bundle | standalone | both. */
+  interactive?: InteractiveMode;
 }
 
 export interface RenderFiles {
@@ -35,6 +38,12 @@ export interface RenderFiles {
   scenesVtt?: string[];
   callouts?: string;
   poster?: string;
+  /** Showcase bundle entry HTML relative to variant dir (e.g. `interactive/index.html`). */
+  interactive?: string;
+  /** Single-file zero-MP4 interactive HTML relative to variant dir (e.g. `interactive/standalone.html`). */
+  interactiveStandalone?: string;
+  /** Zipped showcase bundle relative to variant dir (e.g. `interactive.zip`). */
+  interactiveZip?: string;
 }
 
 export interface RenderVariantRec {
@@ -141,7 +150,40 @@ export function startRecord(
 }
 
 export function saveRecord(projectDir: string, rec: RenderRecord): void {
-  fs.writeFileSync(recordFile(projectDir, rec.version), `${JSON.stringify(rec, null, 2)}\n`);
+  writeFileAtomic(recordFile(projectDir, rec.version), `${JSON.stringify(rec, null, 2)}\n`);
+}
+
+const renderLocks = new Map<string, Promise<unknown>>();
+
+/** Serialize async read-modify-write operations on one render version so concurrent QA, interactive builds, and deletes never overwrite each other. */
+export async function withRenderLock<T>(
+  projectDir: string,
+  version: number,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  const key = `${path.resolve(projectDir)}#v${version}`;
+  const prev = renderLocks.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next
+    .catch(() => undefined)
+    .finally(() => {
+      if (renderLocks.get(key) === cleanup) renderLocks.delete(key);
+    });
+  renderLocks.set(key, cleanup);
+  return next;
+}
+
+/** Atomically re-read the latest render record, apply `mutate`, and save it (returns the saved record). */
+export function updateRenderRecord(
+  projectDir: string,
+  version: number,
+  mutate: (rec: RenderRecord) => void,
+): RenderRecord {
+  const rec = readRender(projectDir, version);
+  if (!rec) throw new Error(`render v${version} not found`);
+  mutate(rec);
+  saveRecord(projectDir, rec);
+  return rec;
 }
 
 /**
@@ -182,12 +224,21 @@ export function renderNames(project: string, kind: RenderKind, version: number, 
 }
 export type RenderNames = ReturnType<typeof renderNames>;
 
-export function dirBytes(dir: string): number {
+export function dirBytes(dir: string, seen = new Set<string>()): number {
   if (!fs.existsSync(dir)) return 0;
   let n = 0;
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const f = path.join(dir, e.name);
-    n += e.isDirectory() ? dirBytes(f) : fs.statSync(f).size;
+    if (e.isDirectory()) {
+      n += dirBytes(f, seen);
+    } else {
+      const st = fs.statSync(f);
+      // Deduplicate hard-linked files (e.g. interactive/<full>.mp4 linked to <full>.mp4) by device + inode.
+      const key = `${st.dev}:${st.ino}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      n += st.size;
+    }
   }
   return n;
 }
@@ -275,6 +326,8 @@ function filesUnder(dir: string, rel = ""): string[] {
   const out: string[] = [];
   for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
     const r = rel ? `${rel}/${e.name}` : e.name;
+    // Exclude interactive/ (contains hardlinked MP4) and interactive.zip (has its own dedicated download) so variantZip does not triple-pack the MP4.
+    if (!rel && (e.name === "interactive" || e.name === "interactive.zip")) continue;
     if (e.isDirectory()) out.push(...filesUnder(dir, r));
     else if (!e.name.endsWith(".part") && !e.name.endsWith(".filter.txt")) out.push(r);
   }

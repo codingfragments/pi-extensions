@@ -17,6 +17,8 @@ import path from "node:path";
 import { ANNOTATION_TYPES } from "./annotations/types.ts";
 
 export type TtsEngine = "elevenlabs" | "openai" | "kokoro" | "say";
+export const INTERACTIVE_MODES = ["none", "bundle", "standalone", "both"] as const;
+export type InteractiveMode = (typeof INTERACTIVE_MODES)[number];
 
 export interface DemoRecConfig {
   /** Working directory root holding `apps/` and `projects/`. */
@@ -99,6 +101,7 @@ export interface DemoRecConfig {
     subtitles: boolean;
     logoBug: boolean;
     annotationTypes: "all" | string[];
+    interactive: InteractiveMode;
   };
   /** Child tools (ffmpeg, uv/Python): how long one command may run before it is diagnosed and killed, in minutes (0 = never). */
   media: { toolTimeoutMin: number };
@@ -230,7 +233,14 @@ export function defaultConfig(home: string): DemoRecConfig {
     align: { model: "base.en" },
     brand: "neutral",
     annotations: { autoSuggest: true, zoomsPerMinute: 1.5, zoomsPerScene: 1 },
-    render: { keepDrafts: 3, brands: [], subtitles: false, logoBug: true, annotationTypes: "all" },
+    render: {
+      keepDrafts: 3,
+      brands: [],
+      subtitles: false,
+      logoBug: true,
+      annotationTypes: "all",
+      interactive: "none",
+    },
     length: { toleranceUnderPct: 15, toleranceOverPct: 10 },
     budgets: { discoveryScreens: 40, discoveryActions: 150, discoveryMinutes: 20 },
     media: { toolTimeoutMin: 30 },
@@ -514,6 +524,15 @@ function applyFile(cfg: DemoRecConfig, raw: Record<string, unknown>, home: strin
           `demo-recording config: "render.annotationTypes" must be "all" or a list of ${ANNOTATION_TYPES.join(", ")}`,
         );
       cfg.render.annotationTypes = t === "all" ? "all" : [...new Set(t as string[])].sort();
+    }
+    if (rd.interactive !== undefined) {
+      const m = rd.interactive;
+      if (typeof m !== "string" || !(INTERACTIVE_MODES as readonly string[]).includes(m)) {
+        throw new Error(
+          `demo-recording config: "render.interactive" must be one of ${INTERACTIVE_MODES.join(" | ")}`,
+        );
+      }
+      cfg.render.interactive = m as InteractiveMode;
     }
   }
   const ln = raw.length as Record<string, unknown> | undefined;

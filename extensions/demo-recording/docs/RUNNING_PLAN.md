@@ -391,7 +391,7 @@ Details and slice sizes are in [ROADMAP.md](ROADMAP.md#w3-discovery); only the s
 - **P5 (12):** L4 the logo bug option explained (S), L5 zoom limits as settings (M). Compare (L6) moved to item 9.
 - **Run-3 prep (13) and E (14), decided with you (D146):** see section 4.
 - **S7 (15):** `/demo login`, a login probe, re-login on expiry, session checks before discovery and recording; needs the real app. **Run 3 (16):** a full run on that
-  more complicated app, every screen at 1400 and 900 px; its findings feed S6 and S8. **Run 4 (25):** done on a new app; its findings became items 26 to 29, 31, 33 and 35. **Wall-time profiling (31):** measure every stage first to cross-check where wall-time goes before planning parallelization. **S6 (32):** parallel discovery lanes, opt-in, one bar per lane. **S6b (33):** parallel recording sessions for independent scenes, stitched into one take. **The run-3 long tail (34):** the small things left over from items 20 to 22. **Manual storybook & live presenter mode (35):** combined human-deliverable export and interactive companion ahead of native capture. **S8 (36):**
+  more complicated app, every screen at 1400 and 900 px; its findings feed S6 and S8. **Run 4 (25):** done on a new app; its findings became items 26 to 29, 31, 33 and 36. **Wall-time profiling (31):** measure every stage first to cross-check where wall-time goes before planning parallelization. **S6 (32):** parallel discovery lanes, opt-in, one bar per lane. **S6b (33):** parallel recording sessions for independent scenes, stitched into one take. **Interactive recording alternative to MP4 (34):** self-contained interactive HTML walkthrough output (Feedback `#1`). **The run-3 long tail (35):** the small things left over from items 20 to 22. **Manual storybook & live presenter mode (36):** combined human-deliverable export and interactive companion ahead of native capture. **S8 (37):**
   native capture, optional.
 
 ## 6. Long tail (not scheduled)
@@ -400,7 +400,7 @@ The thin **early checks** (P1d; described in [FUTURE_IDEAS.md](FUTURE_IDEAS.md#e
 a switch per phase, off by default), the **coherence review** (Q8), **extra QA checks** (Q9), **discovery checks** (QS-disc), **compare** for
 recording, annotations and render, a **stored suggestion history**, pending fixes **superseded** and **stale**, a **map node** for fix sets, a
 **setting for the draft after the voice**, and the two flaky tests ([KNOWN_ISSUES.md](KNOWN_ISSUES.md)). Each says in FUTURE_IDEAS what would make
-it worth building. (The progress for the take encode and the quality check moved into item 34 with the other run-3 leftovers.)
+it worth building. (The progress for the take encode and the quality check moved into item 35 with the other run-3 leftovers.)
 
 ## 7. Where the decisions are
 

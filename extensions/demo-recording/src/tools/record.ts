@@ -237,9 +237,10 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       const sb = readStoryboard(p.dir, version);
       if (!sb) throw new Error(`approved storyboard v${version} is missing on disk`);
       const cfg = rt.getConfig();
-      const takeReq = readTakeRequest(p.dir, version);
-      const requestedWorkers =
-        checkWorkers(params.workers) ?? checkWorkers(takeReq?.workers) ?? cfg.recording.workers;
+      const explicitWorkers = checkWorkers(params.workers);
+      const initialReq = readTakeRequest(p.dir, version);
+      // Validate request-supplied workers up front (before phase/grant side effects).
+      checkWorkers(initialReq?.workers);
       if (rt.jobs.running("record")) throw new Error("a recording is already running");
       const target = spendTarget("take", version);
       if (!rt.grants.has("take", p.slug, target)) {
@@ -283,12 +284,22 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
         : "";
       const context = briefContext(brief);
       const latest = readStoryboard(p.dir);
+      // Re-check take-request immediately before consuming the grant: if a newer /api/rerecord arrived
+      // during async discovery/login checks, do not consume its grant or clear its newer settings.
+      const latestReq = readTakeRequest(p.dir, version);
+      if (latestReq && latestReq.at !== initialReq?.at) {
+        throw new Error(
+          "a newer take request arrived while preparing to record — retry demo_rec_record to use the latest settings",
+        );
+      }
+      const requestedWorkers =
+        explicitWorkers ?? checkWorkers(latestReq?.workers) ?? cfg.recording.workers;
       if (["brief", "discovery", "storyboard-review"].includes(state.phase))
         setPhase(p.dir, "recording");
 
       if (!rt.grants.consume("take", p.slug, target)) throw notAllowed("take", target);
       // the Recording tab's "show the browser window" & "workers" reach the take even when the Director does not pass them on
-      const headed = params.headed ?? takeReq?.headed ?? false;
+      const headed = params.headed ?? latestReq?.headed ?? false;
       clearTakeRequest(p.dir);
       const job = rt.jobs.start<TakeResult>(
         "record",

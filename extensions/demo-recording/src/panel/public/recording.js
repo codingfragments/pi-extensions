@@ -80,7 +80,7 @@ function TakeRow({ t, row, events, shown, onShow, reload }) {
       <${RunState} state=${t.state} />
       ${done && row ? html`<${RowBadges} row=${row} viewing=${false} />` : null}
       ${t.inFlightFixes?.fixes?.length ? html`<span class="ds-badge" data-tone="warn" data-inflight-badge title="Minor target/nav fixes were applied during recording; review the bugfix storyboard before approving"><span class="ds-badge-ico" aria-hidden="true">⚒</span>${t.inFlightFixes.fixes.length} in-flight fix${t.inFlightFixes.fixes.length === 1 ? "" : "es"}</span>` : null}
-      ${done && t.parallel?.workers > 1 ? html`<span class="ds-badge" data-tone="info" data-parallel-badge title=${`Recorded across ${t.parallel.workers} parallel workers (${t.parallel.chains} chain${t.parallel.chains === 1 ? "" : "s"}, ${t.parallel.waves} wave${t.parallel.waves === 1 ? "" : "s"})`}><span class="ds-badge-ico" aria-hidden="true">⚡</span>${t.parallel.workers}w${t.parallel.speedup > 1 ? ` · ${Number(t.parallel.speedup).toFixed(1)}×` : ""}</span>` : null}
+      ${done && t.parallel?.workers > 1 ? html`<span class="ds-badge" data-tone="info" data-parallel-badge title=${`Recorded across ${t.parallel.workers} parallel workers (${t.parallel.chains} chain${t.parallel.chains === 1 ? "" : "s"}, ${t.parallel.waves} wave${t.parallel.waves === 1 ? "" : "s"})`}><span class="ds-badge-ico" aria-hidden="true">⚡</span>${t.parallel.workers}w${Number.isFinite(Number(t.parallel.speedup)) ? ` · ${Number(t.parallel.speedup).toFixed(1)}×` : ""}</span>` : null}
       ${done && t.length?.budget ? html`<span class="ds-badge" data-length=${t.length.verdict} data-tone=${t.length.verdict === "fits" ? "ok" : "warn"} title=${t.length.words}>final ~${clockMs(t.length.finalMs)} of ${clockMs(t.length.budget.targetSec * 1000)}</span>` : null}
       ${shown ? html`<span class="ds-badge" data-tone="accent" data-shown><span class="ds-badge-ico" aria-hidden="true">▼</span>Shown below</span>` : null}
       <span class="muted small-text">${t.durationMs ? `raw ${mmss(t.durationMs)}` : ""}${t.startedAt ? `${t.durationMs ? " · " : ""}recorded ${new Date(t.startedAt).toLocaleString()}` : ""}</span>
@@ -424,27 +424,28 @@ export function Recording({ events, stages }) {
   const { data, error, reload } = useApi(
     path,
     events,
-    /^(take|recording|storyboard|project|stage|line)\./,
+    /^(take|recording|storyboard|project|stage|line|config)\./,
   );
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState(null);
   const [note, setNote] = useState("");
   const [headed, setHeaded] = useState(false);
-  const [workers, setWorkers] = useState(null);
+  // Store only an explicit user override so Config `recording.workers` updates flow live to an untouched selector.
+  const [userWorkers, setUserWorkers] = useState(null);
   const [, go] = useHashRoute();
   const defaultWorkers = Number(data?.defaultWorkers ?? 1);
   const lastProject = useRef(null);
   useEffect(() => {
     if (!data?.project) return;
-    if (lastProject.current !== data.project || workers === null) {
+    if (lastProject.current !== data.project) {
       lastProject.current = data.project;
-      setWorkers(defaultWorkers);
+      setUserWorkers(null);
     }
-  }, [data?.project, defaultWorkers]);
+  }, [data?.project]);
   if (error) return html`<section class="card error">${error}</section>`;
   if (!data) return html`<section class="card muted">loading…</section>`;
   if (!data.project) return html`<section class="card muted">No active project.</section>`;
-  const selectedWorkers = workers ?? defaultWorkers;
+  const selectedWorkers = userWorkers ?? defaultWorkers;
   const request = async () => {
     setBusy(true);
     try {
@@ -501,7 +502,7 @@ export function Recording({ events, stages }) {
             aria-label="Parallel recording workers"
             disabled=${headed}
             value=${headed ? 1 : selectedWorkers}
-            onChange=${(e) => setWorkers(Number(e.target.value))}
+            onChange=${(e) => setUserWorkers(Number(e.target.value))}
           >
             <option value="1">1 · Serial</option>
             <option value="2">2 workers</option>

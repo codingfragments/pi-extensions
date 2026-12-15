@@ -1,10 +1,12 @@
 /**
  * Item 33 PR 2 (S6b Parallel recording — panel UI):
- * - Pure helpers: strict checkWorkers validation & take-request.json round-trip
- * - Browser E2E: Recording tab Workers selector (1..4, initialized from Config recording.workers,
- *   disabled with note when headed checked), persisted in take-request.json & forwarded to Director
- *   prompt, completed parallel take speedup badge (`3w · 2.4×`), Activity drawer multi-worker
- *   concurrent `current` segments + notice-only `take.progress` safety, and zero horizontal overflow
+ * - Pure helpers: strict checkWorkers validation, take-request.json TTL expiry & round-trip
+ * - API & tool guards: invalid POST workers leaves zero side effects (no grant/log/notify/file);
+ *   headed:true + workers:3 omits workers from disk/prompt/event; explicit serial override;
+ *   demo_rec_record pre-grant validation & superseded take-request protection
+ * - Browser E2E: Recording tab Workers selector initialized from Config recording.workers, live
+ *   update on config.changed, headed disable, take-request persistence, 1.0× parallel badge,
+ *   Activity concurrent segments + snapshot-then-notice preservation, and zero horizontal overflow
  *   at 1400 px & 900 px in Macchiato & Latte
  */
 
@@ -15,7 +17,10 @@ import path from "node:path";
 import { test } from "node:test";
 import { resolveConfig } from "../src/config.ts";
 import { Runtime } from "../src/runtime.ts";
+import { registerRecordTool } from "../src/tools/record.ts";
+import { readInputs } from "../src/workdir/inputs.ts";
 import {
+  TAKE_REQUEST_TTL_MS,
   checkWorkers,
   clearTakeRequest,
   readTakeRequest,
@@ -33,7 +38,7 @@ async function chromium() {
 }
 const browserType = await chromium();
 
-test("S6b take-request: strict checkWorkers and persistence round-trip", () => {
+test("S6b take-request: strict checkWorkers, TTL expiry, and persistence round-trip", () => {
   assert.equal(checkWorkers(undefined), undefined);
   assert.equal(checkWorkers(1), 1);
   assert.equal(checkWorkers(4), 4);
@@ -44,41 +49,198 @@ test("S6b take-request: strict checkWorkers and persistence round-trip", () => {
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-s6b-tr-"));
   try {
-    writeTakeRequest(dir, { storyboard: 2, headed: false, workers: 3 });
-    const read = readTakeRequest(dir, 2);
-    assert.equal(read?.workers, 3);
-    assert.equal(read?.headed, false);
-    assert.equal(readTakeRequest(dir, 1), undefined, "scoped to matching storyboard version");
+    const t0 = new Date("2026-12-15T15:00:00.000Z");
+    writeTakeRequest(dir, { storyboard: 2, headed: false, workers: 3 }, t0);
+    const fresh = readTakeRequest(dir, 2, { now: t0.getTime() + 60_000 });
+    assert.equal(fresh?.workers, 3);
+    assert.equal(fresh?.headed, false);
+    assert.equal(readTakeRequest(dir, 1, { now: t0.getTime() + 1000 }), undefined);
+
+    // Expired request (> 15 min TTL) is ignored so abandoned overrides never leak into later takes
+    assert.equal(
+      readTakeRequest(dir, 2, { now: t0.getTime() + TAKE_REQUEST_TTL_MS + 1000 }),
+      undefined,
+      "expired take-request.json is ignored",
+    );
     clearTakeRequest(dir);
-    assert.equal(readTakeRequest(dir, 2), undefined);
+    assert.equal(readTakeRequest(dir, 2, { now: t0.getTime() + 1000 }), undefined);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
+test("S6b /api/rerecord & demo_rec_record: invalid input has zero side effects, headed omits workers, and superseded requests are protected", async () => {
+  const seed = seedPanelProject();
+  const sentToAgent: string[] = [];
+  const busEvents: { type: string; data: Record<string, unknown> }[] = [];
+
+  const rt = new Runtime(
+    () => ({
+      ...resolveConfig({ env: { DEMO_REC_CONFIG: path.join(seed.root, "none.json") } }),
+      root: seed.root,
+      panelPort: 0,
+      recording: {
+        maxRetriesPerScene: 2,
+        typoRate: 0,
+        keepFrames: false,
+        stepDeadlineMinSec: 60,
+        maxStalls: 3,
+        maxInFlightFixes: 3,
+        workers: 2,
+        browserMemoryMb: 4096,
+      },
+    }),
+    {
+      sendUserMessage: (text: string) => sentToAgent.push(text),
+      sendMessage: () => undefined,
+      appendEntry: () => undefined,
+    } as never,
+  );
+  rt.setActiveProject(seed.slug);
+  rt.bus.subscribe((e) =>
+    busEvents.push({ type: e.type, data: (e.data ?? {}) as Record<string, unknown> }),
+  );
+  const panel = await rt.ensurePanel();
+  const headers = {
+    authorization: `Bearer ${panel.token}`,
+    "content-type": "application/json",
+  };
+
+  try {
+    const inputsBefore = readInputs(seed.dir).length;
+
+    // 1. Invalid workers=9 returns 400 with ZERO side effects (no grant, no file, no input log, no notify)
+    const badRes = await fetch(`http://127.0.0.1:${panel.port}/api/rerecord`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ storyboard: 1, workers: 9 }),
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(
+      rt.grants.has("take", seed.slug, "storyboard:1"),
+      false,
+      "no grant issued on invalid workers",
+    );
+    assert.equal(
+      readTakeRequest(seed.dir),
+      undefined,
+      "no take-request written on invalid workers",
+    );
+    assert.equal(readInputs(seed.dir).length, inputsBefore, "no input logged on invalid workers");
+    assert.equal(sentToAgent.length, 0, "no Director notification on invalid workers");
+
+    // 2. headed: true + workers: 3 omits workers from disk, prompt, and recording.requested event
+    const headedRes = await fetch(`http://127.0.0.1:${panel.port}/api/rerecord`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ storyboard: 1, headed: true, workers: 3 }),
+    });
+    assert.equal(headedRes.status, 200);
+    const headedReq = readTakeRequest(seed.dir, 1);
+    assert.equal(headedReq?.headed, true);
+    assert.equal(headedReq?.workers, undefined, "headed request omits workers on disk");
+    assert.doesNotMatch(sentToAgent.at(-1) ?? "", /workers=/, "headed prompt omits workers=");
+    const headedEv = busEvents.filter((e) => e.type === "recording.requested").at(-1);
+    assert.equal(headedEv?.data.workers, undefined, "headed event omits workers");
+
+    // 3. Explicit serial workers: 1 overriding Config workers=2 records "(1 serial worker)", workers: 1 in event, and workers=1 in prompt
+    const serialRes = await fetch(`http://127.0.0.1:${panel.port}/api/rerecord`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ storyboard: 1, headed: false, workers: 1 }),
+    });
+    assert.equal(serialRes.status, 200);
+    assert.equal(readTakeRequest(seed.dir, 1)?.workers, 1);
+    assert.match(sentToAgent.at(-1) ?? "", /1 SERIAL WORKER/);
+    assert.match(sentToAgent.at(-1) ?? "", /workers=1/);
+    assert.match(readInputs(seed.dir).at(-1)?.text ?? "", /\(1 serial worker\)/);
+    assert.equal(busEvents.filter((e) => e.type === "recording.requested").at(-1)?.data.workers, 1);
+
+    // 4. demo_rec_record rejects invalid workers BEFORE consuming grant, AND protects a superseded take-request!
+    let recordTool:
+      | { execute: (id: string, params: Record<string, unknown>) => Promise<unknown> }
+      | undefined;
+    registerRecordTool(
+      {
+        registerTool: (t: {
+          execute: (id: string, params: Record<string, unknown>) => Promise<unknown>;
+        }) => {
+          recordTool = t;
+        },
+      } as never,
+      rt,
+    );
+    assert.ok(recordTool);
+
+    await assert.rejects(
+      () =>
+        recordTool?.execute("1", {
+          action: "start",
+          storyboard: 1,
+          workers: 9,
+        }) as Promise<unknown>,
+      /whole number from 1 to 4/,
+    );
+    assert.equal(
+      rt.grants.has("take", seed.slug, "storyboard:1"),
+      true,
+      "grant stayed intact after invalid workers rejection",
+    );
+
+    // Simulate a newer /api/rerecord arriving DURING async closeDiscovery() inside demo_rec_record
+    const origClose = rt.closeDiscovery.bind(rt);
+    rt.closeDiscovery = async () => {
+      await origClose();
+      writeTakeRequest(
+        seed.dir,
+        { storyboard: 1, headed: false, workers: 4 },
+        new Date(Date.now() + 5000),
+      );
+    };
+    await assert.rejects(
+      () => recordTool?.execute("2", { action: "start", storyboard: 1 }) as Promise<unknown>,
+      /newer take request arrived/,
+    );
+    assert.equal(
+      rt.grants.has("take", seed.slug, "storyboard:1"),
+      true,
+      "superseded start did NOT consume the newer grant",
+    );
+    assert.equal(
+      readTakeRequest(seed.dir, 1)?.workers,
+      4,
+      "superseded start did NOT delete the newer take-request.json",
+    );
+  } finally {
+    await rt.shutdown();
+    fs.rmSync(seed.root, { recursive: true, force: true });
+  }
+});
+
 test(
-  "S6b panel E2E: Recording tab Workers picker, headed disable, take-request persistence, parallel badge, Activity concurrent segments & overflow",
+  "S6b panel E2E: live config.changed update, 1.0x badge, headed disable, take-request persistence, snapshot->notice preservation & overflow",
   { skip: !browserType && "needs Playwright Chromium", timeout: 150_000 },
   async () => {
     process.env.DEMO_REC_NO_OPEN = "1";
     const seed = seedPanelProject();
     const sentToAgent: string[] = [];
 
-    // Annotate seeded take-001 with parallel metadata so TakeRow displays its parallel badge
+    // Annotate seeded take-001 with parallel speedup === 1.0 to verify 1.0× renders!
     const take1MetaPath = path.join(seed.dir, "takes", "take-001", "take.json");
     if (fs.existsSync(take1MetaPath)) {
       const m = JSON.parse(fs.readFileSync(take1MetaPath, "utf8")) as Record<string, unknown>;
       m.parallel = {
-        workers: 3,
+        workers: 2,
         waves: 2,
-        chains: 5,
+        chains: 3,
         captureWallMs: 30_000,
-        sumWorkerMs: 72_000,
-        speedup: 2.4,
+        sumWorkerMs: 30_000,
+        speedup: 1.0,
       };
       fs.writeFileSync(take1MetaPath, `${JSON.stringify(m, null, 2)}\n`);
     }
 
+    let cfgWorkers = 2;
     const rt = new Runtime(
       () => ({
         ...resolveConfig({ env: { DEMO_REC_CONFIG: path.join(seed.root, "none.json") } }),
@@ -91,7 +253,7 @@ test(
           stepDeadlineMinSec: 60,
           maxStalls: 3,
           maxInFlightFixes: 3,
-          workers: 2,
+          workers: cfgWorkers,
           browserMemoryMb: 4096,
         },
       }),
@@ -112,53 +274,49 @@ test(
       await page.goto(`${panel.url}#/recording`);
       await page.waitForSelector("[data-request-take] [data-field=workers]");
 
-      // 1. Parallel badge renders on completed parallel take-001
+      // 1. Parallel badge renders finite 1.0× speedup cleanly
       await page.waitForSelector("[data-parallel-badge]");
-      assert.match(await page.locator("[data-parallel-badge]").innerText(), /3w · 2\.4×/);
+      assert.match(await page.locator("[data-parallel-badge]").innerText(), /2w · 1\.0×/);
 
-      // 2. Workers select initializes from Config recording.workers (2)
+      // 2. Untouched Workers select initializes to 2 AND updates live when Config changes 2 -> 1!
       assert.equal(await page.locator("[data-field=workers]").inputValue(), "2");
+      cfgWorkers = 1;
+      rt.getConfig(true);
+      rt.bus.publish(
+        "config.changed",
+        { key: "recording.workers", before: 2, after: 1, message: "recording.workers: 2 → 1" },
+        seed.slug,
+      );
+      await page.waitForFunction("document.querySelector('[data-field=workers]')?.value === '1'");
 
-      // Checking headed disables Workers select and displays "(1 while watching)"
+      // Checking headed disables Workers select and shows note; unchecking re-enables
       await page.check("[data-field=headed]");
       assert.equal(await page.locator("[data-field=workers]").isDisabled(), true);
       await page.waitForSelector("[data-workers-headed-note]");
-
-      // Unchecking headed re-enables Workers select; pick 3 workers and submit
       await page.uncheck("[data-field=headed]");
       assert.equal(await page.locator("[data-field=workers]").isDisabled(), false);
+
+      // Pick 3 workers and submit
       await page.selectOption("[data-field=workers]", "3");
       await page.click("[data-request-take] button.ds-btn--primary");
-      // Confirm cost dialog
       await page.waitForSelector(".modal.dialog [data-confirm]");
       await page.click(".modal.dialog [data-confirm]");
       await page.waitForSelector(".modal.dialog", { state: "detached" });
       await page.waitForSelector("[data-request-take] .flash");
 
-      // Verify take-request.json persisted workers=3 and Director prompt carried workers=3
-      const savedReq = readTakeRequest(seed.dir);
-      assert.equal(savedReq?.workers, 3);
-      assert.equal(savedReq?.headed, false);
+      assert.equal(readTakeRequest(seed.dir)?.workers, 3);
       assert.ok(
         sentToAgent.some((m) => m.includes("3 PARALLEL WORKERS") && m.includes("workers=3")),
-        "Director prompt received workers=3",
       );
 
-      // 3. Activity drawer: notice-only take.progress must NOT crash, and multi-worker snapshot highlights concurrent scenes
+      // 3. Activity drawer: snapshot followed by notice-only take.progress preserves segments, fraction & 3w title!
       await page.click(".ds-strip button[aria-controls=activity]");
-      rt.bus.publish(
-        "take.progress",
-        { job: "record-1", message: "headed recording requested — running with 1 serial worker" },
-        seed.slug,
-      );
-      await page.waitForSelector("[data-row=take]");
-      assert.match(await page.locator("[data-row=take]").innerText(), /1 serial worker/);
-
+      rt.bus.publish("take.started", { job: "record-1", message: "recording started" }, seed.slug);
       rt.bus.publish(
         "take.progress",
         {
           job: "record-1",
-          message: "recording 2/2w",
+          message: "recording 2/3w",
           progress: {
             scene: { index: 1, total: 3, id: "01-a", title: "Scene A" },
             step: { index: 1, total: 2, label: "clicking Inspect" },
@@ -180,12 +338,20 @@ test(
       await page.waitForFunction(
         "document.querySelector('[data-row=take]')?.textContent?.includes('2/3 workers')",
       );
-      assert.match(await page.locator("[data-row=take] .prow-head").innerText(), /Recording · 3w/);
-      assert.equal(
-        await page.locator("[data-row=take] .seg.current").count(),
-        2,
-        "both actively progressing parallel scenes render as current segments",
+      assert.equal(await page.locator("[data-row=take] .seg.current").count(), 2);
+
+      // Follow with a notice-only take.progress -> must preserve 40%, 3w title, and 2 current segments!
+      rt.bus.publish(
+        "take.progress",
+        { job: "record-1", message: "retrying scene 02-b cleanly" },
+        seed.slug,
       );
+      await page.waitForFunction(
+        "document.querySelector('[data-row=take]')?.textContent?.includes('retrying scene 02-b cleanly')",
+      );
+      assert.match(await page.locator("[data-row=take] .prow-head").innerText(), /Recording · 3w/);
+      assert.match(await page.locator("[data-row=take] .prow-head").innerText(), /40%/);
+      assert.equal(await page.locator("[data-row=take] .seg.current").count(), 2);
 
       // 4. Zero horizontal overflow at 1400 px & 900 px in Macchiato & Latte
       for (const width of [1400, 900]) {

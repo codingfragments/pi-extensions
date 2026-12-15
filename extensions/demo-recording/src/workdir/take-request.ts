@@ -47,10 +47,23 @@ export function writeTakeRequest(
   fs.writeFileSync(file(projectDir), `${JSON.stringify(payload, null, 2)}\n`);
 }
 
-export function readTakeRequest(projectDir: string, storyboard?: number): TakeRequest | undefined {
+/** Panel take requests expire with the 15-minute recording grant TTL so abandoned overrides never leak into later takes. */
+export const TAKE_REQUEST_TTL_MS = 15 * 60_000;
+
+export function readTakeRequest(
+  projectDir: string,
+  storyboard?: number,
+  opts: { now?: number; maxAgeMs?: number } = {},
+): TakeRequest | undefined {
   try {
     const r = JSON.parse(fs.readFileSync(file(projectDir), "utf8")) as TakeRequest;
-    return storyboard === undefined || r.storyboard === storyboard ? r : undefined;
+    if (storyboard !== undefined && r.storyboard !== storyboard) return undefined;
+    const maxAge = opts.maxAgeMs ?? TAKE_REQUEST_TTL_MS;
+    if (maxAge > 0 && r.at) {
+      const ts = Date.parse(r.at);
+      if (!Number.isFinite(ts) || (opts.now ?? Date.now()) - ts > maxAge) return undefined;
+    }
+    return r;
   } catch {
     return undefined;
   }

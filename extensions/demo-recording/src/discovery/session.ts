@@ -70,6 +70,8 @@ export interface DiscoveryOptions {
   project?: string;
   /** The Project-page request this session takes (item 10, D1): written to session.json. */
   request?: string;
+  /** Per-run parallel lane count chosen on the Start/Enhance Discovery dialog (overrides Config discovery.lanes for this session). */
+  requestLanes?: number;
   /** Max characters of aria digest returned per look. */
   digestChars?: number;
   now?: () => Date;
@@ -807,6 +809,11 @@ export class DiscoverySession {
   /** Saved storageState path used when opening this session, if any. */
   savedStorageState(): string | undefined {
     return this.opts.storageState;
+  }
+
+  /** Per-run lane count override chosen in the Start/Enhance Discovery dialog, if any. */
+  requestedLanes(): number | undefined {
+    return this.opts.requestLanes;
   }
 
   /** The action log as it is on disk, kept in memory too: progress is measured from it (measure.ts). */

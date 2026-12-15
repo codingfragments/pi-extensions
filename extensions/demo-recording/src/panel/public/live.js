@@ -1,10 +1,10 @@
-import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
+import { html, useCallback, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
 import { Modal, SegmentBar, api, copyText, media, mmss, post, summarize } from "./core.js";
 import { confirmAsk, errorToast, toast } from "./dialog.js";
 // demo-recording panel — the building blocks of the Activity drawer (UX2, D101): progress rows
 // for what runs, a frame preview, safety, and the log with its popups. The strip and the
 // drawer that arrange them are in frame.js.
-import { areaSegment } from "./discovery-core.js";
+import { LANE_WORDS, areaSegment, laneSnapshots } from "./discovery-core.js";
 import { collapseProgress } from "./logview.js";
 import { STOPPABLE } from "./stop-core.js";
 
@@ -196,11 +196,49 @@ function analysisRow(events) {
   };
 }
 
+function lanesRow(events) {
+  const snap = laneSnapshots(events);
+  if (!snap || !snap.lanes.length) return null;
+  const totalDone = snap.lanes.reduce((acc, l) => {
+    if (l.status !== "running") return acc + 1;
+    const f = l.maxScreens > 0 ? Math.min(0.9, l.screens / l.maxScreens) : 0.25;
+    return acc + f;
+  }, 0);
+  const fraction = snap.running ? Math.min(0.99, totalDone / snap.lanes.length) : 1;
+  const segments = snap.lanes.map((l) => ({
+    key: l.lane,
+    label: l.area,
+    weight: 1 / snap.lanes.length,
+    done:
+      l.status === "running"
+        ? l.maxScreens > 0
+          ? Math.min(0.9, l.screens / l.maxScreens)
+          : 0.25
+        : 1,
+    state: l.status === "running" ? "current" : l.status === "failed" ? "todo" : "done",
+    restarted: l.status === "failed",
+    title: `${l.lane} · ${l.area}: ${l.screens}${l.maxScreens ? `/${l.maxScreens}` : ""} screens, ${l.findings} findings (${l.status})`,
+  }));
+  const detail = snap.running
+    ? `${snap.lanes.filter((l) => l.status !== "running").length}/${snap.lanes.length} lanes done${snap.model ? ` · ${snap.model}` : ""}`
+    : (snap.message ?? `${snap.lanes.length} lanes ${snap.status}`);
+  return {
+    key: "lanes",
+    title: "Parallel discovery",
+    state: snap.running ? "running" : snap.status === "failed" ? "failed" : "done",
+    fraction,
+    segments,
+    detail,
+    at: snap.at,
+  };
+}
+
 /** All activity rows; running ones first, then the most recent finished one. */
 export function activityRows(events) {
   const rows = [
     directorRow(events),
     discoveryRow(events),
+    lanesRow(events),
     recordingRow(events),
     analysisRow(events),
     jobRow(events, "tts", "Voice", "tts.progress", "tts.finished"),
@@ -268,12 +306,14 @@ export function ProgressRows({ rows }) {
 export function FramePreview({ events, recording, big = false }) {
   const [frame, setFrame] = useState(null);
   const [open, setOpen] = useState(false);
+  const [openLane, setOpenLane] = useState(null);
   const opener = useRef(null);
-  const close = () => {
+  const close = useCallback(() => {
     setOpen(false);
     // the focus goes back to the small preview that opened it
     requestAnimationFrame(() => opener.current?.focus());
-  };
+  }, []);
+  const closeLane = useCallback(() => setOpenLane(null), []);
   useEffect(() => {
     if (!recording) {
       setFrame(null);
@@ -292,6 +332,44 @@ export function FramePreview({ events, recording, big = false }) {
       clearInterval(id);
     };
   }, [recording]);
+  const laneSnap = !recording ? laneSnapshots(events) : null;
+  const laneFrames = laneSnap?.lanes?.filter((l) => l.latestMedia) ?? [];
+  if (!big && laneSnap && (laneSnap.running || laneFrames.length > 0)) {
+    const activeLane = openLane ? laneSnap.lanes.find((l) => l.lane === openLane) : null;
+    return html`<div class="ds-lane-preview-grid" data-lane-previews>
+      ${laneSnap.lanes.map((l) => {
+        const [tone, icon, word] = LANE_WORDS[l.status] ?? LANE_WORDS.running;
+        return html`<figure class="frame ds-lane-mini" key=${l.lane} data-lane-preview=${l.lane}>
+          ${
+            l.latestMedia
+              ? html`<button
+                  class="ds-preview-open"
+                  type="button"
+                  data-act="enlarge-lane-preview"
+                  aria-label=${`Enlarge ${l.lane} (${l.area}) live preview`}
+                  title="Enlarge: keeps updating while the lane explores"
+                  onClick=${() => setOpenLane(l.lane)}
+                ><img src=${media("app", l.latestMedia)} alt=${`${l.area} live screen`} /><span class="ds-preview-hint" aria-hidden="true">⤢</span></button>`
+              : html`<div class="ds-lane-placeholder ds-xs ds-muted">${l.note || "opening…"}</div>`
+          }
+          <figcaption class="ds-lane-mini-cap">
+            <span><strong>${l.area}</strong> <span class="mono ds-xs">${l.screens}${l.maxScreens ? `/${l.maxScreens}` : ""}</span></span>
+            <span class="ds-badge" data-tone=${tone}><span class="ds-badge-ico" aria-hidden="true">${icon}</span>${word}</span>
+          </figcaption>
+        </figure>`;
+      })}
+      ${
+        activeLane?.latestMedia
+          ? html`<${Modal} title=${`Live preview · ${activeLane.lane} (${activeLane.area})`} size="large" onClose=${closeLane}>
+              <figure class="frame frame--big" data-live-big>
+                <img src=${media("app", activeLane.latestMedia)} alt=${`${activeLane.area} live screen`} />
+                <figcaption class="mono">${activeLane.latestScreen ?? activeLane.lane} · ${activeLane.note}</figcaption>
+              </figure>
+            <//>`
+          : null
+      }
+    </div>`;
+  }
   const look = last(events, ["discovery.look"]);
   const shot = frame
     ? {

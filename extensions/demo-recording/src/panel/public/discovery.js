@@ -1,12 +1,14 @@
-import { html, useEffect, useState } from "/vendor/preact-htm.module.js";
+import { html, useCallback, useEffect, useState } from "/vendor/preact-htm.module.js";
 import { Modal, media, post, screenUrl, useApi } from "./core.js";
 import { CostHint } from "./cost.js";
 import { confirmAsk, errorToast, toast } from "./dialog.js";
 import {
   AREA_WORDS,
   KIND_ICON,
+  LANE_WORDS,
   citedBy,
   findingsAtScreen,
+  laneSnapshots,
   stallOf,
   stallWords,
 } from "./discovery-core.js";
@@ -93,21 +95,106 @@ function Areas({ measure, session }) {
   </div>`;
 }
 
+/** Live or persisted S6 parallel discovery lanes for the current/latest session. */
+function Lanes({ events, persisted, session }) {
+  const live = laneSnapshots(events);
+  const [preview, setPreview] = useState(null);
+  const closePreview = useCallback(() => setPreview(null), []);
+  const liveMatches =
+    live &&
+    (!session || !live.session || live.session === session) &&
+    (live.running || !persisted?.lanes?.length);
+  const rows = liveMatches
+    ? live.lanes.map((l) => ({
+        lane: l.lane,
+        area: l.area,
+        status: l.status,
+        screens: l.screens,
+        maxScreens: l.maxScreens,
+        findings: l.findings,
+        blocked: 0,
+        mediaPath: l.latestMedia,
+        screenId: l.latestScreen,
+        note: l.note,
+      }))
+    : persisted?.lanes?.length
+      ? persisted.lanes.map((l) => {
+          const lastScreen = Array.isArray(l.screens) ? l.screens.at(-1) : null;
+          const file = lastScreen?.split("/")[1];
+          return {
+            lane: l.lane,
+            area: l.area,
+            status: l.status,
+            screens: Array.isArray(l.screens) ? l.screens.length : Number(l.spentScreens ?? 0),
+            maxScreens: 0,
+            findings: Number(l.findings ?? 0),
+            blocked: Number(l.blockedActions ?? 0),
+            mediaPath:
+              file && persisted.sessionId
+                ? `discovery/${persisted.sessionId}/screens/${file}.jpg`
+                : null,
+            screenId: lastScreen ?? null,
+            note: l.summary ?? "",
+          };
+        })
+      : [];
+  if (!rows.length) return null;
+  const model = liveMatches ? live.model : persisted?.model;
+  return html`<div class="ds-stack" data-discovery-lanes>
+    <h3>Parallel lanes${model ? html` <span class="ds-muted ds-small mono">· ${model}</span>` : null}</h3>
+    <div class="ds-lane-cards">
+      ${rows.map((r) => {
+        const [tone, icon, word] = LANE_WORDS[r.status] ?? LANE_WORDS.running;
+        return html`<article class="ds-lane-card" key=${r.lane} data-lane=${r.lane} data-lane-status=${r.status}>
+          <div class="ds-lane-card-head">
+            <strong class="ds-small">${r.area}</strong>
+            <span class="ds-badge" data-tone=${tone}><span class="ds-badge-ico" aria-hidden="true">${icon}</span>${word}</span>
+          </div>
+          ${
+            r.mediaPath
+              ? html`<button
+                  type="button"
+                  class="ds-lane-thumb"
+                  data-act="enlarge-lane"
+                  aria-label=${`Enlarge ${r.lane} (${r.area}) preview`}
+                  onClick=${() => setPreview({ lane: r.lane, area: r.area, src: media("app", r.mediaPath), screenId: r.screenId })}
+                ><img src=${media("app", r.mediaPath)} alt=${`${r.area} screen`} /></button>`
+              : null
+          }
+          <div class="ds-xs ds-muted ds-mono">${r.lane} · ${r.maxScreens ? `${r.screens}/${r.maxScreens}` : r.screens} screen${r.screens === 1 ? "" : "s"} · ${r.findings} finding${r.findings === 1 ? "" : "s"}${r.blocked ? ` · ${r.blocked} blocked` : ""}</div>
+          ${r.note ? html`<p class="ds-xs ds-muted ds-lane-note">${r.note}</p>` : null}
+        </article>`;
+      })}
+    </div>
+    ${
+      preview
+        ? html`<${Modal} title=${`${preview.lane} · ${preview.area}${preview.screenId ? ` (${preview.screenId})` : ""}`} size="large" onClose=${closePreview}>
+            <figure class="frame frame--big" data-lane-big><img src=${preview.src} alt=${preview.area} /><figcaption class="mono">${preview.screenId ?? preview.area}</figcaption></figure>
+          <//>`
+        : null
+    }
+  </div>`;
+}
+
 const PRESET_WORD = { scout: "Scout", quick: "Quick", standard: "Standard", deep: "Deep" };
 
-/** The window that asks the Director: notes, areas, the budget (a choice or the three numbers), and for an enhance which session it builds on. */
+/** The window that asks the Director: notes, areas, the budget (a choice or the three numbers), parallel lanes, and for an enhance which session it builds on. */
 function AskModal({ mode, data, extend, onClose }) {
   const enhance = mode === "enhance";
   // a first look at an app is a scout (the engine surveys the navigation, then a few deep looks); an enhance builds on it with the standard budget
   const firstPreset = extend ? "custom" : enhance ? "standard" : "scout";
   const start = extend?.budget ?? data.presets?.[firstPreset] ?? data.defaults;
+  const defaultLanes = Number(data.defaultLanes ?? 1);
+  const laneChoices = defaultLanes > 4 ? [1, 2, 3, 4, defaultLanes] : [1, 2, 3, 4];
   const [notes, setNotes] = useState("");
   const [areas, setAreas] = useState("");
   const [preset, setPreset] = useState(firstPreset);
+  const [lanes, setLanes] = useState(defaultLanes);
   const [headed, setHeaded] = useState(false);
   const [b, setB] = useState({ ...start });
   const [base, setBase] = useState(extend?.base ?? data.sessions.at(-1)?.id ?? "");
   const [busy, setBusy] = useState(false);
+  const handleClose = useCallback(() => onClose(), [onClose]);
   const choose = (p) => {
     setPreset(p);
     if (p !== "custom") setB({ ...data.presets[p] });
@@ -128,6 +215,7 @@ function AskModal({ mode, data, extend, onClose }) {
         areas: areas.split("\n"),
         budget: b,
         preset,
+        lanes,
         headed,
         ...(enhance && base ? { base } : {}),
       });
@@ -142,8 +230,8 @@ function AskModal({ mode, data, extend, onClose }) {
       setBusy(false);
     }
   };
-  const footer = html`<button class="ds-btn" type="button" onClick=${onClose}>Cancel</button><button class="ds-btn ds-btn--primary" type="button" data-act="ask-discovery" disabled=${busy} onClick=${ask}>${enhance ? "Ask the Director to enhance" : "Ask the Director to start"}</button><${CostHint} />`;
-  return html`<${Modal} title=${extend ? "Extend the budget and continue" : enhance ? "Enhance the discovery" : "Start discovery"} size="medium" onClose=${onClose} footer=${footer}>
+  const footer = html`<button class="ds-btn" type="button" onClick=${handleClose}>Cancel</button><button class="ds-btn ds-btn--primary" type="button" data-act="ask-discovery" disabled=${busy} onClick=${ask}>${enhance ? "Ask the Director to enhance" : "Ask the Director to start"}</button><${CostHint} />`;
+  return html`<${Modal} title=${extend ? "Extend the budget and continue" : enhance ? "Enhance the discovery" : "Start discovery"} size="medium" onClose=${handleClose} footer=${footer}>
     <div class="ds-stack ds-disc-form" data-mode=${extend ? "extend" : mode}>
       ${enhance ? html`<p class="ds-small ds-muted">A new session that builds on the earlier ones and the findings so far: it says what it adds and does not repeat what is covered.</p>` : html`<p class="ds-small ds-muted">The Director explores the app in a browser, records what it finds, and proposes a storyboard from the brief.</p>`}
       ${extend ? html`<div class="ds-notice" data-tone="warn" role="note"><span class="ds-status" data-tone="warn" aria-hidden="true">!</span><div>The last session ran out of budget, so the Director had to stop. The budget below is twice what it had.</div></div>` : null}
@@ -157,6 +245,10 @@ function AskModal({ mode, data, extend, onClose }) {
         <div class="ds-seg" role="group" aria-label="Budget choice">${["scout", "quick", "standard", "deep"].map((p) => html`<button type="button" key=${p} data-preset=${p} aria-pressed=${preset === p} onClick=${() => choose(p)}>${PRESET_WORD[p]}</button>`)}<button type="button" data-preset="custom" aria-pressed=${preset === "custom"} onClick=${() => setPreset("custom")}>Custom</button></div>
         <div class="ds-row-flex">${num("discoveryScreens", "Screens", 200)}${num("discoveryActions", "Actions", 800)}${num("discoveryMinutes", "Minutes", 120)}</div>
         <span class="ds-hint-text">The Director stops exploring when any of the three is used up. Scout is the first look: the engine surveys the navigation by itself (those pages do not use the screens), then the Director looks closely at a few. Standard is the Config value (${data.defaults.discoveryScreens} screens, ${data.defaults.discoveryActions} actions, ${data.defaults.discoveryMinutes} minutes).</span>
+      </fieldset>
+      <fieldset class="ds-field ds-disc-lanes"><legend class="ds-label">Parallel lanes</legend>
+        <div class="ds-seg" role="group" aria-label="Parallel discovery lanes">${laneChoices.map((n) => html`<button type="button" key=${n} data-lanes=${n} aria-pressed=${lanes === n} onClick=${() => setLanes(n)}>${n === 1 ? "1 · Serial" : `${n} lanes`}</button>`)}</div>
+        <span class="ds-hint-text">2+ lanes explore independent read-only areas concurrently after the initial survey (shares saved login; state-changing flows stay serial; token cost scales with lanes). Config default: ${defaultLanes}.</span>
       </fieldset>
       <label class="ds-field ds-disc-headed"><span class="ds-row-flex ds-check"><input type="checkbox" data-field="headed" checked=${headed} onChange=${(e) => setHeaded(e.target.checked)} /> <span class="ds-label">Show the browser window in front, and keep it open afterwards</span></span>
         <span class="ds-hint-text">To watch, or to look around in it yourself once the Director is done (it uses the same login). The window stays until you start the next discovery or pi closes. Off: the browser runs hidden and the panel shows screenshots.</span></label>
@@ -223,7 +315,7 @@ export function Discovery({ events }) {
     <p>${line}</p>
     ${
       data.pending
-        ? html`<div class="ds-notice" role="status" data-pending><span class="ds-status" data-tone="info" aria-hidden="true">◔</span><div>Waiting for the Director to pick up your ${data.pending.mode === "enhance" ? "enhance" : data.pending.mode === "heal" ? "repair" : "start"} request (${data.pending.budget.discoveryScreens} screens, ${data.pending.budget.discoveryActions} actions, ${data.pending.budget.discoveryMinutes} minutes). <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="take-back" onClick=${takeBack}>Take it back</button></div></div>`
+        ? html`<div class="ds-notice" role="status" data-pending><span class="ds-status" data-tone="info" aria-hidden="true">◔</span><div>Waiting for the Director to pick up your ${data.pending.mode === "enhance" ? "enhance" : data.pending.mode === "heal" ? "repair" : "start"} request (${data.pending.budget.discoveryScreens} screens, ${data.pending.budget.discoveryActions} actions, ${data.pending.budget.discoveryMinutes} minutes${data.pending.lanes && data.pending.lanes > 1 ? `, ${data.pending.lanes} parallel lanes` : ""}). <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="take-back" onClick=${takeBack}>Take it back</button></div></div>`
         : null
     }
     <div class="ds-row-flex">
@@ -234,6 +326,7 @@ export function Discovery({ events }) {
       ${running ? html`<span class="ds-why">A session is running: wait for it to finish.</span>` : null}
     </div>
     ${running ? html`<${DiscoveryStall} events=${events} />` : null}
+    <${Lanes} events=${events} persisted=${data.lanes} session=${data.running ?? last?.id} />
     <${Areas} measure=${data.measure} session=${last?.id} />
     ${data.uncovered?.length && !running ? html`<div class="ds-notice" data-tone="warn" role="note" data-uncovered><span class="ds-status" data-tone="warn" aria-hidden="true">!</span><div><strong>Not seen yet:</strong> ${data.uncovered.join(", ")}. The storyboard is not written over these until the Director explores them or leaves them out on purpose with a reason.</div></div>` : null}
     <${Sessions} sessions=${data.sessions} running=${data.running} />

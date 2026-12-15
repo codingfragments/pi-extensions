@@ -11,6 +11,9 @@ const ACTIVITY = new Set([
   "discovery.look",
   "discovery.act",
   "discovery.progress",
+  "discovery.lanes-announced",
+  "discovery.lane-progress",
+  "discovery.lanes-finished",
 ]);
 
 /**
@@ -133,6 +136,138 @@ export function citedBy(report, id) {
   return out;
 }
 
-/** The findings that cite a screen id (`<session>/sNNN`) as evidence. */
+/** The findings that cite a screen id (`<session>/sNNN` or `<session>/lN-sNNN`) as evidence. */
 export const findingsAtScreen = (findings, id) =>
   findings.filter((f) => f.evidence.some((e) => e.type === "screen" && e.id === id));
+
+/** How one parallel lane's state reads: [tone, icon, word]. Never colour alone. */
+export const LANE_WORDS = {
+  running: ["info", "◔", "exploring"],
+  done: ["ok", "✓", "done"],
+  budget: ["warn", "!", "budget used"],
+  cancelled: ["neutral", "–", "cancelled"],
+  failed: ["err", "!", "failed"],
+};
+
+/**
+ * Reduce live bus events into the latest S6 parallel-lane fanout snapshot for the current session:
+ * `{ session, fanoutSeq, model, running, status, laneCount, lanes: [...] }`, or null when no lanes ran.
+ */
+export function laneSnapshots(events) {
+  let state = null;
+  for (const e of events ?? []) {
+    const d = e?.data ?? {};
+    if (e.type === "discovery.opened") {
+      state = null;
+      continue;
+    }
+    if (e.type === "discovery.closed") {
+      if (state) state = { ...state, running: false };
+      continue;
+    }
+    if (e.type === "discovery.lanes-announced") {
+      const areas = Array.isArray(d.areas) ? d.areas : [];
+      const per = d.perLaneBudget ?? {};
+      const byName = new Map();
+      areas.forEach((area, i) => {
+        const lane = `lane-${i + 1}`;
+        byName.set(lane, {
+          lane,
+          index: i + 1,
+          area: String(area),
+          status: "running",
+          screens: 0,
+          maxScreens: Number(per.discoveryScreens ?? 0),
+          actions: 0,
+          maxActions: Number(per.discoveryActions ?? 0),
+          findings: 0,
+          latestScreen: null,
+          latestMedia: null,
+          note: "starting…",
+        });
+      });
+      state = {
+        session: d.session ?? null,
+        fanoutSeq: Number(d.fanoutSeq ?? 1),
+        model: d.model ?? null,
+        running: true,
+        status: "running",
+        laneCount: Number(d.laneCount ?? areas.length),
+        at: e.seq ?? 0,
+        byName,
+      };
+      continue;
+    }
+    if (e.type === "discovery.lane-progress") {
+      if (!state || (d.session && state.session && d.session !== state.session)) {
+        state = {
+          session: d.session ?? null,
+          fanoutSeq: Number(d.fanoutSeq ?? 1),
+          model: null,
+          running: true,
+          status: "running",
+          laneCount: 0,
+          at: e.seq ?? 0,
+          byName: new Map(),
+        };
+      }
+      const lane = String(d.lane ?? `lane-${d.index ?? 1}`);
+      const prev = state.byName.get(lane);
+      // If a sequential fanout uses lane-3, lane-4, replace placeholder lane-1, lane-2 entries that never received progress.
+      if (
+        !prev &&
+        Number.isInteger(d.index) &&
+        d.index > 1 &&
+        state.byName.size >= state.laneCount &&
+        state.laneCount > 0
+      ) {
+        for (const [k, v] of state.byName) {
+          if (v.note === "starting…" && v.area === String(d.area ?? "")) {
+            state.byName.delete(k);
+            break;
+          }
+        }
+      }
+      state.byName.set(lane, {
+        lane,
+        index: Number(d.index ?? prev?.index ?? state.byName.size + 1),
+        area: String(d.area ?? prev?.area ?? lane),
+        status: String(d.status ?? prev?.status ?? "running"),
+        screens: Number(d.screens ?? prev?.screens ?? 0),
+        maxScreens: Number(d.maxScreens ?? prev?.maxScreens ?? 0),
+        actions: Number(d.actions ?? prev?.actions ?? 0),
+        maxActions: Number(d.maxActions ?? prev?.maxActions ?? 0),
+        findings: Number(d.findings ?? prev?.findings ?? 0),
+        latestScreen: d.latestScreen ?? prev?.latestScreen ?? null,
+        latestMedia: d.latestMedia ?? prev?.latestMedia ?? null,
+        note: String(d.note ?? prev?.note ?? ""),
+      });
+      state.at = e.seq ?? state.at;
+      continue;
+    }
+    if (e.type === "discovery.lanes-finished" && state) {
+      state.running = false;
+      state.status = String(d.status ?? (d.cancelled ? "cancelled" : "done"));
+      state.at = e.seq ?? state.at;
+      state.message = typeof d.message === "string" ? d.message : null;
+      for (const item of state.byName.values()) {
+        if (item.status === "running") {
+          item.status = d.cancelled ? "cancelled" : "done";
+        }
+      }
+    }
+  }
+  if (!state) return null;
+  const lanes = [...state.byName.values()].sort((a, b) => a.index - b.index);
+  return {
+    session: state.session,
+    fanoutSeq: state.fanoutSeq,
+    model: state.model,
+    running: state.running,
+    status: state.status,
+    laneCount: Math.max(state.laneCount, lanes.length),
+    at: state.at,
+    message: state.message ?? null,
+    lanes,
+  };
+}

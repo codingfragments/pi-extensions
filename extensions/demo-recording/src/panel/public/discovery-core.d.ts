@@ -34,3 +34,31 @@ export function findingsAtScreen<T extends { evidence: { type: string; id?: stri
   findings: T[],
   id: string,
 ): T[];
+export const LANE_WORDS: Record<string, [string, string, string]>;
+export interface LaneSnapshot {
+  lane: string;
+  index: number;
+  area: string;
+  status: string;
+  screens: number;
+  maxScreens: number;
+  actions: number;
+  maxActions: number;
+  findings: number;
+  latestScreen: string | null;
+  latestMedia: string | null;
+  note: string;
+}
+export function laneSnapshots(
+  events: { type: string; at?: string; seq?: number; data?: Record<string, unknown> }[],
+): {
+  session: string | null;
+  fanoutSeq: number;
+  model: string | null;
+  running: boolean;
+  status: string;
+  laneCount: number;
+  at: number;
+  message: string | null;
+  lanes: LaneSnapshot[];
+} | null;

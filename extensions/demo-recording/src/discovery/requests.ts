@@ -90,6 +90,8 @@ export interface DiscoveryRequest {
   base?: string;
   /** Show the browser window in front and leave it open when discovery ends (the Start window's switch). */
   headed?: boolean;
+  /** Opt-in parallel discovery lanes chosen for this run (1 = serial, 2..6 = parallel read-only lanes). */
+  lanes?: number;
   status: "pending" | "started" | "cancelled";
   /** The session that took it. */
   session?: string;
@@ -114,6 +116,15 @@ const save = (projectDir: string, list: DiscoveryRequest[]) =>
 export const pendingRequest = (projectDir: string): DiscoveryRequest | undefined =>
   [...readRequests(projectDir)].reverse().find((r) => r.status === "pending");
 
+export function checkLanes(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 6) {
+    throw new Error("lanes must be a whole number from 1 to 6");
+  }
+  return n;
+}
+
 export function addRequest(
   projectDir: string,
   r: {
@@ -125,6 +136,7 @@ export function addRequest(
     preset?: unknown;
     base?: string;
     headed?: unknown;
+    lanes?: unknown;
   },
   now = new Date(),
 ): DiscoveryRequest {
@@ -136,6 +148,7 @@ export function addRequest(
     .slice(0, 12);
   if (areas.some((a) => a.length > 120))
     throw new Error("an area is a short phrase (120 characters at most)");
+  const lanes = checkLanes(r.lanes);
   const list = readRequests(projectDir);
   // an earlier request nobody picked up is replaced: there is one thing waiting for the Director at a time
   for (const x of list) if (x.status === "pending") x.status = "cancelled";
@@ -153,6 +166,7 @@ export function addRequest(
     preset,
     ...(r.base ? { base: r.base } : {}),
     ...(r.headed === true ? { headed: true } : {}),
+    ...(lanes !== undefined ? { lanes } : {}),
     status: "pending",
   };
   save(projectDir, [...list, req]);
@@ -199,6 +213,14 @@ export function requestMessage(
   if (r.headed)
     lines.push(
       "The user wants to WATCH: the browser window is shown in front and stays open when you close the session. Do not close it early, and do not ask them to open anything.",
+    );
+  if (r.lanes && r.lanes > 1)
+    lines.push(
+      `The user chose ${r.lanes} PARALLEL DISCOVERY LANES for this run: after open → look → plan → survey, fan out up to ${r.lanes} independent read-only areas with demo_rec_browser action="fanout" (keeping any state-changing flows in your serial phase).`,
+    );
+  else if (r.lanes === 1)
+    lines.push(
+      "The user chose serial discovery (1 lane) for this run: do not fan out parallel lanes.",
     );
   // the length budget (item 22): what the exploration is sized to, and every scope change priced against it
   if (extra.budget)

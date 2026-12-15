@@ -207,6 +207,7 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
             browserMemoryMb: cfg.discovery.browserMemoryMb,
             settleMaxMs: cfg.discovery.settleMaxMs,
             ...(asked ? { request: asked.id } : {}),
+            ...(asked?.lanes !== undefined ? { requestLanes: asked.lanes } : {}),
             bus: rt.bus,
             project: p.slug,
             // the Start window's switch shows the window in front and keeps it open afterwards; the Director's own `headed` only shows it
@@ -381,14 +382,15 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
               `fanout requires 2 to 6 lanes (got ${requested.length}); for a single area use serial look/act`,
             );
           }
-          if (cfg.discovery.lanes <= 1) {
+          const maxLanes = d.requestedLanes() ?? cfg.discovery.lanes;
+          if (maxLanes <= 1) {
             throw new Error(
-              `parallel discovery lanes are opt-in (discovery.lanes is ${cfg.discovery.lanes}). Set discovery.lanes (2..6) in Config or continue serially with look/act.`,
+              `parallel discovery lanes are opt-in (effective lanes limit is ${maxLanes}; discovery.lanes is ${cfg.discovery.lanes}). Set discovery.lanes (2..6) in Config, pick 2+ lanes in Start discovery, or continue serially with look/act.`,
             );
           }
-          if (requested.length > cfg.discovery.lanes) {
+          if (requested.length > maxLanes) {
             throw new Error(
-              `requested ${requested.length} lanes, but discovery.lanes is capped at ${cfg.discovery.lanes} — pass at most ${cfg.discovery.lanes} lanes or raise discovery.lanes in Config`,
+              `requested ${requested.length} lanes, but this run is capped at ${maxLanes} — pass at most ${maxLanes} lanes or raise discovery.lanes in Config`,
             );
           }
           const access = rt.modelAccess;

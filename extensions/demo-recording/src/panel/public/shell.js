@@ -152,19 +152,20 @@ export function App() {
     const fresh = events.filter((e) => e.seq > seen.current);
     if (!fresh.length) return;
     seen.current = fresh.at(-1).seq;
-    const live = fresh.filter((e) => e.seq > historyUntil.current);
+    const activeSlug = state?.project?.slug;
+    const live = fresh.filter(
+      (e) =>
+        e.seq > historyUntil.current &&
+        !(
+          activeSlug &&
+          e.project &&
+          e.project !== activeSlug &&
+          (e.type.startsWith("interactive.") || e.type === "render.interactive")
+        ),
+    );
     // run-and-tell (steps.js): a result that arrived by itself is a badge on its screen, and a toast when you are
     // looking at that screen; an alert is never silent
-    const activeSlug = state?.project?.slug;
     for (const e of live) {
-      if (
-        activeSlug &&
-        e.project &&
-        e.project !== activeSlug &&
-        (e.type.startsWith("interactive.") || e.type === "render.interactive")
-      ) {
-        continue;
-      }
       const step = stepOf(e);
       const said = typeof e.data?.message === "string" ? e.data.message : "";
       if (step?.class === "alert" && said) toast(said, { kind: "error" });

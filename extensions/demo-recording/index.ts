@@ -16,6 +16,7 @@ import { registerCompareTool } from "./src/tools/compare.ts";
 import { registerConfigTool } from "./src/tools/config.ts";
 import { registerDiscoveryReportTool } from "./src/tools/discovery-report.ts";
 import { registerEditTool } from "./src/tools/edit.ts";
+import { registerFeedbackTool } from "./src/tools/feedback.ts";
 import { registerProjectTool } from "./src/tools/project.ts";
 import { registerQaTool } from "./src/tools/qa.ts";
 import { registerRecordTool } from "./src/tools/record.ts";
@@ -96,4 +97,5 @@ export default function (pi: ExtensionAPI) {
   registerCompareTool(pi, rt);
   registerDiscoveryReportTool(pi, rt);
   registerAskTool(pi, rt);
+  registerFeedbackTool(pi, rt);
 }

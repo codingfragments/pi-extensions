@@ -192,5 +192,10 @@ test("every shortcut the sheet promises is handled somewhere in the panel", () =
   assert.match(read("map.js"), /ArrowRight|ArrowDown/, "arrows in the Map");
   assert.match(read("map.js"), /"\+", "=", "-", "_", "0"/, "zoom keys in the Map");
   assert.match(read("keys.js"), /ArrowDown[\s\S]*Home[\s\S]*End/, "arrows, Home and End in lists");
-  assert.equal(SHORTCUTS.length, 13);
+  assert.match(
+    read("keys.js"),
+    /demo-rec-open-feedback/,
+    "Cmd/Ctrl+Shift+F opens feedback capture",
+  );
+  assert.equal(SHORTCUTS.length, 14);
 });

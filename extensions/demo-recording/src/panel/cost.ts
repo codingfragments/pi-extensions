@@ -72,6 +72,11 @@ export const ROUTE_COST: Record<string, CostClass[]> = {
   "export-render": ["local"],
   // asks the Director to draft the brief with the user: an agent turn
   "brief-draft": ["turn"],
+  "feedback-create": ["none"],
+  "feedback-delete": ["none"],
+  "feedback-shot": ["local"],
+  "feedback-shot-discard": ["none"],
+  "feedback-update": ["none"],
   "finding-mark": ["none"],
   "take-note-add": ["none"],
   "take-heal": ["turn"],

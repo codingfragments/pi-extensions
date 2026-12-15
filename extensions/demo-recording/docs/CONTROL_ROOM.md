@@ -300,6 +300,7 @@ your tweaks (built-in brands are read-only), **Set as default** and **Default fo
   | Keys | What |
   |---|---|
   | `?` | show the shortcut sheet |
+  | `Cmd/Ctrl+Shift+F` | capture contextual feedback from any screen (auto-captures route, project, viewport, and theme; opens `#/feedback` backlog from the modal) |
   | Tab, Shift+Tab | move between controls (a list is one stop) |
   | ↑ ↓, Home, End | move between the items of a list; Enter opens the one in focus |
   | `[`, `]`, `J`, `K` | previous / next item in Storyboard, Voice over, and Annotations (`[` / `]` also steps chapters in the recording review; never in a text field) |

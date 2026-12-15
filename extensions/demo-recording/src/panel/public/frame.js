@@ -212,7 +212,16 @@ function ProjectSwitcher({ slug, directorWorking }) {
 }
 
 /** Header: the project, the five production stages with their state, Config and the theme. */
-export function Header({ slug, tab, states, news, band, directorWorking = false }) {
+export function Header({
+  slug,
+  tab,
+  states,
+  news,
+  band,
+  directorWorking = false,
+  feedbackOpenCount = 0,
+  onOpenFeedback,
+}) {
   // a message you closed stays closed (for this tab, also after a reload) until the band says something else; what needs you is still under Suggestions
   const [closed, setClosed] = useState(readClosed);
   const key = bandKey(band);
@@ -268,6 +277,15 @@ export function Header({ slug, tab, states, news, band, directorWorking = false 
         <${Suggestions} band=${band} tab=${tab} />
         <a class="ds-btn ds-btn--ghost map-link" href="#/map" aria-haspopup="dialog" title="The project map: every version and what depends on what"><span aria-hidden="true">◇</span><span class="ds-tool-word"> Map</span></a>
         <a class="ds-btn ds-btn--ghost config-btn" href="#/config" aria-current=${tab === "config" ? "page" : undefined} title="Settings and brands (not a process step)"><span aria-hidden="true">⚙</span><span class="ds-tool-word"> Config</span></a>
+        <button
+          class=${`ds-btn ds-btn--ghost ds-fb-trigger${feedbackOpenCount > 0 ? "" : " ds-btn--icon"}`}
+          type="button"
+          data-act="feedback"
+          aria-haspopup="dialog"
+          aria-label=${feedbackOpenCount > 0 ? `Capture feedback (${feedbackOpenCount} open)` : "Capture feedback"}
+          title="Capture contextual feedback (Cmd/Ctrl+Shift+F)"
+          onClick=${onOpenFeedback}
+        ><span aria-hidden="true">✎</span>${feedbackOpenCount > 0 ? html`<span class="ds-fb-dot" aria-hidden="true">${feedbackOpenCount}</span>` : null}</button>
         <button class="ds-btn ds-btn--ghost ds-btn--icon" type="button" data-act="shortcuts" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" onClick=${showShortcuts}>?</button>
         <${ThemeToggle} />
       </span>

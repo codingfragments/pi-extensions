@@ -1,13 +1,22 @@
 // The control room's shell: which screen the address names, the frame around it (header, next-action band,
 // Activity strip and drawer), the project map overlay and the "new" badges. The screens themselves are in their
 // own modules; app.js only starts it.
-import { html, useEffect, useMemo, useRef, useState } from "/vendor/preact-htm.module.js";
+import {
+  html,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "/vendor/preact-htm.module.js";
 import { Annotations } from "./annotations.js";
 import { DirectorAsks } from "./asks.js";
 import { Config } from "./config.js";
 import { useApi, useBus, useHashRoute } from "./core.js";
 import { setModels } from "./cost.js";
 import { toast } from "./dialog.js";
+import { buildScreenContext, openBadgeCount } from "./feedback-core.js";
+import { FeedbackBacklog, FeedbackCaptureModal } from "./feedback.js";
 import { directorNow, newsTab, nextBand, stepStates, stripState } from "./frame-state.js";
 import { ActivityDrawer, ActivityStrip, Header } from "./frame.js";
 import { installKeys } from "./keys.js";
@@ -34,6 +43,8 @@ const SCREEN_BODY = {
   render: (p) => html`<${Render} events=${p.events} stages=${p.stages} />`,
   config: (p) => html`<${Config} events=${p.events} />`,
   projects: (p) => html`<${Projects} events=${p.events} directorWorking=${p.directorWorking} />`,
+  feedback: (p) =>
+    html`<${FeedbackBacklog} events=${p.events} onOpenCapture=${p.onOpenFeedback} />`,
 };
 
 /** The time, refreshed every 30 s while `on` (so "no news for N min" ages without an event). */
@@ -49,7 +60,7 @@ function useTick(on) {
 }
 
 export function App() {
-  useEffect(installKeys, []);
+  useLayoutEffect(installKeys, []);
   const [route, go] = useHashRoute();
   const { events, status } = useBus();
   const { data: state, error: stateError } = useApi("/api/state", events, /^(?!draft\.)/);
@@ -107,7 +118,13 @@ export function App() {
       ? route.screen
       : "project";
   useEffect(() => {
-    if (slug && route?.valid && route.screen !== "map" && route.screen !== "projects")
+    if (
+      slug &&
+      route?.valid &&
+      route.screen !== "map" &&
+      route.screen !== "projects" &&
+      route.screen !== "feedback"
+    )
       writeLastPlace(slug, route);
   }, [slug, route?.raw]);
   const wasMap = useRef(false);
@@ -184,13 +201,39 @@ export function App() {
     () => stripState({ jobs, rows, status, dismissed, director }),
     [jobs, rows, status, dismissed, director],
   );
+  // Global embedded feedback counts + capture modal trigger (header button or Cmd/Ctrl+Shift+F)
+  const feedbackMeta = useApi("/api/feedback?limit=1", events, /^feedback\./);
+  const feedbackCounts = feedbackMeta.data?.allCounts ?? null;
+  const feedbackOpenCount = openBadgeCount(feedbackCounts);
+  const [feedbackCtx, setFeedbackCtx] = useState(null);
+  const openFeedback = () => {
+    setFeedbackCtx(
+      buildScreenContext({
+        route,
+        state,
+        theme: document.documentElement.dataset.theme || "macchiato",
+        viewport: `${window.innerWidth}x${window.innerHeight}`,
+        drawerOpen: drawer,
+        directorWorking: !!director.working,
+      }),
+    );
+  };
+  const openFeedbackRef = useRef(openFeedback);
+  openFeedbackRef.current = openFeedback;
+  useLayoutEffect(() => {
+    const onShortcut = () => openFeedbackRef.current();
+    window.addEventListener("demo-rec-open-feedback", onShortcut);
+    return () => window.removeEventListener("demo-rec-open-feedback", onShortcut);
+  }, []);
+
   const body = (SCREEN_BODY[tab] ?? SCREEN_BODY.project)({
     events,
     stages,
     directorWorking: !!director.working,
+    onOpenFeedback: openFeedback,
   });
   return html`
-    <${Header} slug=${slug} tab=${tab} states=${states} news=${news} band=${band} directorWorking=${!!director.working} />
+    <${Header} slug=${slug} tab=${tab} states=${states} news=${news} band=${band} directorWorking=${!!director.working} feedbackOpenCount=${feedbackOpenCount} onOpenFeedback=${openFeedback} />
     <div class="ds-body">
     <main class=${tab}>
       ${notice ? html`<div class="ds-root ds-notice route-notice" role="note" data-tone="warn"><span class="ds-status" data-tone="warn" aria-hidden="true">!</span><div class="ds-grow">${notice}</div><button class="ds-btn ds-btn--sm" type="button" onClick=${() => setNotice(null)}>Dismiss</button></div>` : null}
@@ -202,6 +245,7 @@ export function App() {
       dismissed=${dismissed} onDismiss=${(id) => setDismissed((d) => new Set([...d, id]))} buttonRef=${stripButton} />
     </div>
     ${mapOpen ? html`<${ProjectMap} route=${route} go=${go} slug=${slug} events=${events} onClose=${closeMap} />` : null}
+    ${feedbackCtx ? html`<${FeedbackCaptureModal} context=${feedbackCtx} counts=${feedbackCounts} onClose=${() => setFeedbackCtx(null)} />` : null}
     <${ActivityStrip} strip=${strip} status=${status} open=${drawer} buttonRef=${stripButton}
       onToggle=${(forceOpen) => setDrawer((o) => (forceOpen === true ? true : !o))} />`;
 }

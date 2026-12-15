@@ -4,9 +4,13 @@
  *   - `standalone`: `<variant>/interactive/standalone.html` (one self-contained HTML with embedded rendered keyframes + compact audio, zero MP4)
  *   - `both`:       both outputs in one pass
  *
- * Security & privacy: scene screenshots are extracted directly from the rendered
- * final MP4 via `ffmpeg`, guaranteeing that all brand framing, annotations, and
- * privacy redactions present in the final video are preserved in the HTML.
+ * Security & lifecycle invariants:
+ * - Scene screenshots are extracted directly from the rendered final MP4 via `ffmpeg`
+ *   (at least 1 rendered frame per chapter regardless of chapter count), guaranteeing all
+ *   brand framing, annotations, and privacy redactions are preserved.
+ * - On-demand builds stage all outputs in a temp directory outside `variantDir` and publish
+ *   only inside `withRenderLock` after re-verifying the render has not been deleted/pruned,
+ *   so concurrent deletion can never have its directory recreated.
  */
 
 import fs from "node:fs";
@@ -52,8 +56,9 @@ export interface BuildInteractiveResult {
 }
 
 /**
- * Extract redaction-safe JPEG frames directly from the rendered final MP4 at
- * up to 2 representative timestamps per chapter (capped at 24 frames total).
+ * Extract redaction-safe JPEG frames directly from the rendered final MP4:
+ * always extracts at least 1 frame per chapter (2 when <= 12 chapters) so even
+ * long 25+ chapter walkthroughs keep distinct scene-specific slides.
  */
 async function extractRenderedFrames(
   videoFile: string,
@@ -64,10 +69,9 @@ async function extractRenderedFrames(
   if (!fs.existsSync(videoFile) || !spans.length) return out;
   const perScene = spans.length > 12 ? 1 : 2;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-iframes-"));
-  let total = 0;
+  let seq = 0;
   try {
     for (const sp of spans) {
-      if (total >= 24) break;
       const dur = Math.max(0.2, sp.end - sp.start);
       const picks: { label: string; t: number }[] =
         perScene === 1
@@ -79,8 +83,7 @@ async function extractRenderedFrames(
       const frames: RenderedSceneFrame[] = [];
       for (const pk of picks) {
         if (signal?.aborted) throw new Error("interactive build cancelled");
-        if (total >= 24) break;
-        const jpg = path.join(tmpDir, `f-${total}.jpg`);
+        const jpg = path.join(tmpDir, `f-${seq++}.jpg`);
         try {
           await ffmpeg(
             [
@@ -105,7 +108,6 @@ async function extractRenderedFrames(
               t: pk.t,
               dataUrl: `data:image/jpeg;base64,${fs.readFileSync(jpg).toString("base64")}`,
             });
-            total++;
           }
         } catch (err) {
           if (signal?.aborted) throw err;
@@ -144,7 +146,6 @@ async function extractCompactAudioDataUrl(
   }
 }
 
-/** Hard-link (or copy) a file safely, replacing any existing target. */
 function linkOrCopy(src: string, dst: string): void {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   if (fs.existsSync(dst)) fs.unlinkSync(dst);
@@ -155,9 +156,143 @@ function linkOrCopy(src: string, dst: string): void {
   }
 }
 
+interface StagedVariantBuild {
+  variantKey: string;
+  mode: Exclude<InteractiveMode, "none">;
+  stageDir: string;
+  fullName: string;
+  indexHtml?: string;
+  standaloneHtml?: string;
+  zipFile?: string;
+  warnings: string[];
+}
+
+/** Build HTML/ZIP outputs entirely in an isolated temp staging directory (never mutating `variantDir`). */
+async function stageVariantBuild(opts: {
+  root: string;
+  projectDir: string;
+  appDir: string;
+  record: RenderRecord;
+  variant: RenderVariantRec;
+  mode: Exclude<InteractiveMode, "none">;
+  signal?: AbortSignal;
+}): Promise<StagedVariantBuild> {
+  const { root, projectDir, appDir, record, variant, mode, signal } = opts;
+  const variantDir = path.join(projectDir, variant.dir);
+  const fullMp4 = path.join(variantDir, variant.files.full);
+  if (!fs.existsSync(fullMp4)) {
+    throw new Error(`rendered video missing for ${variant.key} (${variant.files.full})`);
+  }
+
+  const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-istage-"));
+  try {
+    const spans = resolveChapterSpans(projectDir, record, variant);
+    const renderedFramesByScene = await extractRenderedFrames(fullMp4, spans, signal);
+    const model = buildInteractiveModel({
+      root,
+      projectDir,
+      appDir,
+      record,
+      variant,
+      renderedFramesByScene,
+    });
+
+    const warnings: string[] = [];
+    let indexHtml: string | undefined;
+    let standaloneHtml: string | undefined;
+    let zipFile: string | undefined;
+
+    if (mode === "bundle" || mode === "both") {
+      if (signal?.aborted) throw new Error("interactive build cancelled");
+      const html = renderInteractiveHtml(model, { mode: "bundle" });
+      indexHtml = path.join(stageDir, "index.html");
+      writeFileAtomic(indexHtml, html);
+      zipFile = path.join(stageDir, "interactive.zip");
+      await writeZip(zipFile, [
+        { name: "index.html", file: indexHtml },
+        { name: variant.files.full, file: fullMp4 },
+      ]);
+    }
+
+    if (mode === "standalone" || mode === "both") {
+      if (signal?.aborted) throw new Error("interactive build cancelled");
+      const audioDataUrl = await extractCompactAudioDataUrl(fullMp4, signal);
+      if (!audioDataUrl) {
+        warnings.push(
+          "standalone interactive HTML built without embedded audio (silent timer mode)",
+        );
+      }
+      const html = renderInteractiveHtml(model, {
+        mode: "standalone",
+        ...(audioDataUrl ? { audioDataUrl } : {}),
+      });
+      standaloneHtml = path.join(stageDir, "standalone.html");
+      writeFileAtomic(standaloneHtml, html);
+    }
+
+    return {
+      variantKey: variant.key,
+      mode,
+      stageDir,
+      fullName: variant.files.full,
+      ...(indexHtml ? { indexHtml } : {}),
+      ...(standaloneHtml ? { standaloneHtml } : {}),
+      ...(zipFile ? { zipFile } : {}),
+      warnings,
+    };
+  } catch (err) {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+/** Publish a staged build into `variantDir` (caller ensures `variantDir` and MP4 still exist under lock). */
+function publishStagedBuild(
+  projectDir: string,
+  version: number,
+  variant: RenderVariantRec,
+  staged: StagedVariantBuild,
+): BuildInteractiveResult {
+  const variantDir = path.join(projectDir, variant.dir);
+  const fullMp4 = path.join(variantDir, staged.fullName);
+  const interactiveDir = path.join(variantDir, "interactive");
+  fs.mkdirSync(interactiveDir, { recursive: true });
+
+  const files: BuildInteractiveResult["files"] = {};
+  const absolutePaths: BuildInteractiveResult["absolutePaths"] = {};
+
+  if (staged.indexHtml && staged.zipFile) {
+    const dstIndex = path.join(interactiveDir, "index.html");
+    writeFileAtomic(dstIndex, fs.readFileSync(staged.indexHtml, "utf8"));
+    linkOrCopy(fullMp4, path.join(interactiveDir, staged.fullName));
+    const dstZip = path.join(variantDir, "interactive.zip");
+    fs.copyFileSync(staged.zipFile, dstZip);
+    files.interactive = "interactive/index.html";
+    files.interactiveZip = "interactive.zip";
+    absolutePaths.interactive = dstIndex;
+    absolutePaths.interactiveZip = dstZip;
+  }
+
+  if (staged.standaloneHtml) {
+    const dstStandalone = path.join(interactiveDir, "standalone.html");
+    writeFileAtomic(dstStandalone, fs.readFileSync(staged.standaloneHtml, "utf8"));
+    files.interactiveStandalone = "interactive/standalone.html";
+    absolutePaths.interactiveStandalone = dstStandalone;
+  }
+
+  return {
+    version,
+    variantKey: variant.key,
+    mode: staged.mode,
+    files,
+    absolutePaths,
+    warnings: staged.warnings,
+  };
+}
+
 /**
- * Build interactive deliverable(s) directly inside an in-memory `variant` folder
- * (used both during `runRender` and by on-demand `buildInteractiveForRender`).
+ * Build interactive deliverable(s) directly inside an in-progress `runRender` variant
+ * (stage in tmpdir, then publish cleanly into `variantDir`).
  */
 export async function buildInteractiveIntoVariant(opts: {
   root: string;
@@ -168,82 +303,18 @@ export async function buildInteractiveIntoVariant(opts: {
   mode: Exclude<InteractiveMode, "none">;
   signal?: AbortSignal;
 }): Promise<BuildInteractiveResult> {
-  const { root, projectDir, appDir, record, variant, mode, signal } = opts;
-  const variantDir = path.join(projectDir, variant.dir);
-  const fullMp4 = path.join(variantDir, variant.files.full);
-  if (!fs.existsSync(fullMp4)) {
-    throw new Error(`rendered video missing for ${variant.key} (${variant.files.full})`);
+  const staged = await stageVariantBuild(opts);
+  try {
+    return publishStagedBuild(opts.projectDir, opts.record.version, opts.variant, staged);
+  } finally {
+    fs.rmSync(staged.stageDir, { recursive: true, force: true });
   }
-
-  const interactiveDir = path.join(variantDir, "interactive");
-  fs.mkdirSync(interactiveDir, { recursive: true });
-
-  // Extract redaction-safe screenshots directly from the rendered final MP4.
-  const spans = resolveChapterSpans(projectDir, record, variant);
-  const renderedFramesByScene = await extractRenderedFrames(fullMp4, spans, signal);
-
-  const model = buildInteractiveModel({
-    root,
-    projectDir,
-    appDir,
-    record,
-    variant,
-    renderedFramesByScene,
-  });
-  const files: BuildInteractiveResult["files"] = {};
-  const absolutePaths: BuildInteractiveResult["absolutePaths"] = {};
-  const warnings: string[] = [];
-
-  if (mode === "bundle" || mode === "both") {
-    if (signal?.aborted) throw new Error("interactive build cancelled");
-    const html = renderInteractiveHtml(model, { mode: "bundle" });
-    const indexPath = path.join(interactiveDir, "index.html");
-    writeFileAtomic(indexPath, html);
-    const bundledMp4 = path.join(interactiveDir, variant.files.full);
-    linkOrCopy(fullMp4, bundledMp4);
-
-    const zipPath = path.join(variantDir, "interactive.zip");
-    await writeZip(zipPath, [
-      { name: "index.html", file: indexPath },
-      { name: variant.files.full, file: bundledMp4 },
-    ]);
-
-    files.interactive = "interactive/index.html";
-    files.interactiveZip = "interactive.zip";
-    absolutePaths.interactive = indexPath;
-    absolutePaths.interactiveZip = zipPath;
-  }
-
-  if (mode === "standalone" || mode === "both") {
-    if (signal?.aborted) throw new Error("interactive build cancelled");
-    const audioDataUrl = await extractCompactAudioDataUrl(fullMp4, signal);
-    if (!audioDataUrl) {
-      warnings.push("standalone interactive HTML built without embedded audio (silent timer mode)");
-    }
-    const html = renderInteractiveHtml(model, {
-      mode: "standalone",
-      ...(audioDataUrl ? { audioDataUrl } : {}),
-    });
-    const standalonePath = path.join(interactiveDir, "standalone.html");
-    writeFileAtomic(standalonePath, html);
-    files.interactiveStandalone = "interactive/standalone.html";
-    absolutePaths.interactiveStandalone = standalonePath;
-  }
-
-  return {
-    version: record.version,
-    variantKey: variant.key,
-    mode,
-    files,
-    absolutePaths,
-    warnings,
-  };
 }
 
 /**
  * On-demand builder for an existing completed FINAL render version (no MP4 re-encode).
- * Serialized per render version via `withRenderLock` and re-reads/validates the latest
- * `render/vN.json` before merging interactive fields atomically.
+ * Stages outputs in temp directories BEFORE taking `withRenderLock`, then validates
+ * the render has not been deleted/pruned before publishing files or saving `render/vN.json`.
  */
 export async function buildInteractiveForRender(opts: {
   projectDir: string;
@@ -254,68 +325,82 @@ export async function buildInteractiveForRender(opts: {
   mode: Exclude<InteractiveMode, "none">;
   signal?: AbortSignal;
 }): Promise<BuildInteractiveResult[]> {
-  return withRenderLock(opts.projectDir, opts.version, async () => {
-    const rec = readRender(opts.projectDir, opts.version);
-    if (!rec) throw new Error(`render v${opts.version} not found`);
-    if (rec.kind !== "final") {
-      throw new Error(
-        `render v${opts.version} is a ${rec.kind} render — interactive walkthroughs require a final render`,
-      );
-    }
-    if (rec.status !== "done") {
-      throw new Error(`render v${opts.version} is not finished (status: ${rec.status})`);
-    }
-    if (rec.deleted || rec.pruned) {
-      throw new Error(`render v${opts.version}'s video files are no longer on disk`);
-    }
-    const targets = opts.variantKey
-      ? rec.variants.filter((v) => v.key === opts.variantKey || v.brand === opts.variantKey)
-      : rec.variants;
-    if (!targets.length) {
-      throw new Error(
-        opts.variantKey
-          ? `variant "${opts.variantKey}" not found in render v${opts.version}`
-          : `render v${opts.version} has no variants`,
-      );
-    }
+  const rec = readRender(opts.projectDir, opts.version);
+  if (!rec) throw new Error(`render v${opts.version} not found`);
+  if (rec.kind !== "final") {
+    throw new Error(
+      `render v${opts.version} is a ${rec.kind} render — interactive walkthroughs require a final render`,
+    );
+  }
+  if (rec.status !== "done") {
+    throw new Error(`render v${opts.version} is not finished (status: ${rec.status})`);
+  }
+  if (rec.deleted || rec.pruned) {
+    throw new Error(`render v${opts.version}'s video files are no longer on disk`);
+  }
+  const targets = opts.variantKey
+    ? rec.variants.filter((v) => v.key === opts.variantKey || v.brand === opts.variantKey)
+    : rec.variants;
+  if (!targets.length) {
+    throw new Error(
+      opts.variantKey
+        ? `variant "${opts.variantKey}" not found in render v${opts.version}`
+        : `render v${opts.version} has no variants`,
+    );
+  }
 
-    const results: BuildInteractiveResult[] = [];
+  // Stage outside `variantDir` so a concurrent delete can never have its directory recreated.
+  const stagedList: StagedVariantBuild[] = [];
+  try {
     for (const variant of targets) {
       if (!variantPresent(opts.projectDir, variant)) {
         throw new Error(
           `video files missing for variant "${variant.key}" in render v${opts.version}`,
         );
       }
-      const res = await buildInteractiveIntoVariant({
-        root: opts.config.root,
-        projectDir: opts.projectDir,
-        appDir: opts.appDir,
-        record: rec,
-        variant,
-        mode: opts.mode,
-        signal: opts.signal,
-      });
-      results.push(res);
+      stagedList.push(
+        await stageVariantBuild({
+          root: opts.config.root,
+          projectDir: opts.projectDir,
+          appDir: opts.appDir,
+          record: rec,
+          variant,
+          mode: opts.mode,
+          signal: opts.signal,
+        }),
+      );
     }
 
-    // Re-read the latest render record right before atomic save so concurrent QA/delete state is never clobbered.
-    updateRenderRecord(opts.projectDir, opts.version, (latest) => {
-      if (latest.deleted || latest.pruned) {
-        throw new Error(
-          `render v${opts.version}'s files were removed while building interactive output`,
-        );
-      }
-      for (const res of results) {
-        const v = latest.variants.find((x) => x.key === res.variantKey);
-        if (!v) continue;
-        v.files = { ...v.files, ...res.files };
-        v.bytes = dirBytes(path.join(opts.projectDir, v.dir));
-        if (res.warnings.length) {
-          v.warnings = [...(v.warnings ?? []), ...res.warnings];
+    // Publish and save atomically under per-version lock after re-verifying the render still exists.
+    return await withRenderLock(opts.projectDir, opts.version, () => {
+      const results: BuildInteractiveResult[] = [];
+      updateRenderRecord(opts.projectDir, opts.version, (latest) => {
+        if (latest.deleted || latest.pruned) {
+          throw new Error(
+            `render v${opts.version}'s files were removed while building interactive output`,
+          );
         }
-      }
+        for (const staged of stagedList) {
+          const v = latest.variants.find((x) => x.key === staged.variantKey);
+          if (!v || !variantPresent(opts.projectDir, v)) {
+            throw new Error(
+              `render v${opts.version}'s variant "${staged.variantKey}" was removed while building interactive output`,
+            );
+          }
+          const published = publishStagedBuild(opts.projectDir, opts.version, v, staged);
+          v.files = { ...v.files, ...published.files };
+          v.bytes = dirBytes(path.join(opts.projectDir, v.dir));
+          if (published.warnings.length) {
+            v.warnings = [...(v.warnings ?? []), ...published.warnings];
+          }
+          results.push(published);
+        }
+      });
+      return results;
     });
-
-    return results;
-  });
+  } finally {
+    for (const s of stagedList) {
+      fs.rmSync(s.stageDir, { recursive: true, force: true });
+    }
+  }
 }

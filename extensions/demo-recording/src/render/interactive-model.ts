@@ -503,13 +503,17 @@ export function resolveChapterSpans(
   });
 }
 
-/** True when this render includes at least one enabled privacy redaction. */
-export function renderHasRedactions(projectDir: string, record: RenderRecord): boolean {
-  if (record.basedOn.annotations === undefined) return false;
-  const types = record.options.annotationTypes;
-  if (Array.isArray(types) && !types.includes("redact")) return false;
+/**
+ * Fail-closed check for whether raw unredacted take/discovery screenshots may be used
+ * as a fallback when rendered MP4 frames are unavailable. Returns true ONLY when we can
+ * positively prove there are zero enabled redactions (no annotation version referenced,
+ * OR the referenced annotation file exists and contains zero enabled `redact` items).
+ */
+export function canUseRawFallback(projectDir: string, record: RenderRecord): boolean {
+  if (record.basedOn.annotations === undefined) return true;
   const ann = readAnnotations(projectDir, record.basedOn.annotations);
-  return Boolean(ann?.items.some((it) => it.enabled && it.type === "redact"));
+  if (!ann) return false; // missing referenced annotation file -> fail closed!
+  return !ann.items.some((it) => it.enabled && it.type === "redact");
 }
 
 export function buildInteractiveModel(opts: {
@@ -580,7 +584,7 @@ export function buildInteractiveModel(opts: {
     // ignore
   }
   const sb = readStoryboard(projectDir, sbVersion)?.storyboard;
-  const hasRedactions = renderHasRedactions(projectDir, record);
+  const allowRawFallback = canUseRawFallback(projectDir, record);
   const spans = resolveChapterSpans(projectDir, record, variant);
   const durationSec = Math.max(
     1,
@@ -616,8 +620,8 @@ export function buildInteractiveModel(opts: {
       dataUrl: rf.dataUrl,
     }));
 
-    // 2. Fallback to analysis/keyframes or discovery screen ONLY when the render has NO enabled redactions.
-    if (sceneImages.length === 0 && !hasRedactions) {
+    // 2. Fallback to analysis/keyframes or discovery screen ONLY when positively proven free of redactions.
+    if (sceneImages.length === 0 && allowRawFallback) {
       for (const kf of listAnalysisKeyframes(takeDir, sp.id)) {
         const du = fileToDataUrl(kf.file);
         if (du) sceneImages.push({ label: kf.label, dataUrl: du });

@@ -317,6 +317,21 @@ scenes:
       "raw unredacted keyframes omitted when redactions enabled",
     );
 
+    // Missing referenced annotation file MUST ALSO fail closed (never assume zero redactions!)
+    fs.rmSync(path.join(proj.dir, "annotations", "v1.json"), { force: true });
+    const missingAnnModel = buildInteractiveModel({
+      root,
+      projectDir: proj.dir,
+      appDir: appDir(root, proj.app.slug),
+      record: rec,
+      variant,
+    });
+    assert.equal(
+      missingAnnModel.gallery.length,
+      0,
+      "missing referenced annotation file fails closed and never leaks raw screenshots",
+    );
+
     // Single-logo brand renders logo without theme-hiding class
     model.brand.logoLightDataUrl = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";
     model.brand.logoDarkDataUrl = undefined;

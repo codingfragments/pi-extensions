@@ -25,6 +25,7 @@ import {
   saveRecord,
   variantPresent,
   variantZip,
+  withRenderLock,
 } from "../render/store.ts";
 import { PANEL_PREFIX } from "../roles.ts";
 import type { Runtime } from "../runtime.ts";
@@ -300,23 +301,26 @@ export function renderRoutes(rt: Runtime): {
         return { removed, ...(summary ? { summary } : {}) };
       },
       /** Delete a render's files (D64); the record stays as "deleted". Accepted finals need confirmAccepted. */
-      "render-delete": (body) => {
+      "render-delete": async (body) => {
         const p = requireProject();
         const v = Number(body.version);
+        const bytes = await withRenderLock(p.dir, v, () => {
+          const rec = readRender(p.dir, v);
+          if (!rec) throw new Error(`render v${v} does not exist`);
+          const state = readState(p.dir) ?? p.state;
+          if (state.accepted.render?.[String(v)] && body.confirmAccepted !== true)
+            throw new Error(
+              `render v${v} is the approved deliverable — confirm to delete its files anyway`,
+            );
+          return deleteRenderFiles(p.dir, v, "deleted");
+        });
         const rec = readRender(p.dir, v);
-        if (!rec) throw new Error(`render v${v} does not exist`);
-        const state = readState(p.dir) ?? p.state;
-        if (state.accepted.render?.[String(v)] && body.confirmAccepted !== true)
-          throw new Error(
-            `render v${v} is the approved deliverable — confirm to delete its files anyway`,
-          );
-        const bytes = deleteRenderFiles(p.dir, v, "deleted");
         recordInput(p.dir, {
           stage: "render",
           version: v,
           source: "panel",
           kind: "review",
-          text: `deleted the files of ${rec.kind} render v${v} (${(bytes / 1e6).toFixed(1)} MB)`,
+          text: `deleted the files of ${rec?.kind ?? "final"} render v${v} (${(bytes / 1e6).toFixed(1)} MB)`,
         });
         rt.bus.publish(
           "render.deleted",

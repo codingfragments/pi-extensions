@@ -24,6 +24,7 @@ import { ffmpeg } from "../src/media/ffmpeg.ts";
 import { OVERRIDE_FILE } from "../src/render/interactive-model.ts";
 import { buildInteractiveForRender } from "../src/render/interactive.ts";
 import {
+  deleteRenderFiles,
   dirBytes,
   readRender,
   saveRecord,
@@ -439,11 +440,32 @@ Transparent seat billing shows $4,820 total.
           }) as Promise<unknown>,
         /not "none"/,
       );
-      await renderTool?.execute("2", {
-        action: "interactive",
-        version: rec.version,
-        interactive: "standalone",
+      // Also seed a deleted newer final v3 to prove default version selection skips deleted finals!
+      const deletedFinal = startRecord(proj.dir, {
+        kind: "final",
+        basedOn: { annotations: 1 },
+        timeline: 1,
+        voVersion: 1,
+        take: "take-001",
+        by: "panel",
+        options: { annotationTypes: "all", subtitles: false, logoBug: false },
+        brands: ["neutral"],
+        size: { width: 640, height: 360 },
       });
+      deletedFinal.status = "done";
+      deletedFinal.deleted = "2026-12-15T17:10:00Z";
+      saveRecord(proj.dir, deletedFinal);
+
+      // Call without explicit version -> MUST skip deleted v3 and pick usable v2!
+      const defaultRes = (await renderTool?.execute("2", {
+        action: "interactive",
+        interactive: "standalone",
+      })) as { details?: { version?: number } };
+      assert.equal(
+        defaultRes?.details?.version,
+        rec.version,
+        "default version selection skipped deleted v3 and picked usable final v2",
+      );
       assert.ok(
         busEvents.some((e) => e.type === "render.interactive"),
         "tool publishes dedicated render.interactive event",
@@ -466,8 +488,12 @@ Transparent seat billing shows $4,820 total.
 
         assert.equal(await page.evaluate("window.__xss"), undefined, `${pageFile}: XSS blocked`);
         assert.equal(await page.locator(".chapter-item").count(), 3);
-        // KPI card extracts exact "112ms" (not "95" from P95!)
-        assert.match(await page.locator(".kpi-grid").innerText(), /112ms/);
+        // KPI .kpi-val specifically renders exact "112ms" (not "95" from P95!)
+        const kpiVals = await page.locator(".kpi-val").allInnerTexts();
+        assert.ok(
+          kpiVals.includes("112ms"),
+          `${pageFile}: .kpi-val contains exact "112ms" (got ${JSON.stringify(kpiVals)})`,
+        );
         assert.equal(await page.locator(".gallery-card").count(), 6);
         assert.equal(await page.locator(".transcript-row:visible").count(), 3);
         assert.equal(await page.locator(".ref-card").count(), 1);
@@ -549,6 +575,27 @@ Transparent seat billing shows $4,820 total.
         assert.deepEqual(errors, [], `${pageFile}: zero page errors`);
         await page.close();
       }
+
+      // Concurrent deletion safety: deleting render v2 while an interactive build is in flight MUST NOT recreate variantDir!
+      await srv.close();
+      srv = undefined;
+      const inFlightBuild = buildInteractiveForRender({
+        projectDir: proj.dir,
+        appDir: appDir(root, proj.app.slug),
+        config: cfg,
+        version: rec.version,
+        mode: "standalone",
+      });
+      // Immediately delete v2 under the same per-version lock (simulating panel Delete during ffmpeg staging)
+      await withRenderLock(proj.dir, rec.version, () =>
+        deleteRenderFiles(proj.dir, rec.version, "deleted"),
+      );
+      await assert.rejects(() => inFlightBuild);
+      assert.equal(
+        fs.existsSync(varDir),
+        false,
+        "staged build did NOT recreate deleted variant directory",
+      );
     } finally {
       await browser.close();
       await srv?.close();

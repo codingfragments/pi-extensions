@@ -34,6 +34,8 @@ export interface SessionOptions {
   memoryMb?: number;
   /** More Chromium switches (the deep log's). */
   extraArgs?: string[];
+  /** Optional abort signal to cancel a queued or in-progress browser launch cleanly. */
+  signal?: AbortSignal;
 }
 
 export interface BrowserSession {
@@ -72,8 +74,11 @@ export async function openSession(opts: SessionOptions): Promise<BrowserSession>
       }),
     },
     "session",
+    undefined,
+    opts.signal,
   );
   try {
+    if (opts.signal?.aborted) throw new Error("browser session open cancelled");
     const context = await browser.newContext({
       viewport: { width, height },
       deviceScaleFactor: dpr,

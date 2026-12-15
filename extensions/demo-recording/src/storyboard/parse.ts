@@ -246,7 +246,7 @@ function parseScene(v: unknown, path: string): Scene {
   }
   const screen = str(v, "screen", path, false);
   if (screen) {
-    if (!/^\d{8}-\d{6}\/s\d{3,}$/.test(screen))
+    if (!/^\d{8}-\d{6}\/(?:l\d+-)?s\d{3,}$/.test(screen))
       fail(`${path}.screen`, 'must be a discovery screen id like "20260612-101233/s007"');
     scene.screen = screen;
   }

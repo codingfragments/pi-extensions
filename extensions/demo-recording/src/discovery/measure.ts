@@ -87,7 +87,8 @@ export function measureAreas(records: LogRecord[]): Measure {
   const pre: LogRecord[] = [];
   const place = (r: LogRecord, useCurrent: boolean) => {
     const { path, hash } = pageOf(r.url);
-    // the longest route that claims the page; else (after the plan) the area being worked on
+    // Declared routes ALWAYS win first (honest measured coverage); explicit lane area is a fallback
+    // only when no declared route claimed the page AND that area itself declared no routes.
     let hit: Work | undefined;
     let best = -1;
     for (const a of areas) {
@@ -98,7 +99,14 @@ export function measureAreas(records: LogRecord[]): Measure {
           hit = a;
         }
     }
-    const area = hit ?? (useCurrent ? current() : undefined);
+    if (!hit && r.area) {
+      const assigned = areas.find(
+        (a) => !a.dropped && a.name.toLowerCase() === r.area?.trim().toLowerCase(),
+      );
+      if (assigned && assigned.routes.length === 0) hit = assigned;
+    }
+    // Explicitly attributed lane records NEVER fall back to serial `current()`: an unmatched route stays unassigned.
+    const area = hit ?? (r.area ? undefined : useCurrent ? current() : undefined);
     if (area) {
       if (r.kind === "look") area.looks++;
       else area.acts++;

@@ -82,8 +82,11 @@ export function launchChromium(
   options: LaunchOptions,
   label = "browser",
   launcher?: Launcher,
+  signal?: AbortSignal,
 ): Promise<Browser> {
+  if (signal?.aborted) return Promise.reject(new Error(`browser launch cancelled (${label})`));
   const run = async (): Promise<Browser> => {
+    if (signal?.aborted) throw new Error(`browser launch cancelled (${label})`);
     const launch: Launcher =
       launcher ??
       (async (o) => {
@@ -96,8 +99,10 @@ export function launchChromium(
     }
     const wait = LAUNCH_GAP_MS - (Date.now() - lastClosedAt);
     if (wait > 0) await sleep(wait);
+    if (signal?.aborted) throw new Error(`browser launch cancelled (${label})`);
     let lastErr: unknown;
     for (let attempt = 1; attempt <= LAUNCH_TRIES; attempt++) {
+      if (signal?.aborted) throw new Error(`browser launch cancelled (${label})`);
       const t = Date.now();
       try {
         const browser = await launch(options);
@@ -106,9 +111,14 @@ export function launchChromium(
           open = Math.max(0, open - 1);
           noteBrowserClosed();
         });
+        if (signal?.aborted) {
+          await browser.close().catch(() => undefined);
+          throw new Error(`browser launch cancelled (${label})`);
+        }
         log({ label, ok: true, ms: Date.now() - t, attempt });
         return browser;
       } catch (err) {
+        if (signal?.aborted) throw err;
         lastErr = err;
         const race = isBunSpawnRace(err);
         log({

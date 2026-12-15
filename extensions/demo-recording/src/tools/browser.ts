@@ -12,11 +12,13 @@ import { Type } from "typebox";
 import { checkBeforeStart } from "../auth/session.ts";
 import { projectBudget } from "../budget/project.ts";
 import { priceAreas } from "../budget/scope.ts";
+import { type FanoutLaneSpec, runDiscoveryFanout } from "../discovery/lanes.ts";
+import { type FanoutResult, formatFanoutReport } from "../discovery/merge.ts";
 import { formatDiscoveryProgress } from "../discovery/progress.ts";
 import { pendingRequest, startRequest } from "../discovery/requests.ts";
 import { type ActParams, DiscoverySession, type LookResult } from "../discovery/session.ts";
 import { surveyLine } from "../discovery/survey.ts";
-import { contextWarning, visionWarning } from "../models.ts";
+import { contextWarning, resolveLaneModelSpecs, visionWarning } from "../models.ts";
 import type { Runtime } from "../runtime.ts";
 import { appDir } from "../workdir/layout.ts";
 import { setPhase } from "../workdir/state.ts";
@@ -48,9 +50,10 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
       "act with steps: [...] runs up to 8 actions in ONE call (a route walk: goto, scroll, click …) and returns one look of where it ends: use it instead of one call per step. " +
       "Every browser call has a deadline: a browser that does not answer is restarted on the same page and you are told. A list that loads more on scroll extends once, then scrolls stay inside what is loaded. " +
       'plan: right after the first look, declare the areas you will explore (areas: [...], with routes: {area: ["/path"]} so looks and actions are counted for the right area); progress is MEASURED from what you saw, so marking an area done (done: name) does not move it by itself. An area you will not explore is left out on purpose with drop + why. The storyboard is refused while a declared area was never seen or dropped. ' +
+      "fanout: (opt-in S6 parallel discovery, when discovery.lanes > 1) after open + plan + survey, run 2–6 independent read-only explorer lanes concurrently (each with its own browser sharing the app login, per-lane budget slice, and vision model), then merge screens, targets, measured coverage, and deduplicated findings back into this session. State-changing flows stay in the serial phase. " +
       "close: end the session. Budgets for screens/actions/minutes are enforced.",
     parameters: Type.Object({
-      action: StringEnum(["open", "look", "act", "survey", "plan", "close"] as const),
+      action: StringEnum(["open", "look", "act", "survey", "plan", "fanout", "close"] as const),
       step: Type.Optional(
         StringEnum(["click", "hover", "type", "press", "scroll", "goto", "back", "wait"] as const, {
           description: "act: what to do",
@@ -149,6 +152,31 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
           description:
             "open: show the browser window (default headless; the panel shows screenshots)",
         }),
+      ),
+      lanes: Type.Optional(
+        Type.Array(
+          Type.Object({
+            area: Type.String({ description: "Declared area name to explore in this lane" }),
+            goal: Type.String({ description: "What this lane should investigate and verify" }),
+            startUrl: Type.Optional(
+              Type.String({
+                description:
+                  "Starting path or same-origin URL (e.g. '/search'); defaults to the app base URL",
+              }),
+            ),
+            routes: Type.Optional(
+              Type.Array(Type.String(), {
+                description: "Optional route hints belonging to this area",
+              }),
+            ),
+          }),
+          {
+            minItems: 2,
+            maxItems: 6,
+            description:
+              "fanout: 2–6 independent read-only areas to explore concurrently (S6 parallel discovery)",
+          },
+        ),
       ),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
@@ -343,6 +371,122 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
               : "";
           return result(`${progressLine(rt) ?? "plan updated"}${price}`);
         }
+        case "fanout": {
+          const p = rt.requireProject();
+          const d = requireSession(rt, p);
+          const cfg = rt.getConfig();
+          const requested = params.lanes ?? [];
+          if (requested.length < 2 || requested.length > 6) {
+            throw new Error(
+              `fanout requires 2 to 6 lanes (got ${requested.length}); for a single area use serial look/act`,
+            );
+          }
+          if (cfg.discovery.lanes <= 1) {
+            throw new Error(
+              `parallel discovery lanes are opt-in (discovery.lanes is ${cfg.discovery.lanes}). Set discovery.lanes (2..6) in Config or continue serially with look/act.`,
+            );
+          }
+          if (requested.length > cfg.discovery.lanes) {
+            throw new Error(
+              `requested ${requested.length} lanes, but discovery.lanes is capped at ${cfg.discovery.lanes} — pass at most ${cfg.discovery.lanes} lanes or raise discovery.lanes in Config`,
+            );
+          }
+          const access = rt.modelAccess;
+          if (!access) {
+            throw new Error(
+              "pi's model access isn't available yet — continue discovery serially with look/act",
+            );
+          }
+          const sessionModelInfo = (() => {
+            if (!rt.sessionModel) return undefined;
+            const slash = rt.sessionModel.indexOf("/");
+            if (slash < 1) return undefined;
+            return {
+              provider: rt.sessionModel.slice(0, slash),
+              id: rt.sessionModel.slice(slash + 1),
+            };
+          })();
+          const modelSpecs = resolveLaneModelSpecs(cfg.roles.researcher?.model, sessionModelInfo);
+          if (!modelSpecs.length) {
+            throw new Error(
+              "no model available for parallel discovery lanes — set roles.researcher.model or select a vision session model in pi",
+            );
+          }
+          if (signal?.aborted) {
+            throw new Error("parallel discovery fanout cancelled before starting");
+          }
+          const briefFile = path.join(p.dir, "brief.md");
+          const briefText = fs.existsSync(briefFile) ? fs.readFileSync(briefFile, "utf8") : "";
+          const briefSummary = briefText
+            ? briefText.split("\n").slice(0, 12).join(" | ").slice(0, 400)
+            : undefined;
+          const laneSpecs: FanoutLaneSpec[] = requested.map((l) => ({
+            area: l.area,
+            goal: l.goal,
+            ...(l.startUrl ? { startUrl: l.startUrl } : {}),
+            ...(l.routes?.length ? { routes: l.routes } : {}),
+          }));
+          let partialOutcome: FanoutResult | undefined;
+          const job = rt.jobs.start<FanoutResult>("lanes", p.slug, (jobSignal, runningJob) => {
+            const onAbort = () => runningJob.controller.abort();
+            if (signal?.aborted) runningJob.controller.abort();
+            else signal?.addEventListener("abort", onAbort, { once: true });
+            return runDiscoveryFanout({
+              parentSession: d,
+              root: cfg.root,
+              projectDir: p.dir,
+              projectSlug: p.slug,
+              app: p.app,
+              viewport: { width: cfg.viewport.width, height: cfg.viewport.height },
+              briefSummary,
+              lanes: laneSpecs,
+              access,
+              registry: rt.registry,
+              modelSpecs,
+              bus: rt.bus,
+              callTimeoutSec: cfg.discovery.callTimeoutSec,
+              browserLog: cfg.discovery.browserLog,
+              browserMemoryMb: cfg.discovery.browserMemoryMb,
+              settleMaxMs: cfg.discovery.settleMaxMs,
+              signal: jobSignal,
+            })
+              .then((res) => {
+                partialOutcome = res;
+                if (res.status === "failed") {
+                  throw new Error(
+                    `all ${res.laneCount} parallel discovery lanes failed (${res.lanes.map((l) => `${l.lane}: ${l.error ?? l.summary}`).join("; ")})`,
+                  );
+                }
+                if (res.cancelled) {
+                  // Ensure model-originated aborts also mark job.status = "cancelled" (not "failed").
+                  if (!runningJob.controller.signal.aborted) runningJob.controller.abort();
+                  throw new Error("parallel discovery fanout cancelled");
+                }
+                return res;
+              })
+              .finally(() => {
+                signal?.removeEventListener("abort", onAbort);
+              });
+          });
+          await job.done;
+          const res = job.result ?? partialOutcome;
+          if (!res) {
+            throw new Error(job.error ?? "parallel discovery fanout failed");
+          }
+          if (res.status === "failed") {
+            throw new Error(job.error ?? formatFanoutReport(res));
+          }
+          return result(formatFanoutReport(res), {
+            laneCount: res.laneCount,
+            model: res.model,
+            status: res.status,
+            failedLanes: res.failedLanes,
+            findings: res.mergedFindings.length,
+            dedupedCount: res.dedupedCount,
+            cancelled: res.cancelled,
+            wallMs: res.wallMs,
+          });
+        }
         default: {
           const d = rt.discovery;
           if (!d || d.isClosed) return result("no discovery session open");
@@ -363,9 +507,18 @@ function progressLine(rt: Runtime): string | undefined {
   return d && !d.isClosed ? formatDiscoveryProgress(d.progress()) : undefined;
 }
 
-function requireSession(rt: Runtime): DiscoverySession {
+function requireSession(
+  rt: Runtime,
+  active?: { slug: string; app: { slug: string } },
+): DiscoverySession {
   const d = rt.discovery;
   if (!d || d.isClosed)
     throw new Error("no discovery session — call demo_rec_browser with action open first");
+  const proj = active ?? rt.activeProject();
+  if (proj && (d.appSlug !== proj.app.slug || (d.projectSlug && d.projectSlug !== proj.slug))) {
+    throw new Error(
+      `open discovery session ${d.id} belongs to project "${d.projectSlug ?? d.appSlug}", not active project "${proj.slug}" — close it (action="close") and open a fresh session for "${proj.slug}"`,
+    );
+  }
   return d;
 }

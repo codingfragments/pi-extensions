@@ -178,6 +178,8 @@ export function profileProject(projectDir: string, appDir?: string): PipelinePro
   };
 
   for (const e of live) {
+    // Nested parallel-lane span is already inside its parent discovery session's wall-time; keep it in profile.jsonl for diagnostics without double-counting totals.
+    if (e.stage === "discovery" && e.op === "lanes") continue;
     add(e.stage, e.ms, e.status !== "ok", "live", e.ref);
   }
 

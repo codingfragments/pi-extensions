@@ -127,7 +127,7 @@ export function evidenceKind(
   const e = id.trim();
   if (/^f-\d+$/.test(e))
     return listFindings(projectDir, { appDir }).some((f) => f.id === e) ? "finding" : undefined;
-  const screen = /^([\w-]+)\/(s\d+)$/.exec(e);
+  const screen = /^([\w-]+)\/((?:l\d+-)?s\d+)$/.exec(e);
   if (screen)
     return fs.existsSync(
       path.join(sessionsDir(appDir), screen[1] as string, "screens", `${screen[2]}.jpg`),

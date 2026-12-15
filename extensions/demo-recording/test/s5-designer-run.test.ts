@@ -449,7 +449,7 @@ test("config: roles.annotationDesigner.model — a model or a chain; other roles
     assert.throws(() => load({ cutter: {} }), /an engine role: deterministic, no model/);
     assert.throws(
       () => load({ nope: {} }),
-      /"roles\.nope" is not a role \(separable: annotationDesigner\)/,
+      /"roles\.nope" is not a role \(separable: annotationDesigner, researcher\)/,
     );
     assert.deepEqual(
       load({}, { DEMO_REC_ANNOTATION_MODEL: "x/y, z/w" }),

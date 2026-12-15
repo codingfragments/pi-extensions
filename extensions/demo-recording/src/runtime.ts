@@ -469,6 +469,7 @@ export class Runtime {
         session: this.sessionModel ?? null,
         operator: cfg.improvise.models,
         designer: cfg.roles.annotationDesigner?.model ?? null,
+        researcher: cfg.roles.researcher?.model ?? null,
       },
       config: {
         viewport: cfg.viewport,
@@ -684,6 +685,11 @@ export class Runtime {
   private keptWindows: DiscoverySession[] = [];
 
   async closeDiscovery(): Promise<void> {
+    const runningLanes = this.jobs.running("lanes");
+    if (runningLanes) {
+      runningLanes.controller.abort();
+      await runningLanes.done.catch(() => {});
+    }
     const d = this.discovery;
     this.discovery = undefined;
     await d?.close();

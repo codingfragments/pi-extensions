@@ -32,6 +32,7 @@ export const OPTIONAL_KEYS = [
   "tts.elevenlabs.similarity",
   "tts.say.voice",
   "roles.annotationDesigner.model",
+  "roles.researcher.model",
 ];
 
 /** One-line docs per key (shown by `show` / `explain`). */
@@ -55,6 +56,8 @@ export const CONFIG_DOCS: Record<string, string> = {
     "The Operator's model: fast-model chain (provider/id) for live improvised inputs.",
   "roles.annotationDesigner.model":
     'Run the Annotation designer as ONE call on this model ("provider/id" or an ordered list) instead of an agent turn on the session model. Unset = the agent turn. Falls back to the agent turn when every model fails.',
+  "roles.researcher.model":
+    'Vision-capable model chain ("provider/id" or list) for parallel discovery explorer lanes (S6). Unset = uses the active Pi session model when vision-capable.',
   "improvise.hesitateMs":
     "Max cursor hesitation waiting for an improvised input before the fallback text.",
   "improvise.timeoutMs": "Per-request timeout for improvise models.",
@@ -113,6 +116,8 @@ export const CONFIG_DOCS: Record<string, string> = {
   "budgets.discoveryMinutes": "Max minutes per discovery session.",
   "media.toolTimeoutMin":
     "How long one ffmpeg or uv (Python) command may run before it is diagnosed (its process tree, native stacks on a Mac, the last of its output, in <root>/diagnostics/) and killed with everything it started, in minutes (0 to 600, 0 = never). An encode of a long take is slow on purpose: the default is generous (30). ffprobe gets 60 s, say 10 minutes.",
+  "discovery.lanes":
+    "Opt-in parallel discovery explorer lanes (1 to 6, default 1 = serial discovery). Above 1, after a short serial identification phase, independent read-only areas explore in parallel; token cost scales with lane count.",
   "discovery.callTimeoutSec":
     "How long one browser call of a discovery session (a look or an action) may take, in seconds (0 to 600, 0 = no deadline). Past it the browser is judged frozen: its processes are sampled for the diagnosis, killed, and reopened on the same page with the saved login, and the Director is told. Pages and waits that are slow on purpose (goto, wait) get a longer one.",
   "discovery.browserLog":
@@ -133,6 +138,7 @@ export const ENV_KEYS: Record<string, string> = {
   voiceName: "DEMO_REC_VOICE",
   "improvise.models": "DEMO_REC_IMPROVISE_MODELS",
   "roles.annotationDesigner.model": "DEMO_REC_ANNOTATION_MODEL",
+  "roles.researcher.model": "DEMO_REC_RESEARCHER_MODEL",
   brand: "DEMO_REC_BRAND",
 };
 

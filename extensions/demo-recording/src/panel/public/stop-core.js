@@ -20,6 +20,7 @@ export const STOPPABLE = {
   edit: { route: "/api/job-cancel", body: { kind: "edit" }, label: "Cancel" },
   render: { route: "/api/job-cancel", body: { kind: "render" }, label: "Cancel" },
   design: { route: "/api/job-cancel", body: { kind: "design" }, label: "Cancel" },
+  lanes: { route: "/api/job-cancel", body: { kind: "lanes" }, label: "Cancel" },
   discovery: {
     route: "/api/discovery-stop",
     body: {},

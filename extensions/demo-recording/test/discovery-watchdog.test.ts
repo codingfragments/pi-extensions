@@ -132,6 +132,7 @@ test("config: the discovery keys have defaults and are checked", () => {
     });
   const d = resolveConfig({ env: {}, home: "/h", readFile: () => undefined }).discovery;
   assert.deepEqual(d, {
+    lanes: 1,
     heartbeatSec: 30,
     callTimeoutSec: 25,
     browserLog: false,

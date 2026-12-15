@@ -42,6 +42,7 @@ const POLICY: Record<string, Record<string, Kind>> = {
     act: "free",
     survey: "free",
     plan: "free",
+    fanout: "announced",
     close: "free",
   },
   // the Director gives a verdict on two versions; it cannot use, approve or change one
@@ -78,11 +79,16 @@ const POLICY: Record<string, Record<string, Kind>> = {
   demo_rec_vo: { template: "free", write: "free", get: "free" },
 };
 
-/** Job kinds the engine can start, and what guards each (a fragment that must appear in the file). */
-const JOBS: Record<string, { file: string; guard: string | null }> = {
+/** Job kinds the engine can start, and what guards each (a fragment that must appear in the guard file). */
+const JOBS: Record<string, { file: string; guardFile?: string; guard: string | null }> = {
   record: { file: "tools/record.ts", guard: 'grants.consume("take"' },
   tts: { file: "tools/tts.ts", guard: 'grants.consume("tts"' },
   design: { file: "tools/designer.ts", guard: "design.announced" },
+  lanes: {
+    file: "tools/browser.ts",
+    guardFile: "discovery/lanes.ts",
+    guard: '"discovery.lanes-announced"',
+  },
   edit: { file: "tools/edit.ts", guard: null }, // local ffmpeg: free
   render: { file: "tools/render.ts", guard: null }, // local ffmpeg: free
 };
@@ -151,13 +157,15 @@ test("every job kind the engine starts is classified and guarded", () => {
     Object.keys(JOBS).sort(),
     "a new job kind: decide whether it spends, and guard it (src/grants.ts) or announce it",
   );
-  for (const [kind, { file, guard }] of Object.entries(JOBS)) {
+  for (const [kind, { file, guardFile, guard }] of Object.entries(JOBS)) {
     assert.equal(found.get(kind), file, `${kind} is started from ${file}`);
-    if (guard)
+    if (guard) {
+      const target = guardFile ?? file;
       assert.ok(
-        fs.readFileSync(path.join(SRC, file), "utf8").includes(guard),
-        `${file} must contain ${guard}: ${kind} spends and has to ask or announce itself`,
+        fs.readFileSync(path.join(SRC, target), "utf8").includes(guard),
+        `${target} must contain ${guard}: ${kind} spends and has to ask or announce itself`,
       );
+    }
   }
 });
 

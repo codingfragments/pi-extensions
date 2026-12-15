@@ -51,7 +51,8 @@ The crew is **not** ten separate agents. Splitting work between model runs
 costs context and tokens at every hand-off, so by default **every model role
 is a skill that the Director plays** on the session model. A role runs as a
 separate model call only where its work is a pure function of a compact input
-(today: the Operator and, opt-in, the Annotation designer).
+or an explicit opt-in parallel pass (today: the Operator, opt-in Annotation
+designer, and opt-in S6 parallel Researcher lanes).
 
 ---
 
@@ -78,7 +79,7 @@ model suggests, the engine places and weighs). That pairing is deliberate.
 |---|---|---|---|---|---|
 | **You** | human | every gate | everything in the panel | approvals, notes, directions, instructions | – |
 | **Director** | model | all of it | all reports, the project's memory | the plan, the next step, a summary for you | the **session model** |
-| **Researcher** | model + engine safety net | discovery | the app, the brief | discovery screens, findings | the session model |
+| **Researcher** | model + engine safety net | discovery | the app, the brief | discovery screens, findings | the session model, or **`roles.researcher.model`** (env `DEMO_REC_RESEARCHER_MODEL`) for S6 parallel lanes (`discovery.lanes > 1`, vision required) |
 | **Storyboard writer** | model + engine checks | storyboard | brief, findings, discovery | `storyboard/vN.yaml` | the session model |
 | **Operator** | model (live) + engine | recording | the live screen, the brief | improvised inputs in the take | **`improvise.models`** (separate call) |
 | **Voice writer** | model + engine checks | voice-over | take analysis, keyframes, brief, your notes and directions | `vo/script.vN.md` | the session model |
@@ -148,13 +149,13 @@ needs you or the Director · model profile · failure modes**.
   with evidence and a suggestion). Findings are marked *auto*, *use* or
   *ignore* by you; a *use* finding **must** appear in the recording and the
   narration.
-- **Tools:** `demo_rec_browser` (open, look, act, plan, close).
-- **Decides alone:** what to explore, what to click.
+- **Tools:** `demo_rec_browser` (open, look, act, survey, plan, fanout, close).
+- **Decides alone:** what to explore, what to click (in serial mode; S6 parallel lanes via `fanout` are strictly read-only).
 - **Engine guard:** a hard denylist blocks destructive, financial and sharing
-  actions; every state-changing action is audited and shown; budgets cap
+  actions; every state-changing action is audited and shown (or blocked in read-only parallel lanes); budgets cap
   screens, actions and minutes; a per-app `policy.json` can allow what you
   know is safe.
-- **Model profile:** vision, as the Director.
+- **Model profile:** vision, as the Director (or `roles.researcher.model` for opt-in S6 parallel lanes).
 - **Failure modes:** a blocked action (reported, not worked around), exhausted
   budgets, an expired login, a screen the page text alone can't explain.
 
@@ -357,6 +358,7 @@ deterministic step, no model).
 | (pi's session model) | Director and every role it plays | whatever you picked in pi | a vision model with ≥ 200k context is recommended |
 | `improvise.models` | **Operator** | `anthropic/claude-haiku-4-5`, `openai/gpt-5.4-mini` | an ordered chain; env `DEMO_REC_IMPROVISE_MODELS` |
 | `roles.annotationDesigner.model` | **Annotation designer** | *unset* (the agent turn on the session model) | one `provider/id` or an ordered list; env `DEMO_REC_ANNOTATION_MODEL` |
+| `roles.researcher.model` | **Researcher** (S6 parallel lanes) | *unset* (falls back to the active vision session model) | vision-capable `provider/id` or ordered chain for `discovery.lanes > 1`; env `DEMO_REC_RESEARCHER_MODEL` |
 | `align.model` | word timings (Whisper) | `base.en` | local, not an LLM |
 | `ttsChain`, `voiceName`, `tts.*` | the voice | ElevenLabs → OpenAI → Kokoro | one engine per video |
 
@@ -368,7 +370,7 @@ can run separately; the config explains the others:
 | Role | Why not |
 |---|---|
 | Director | it *is* the session model; pick it in pi |
-| Researcher, Storyboard writer, Brand designer | multi-step work that needs the browser, the conversation, or the discovery context: the Director plays them |
+| Storyboard writer, Brand designer | multi-step work that needs the conversation or full discovery context: the Director plays them (serial Researcher discovery is also played by the Director; only opt-in S6 parallel lanes use `roles.researcher.model`) |
 | Voice writer | not separable yet: the direction loop needs the Director's context |
 | Operator | its model is `improvise.models` (no second key to keep in sync) |
 | Cutter, QA reviewer | engine roles: deterministic, no model |
@@ -387,7 +389,7 @@ under "Operator" and the designer's under "Annotation designer".
 
 ## 8. The separate Annotation designer run
 
-The one role that can run as its own model call. It exists for cost and
+The Annotation designer can run as its own single-shot model call (alongside the opt-in S6 parallel Researcher lanes). It exists for cost and
 speed: the designer's work is *"a compact pack in, a list of suggestions
 out"*, which does not need the session model's context or its tool loop.
 

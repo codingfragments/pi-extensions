@@ -247,18 +247,37 @@ test(
       assert.equal(fs.existsSync(path.join(v1Dir, "interactive")), false);
       assert.equal(fs.existsSync(path.join(v2Dir, "interactive")), false);
 
-      // 3. Valid single-variant build builds ONLY `neutral`, emits `by: "panel"`, and leaves `neutral_nobug` untouched
-      const builtRes = await fetch(`${base}/api/render-interactive`, {
+      // 3. Concurrent identical requests: disconnecting caller #1 MUST NOT abort caller #2, and only ONE event publishes!
+      const ac1 = new AbortController();
+      const req1 = fetch(`${base}/api/render-interactive`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ version: finalRec.version, variant: "neutral", mode: "both" }),
+        signal: ac1.signal,
+      }).catch((e) => e);
+      const req2 = fetch(`${base}/api/render-interactive`, {
         method: "POST",
         headers: auth,
         body: JSON.stringify({ version: finalRec.version, variant: "neutral", mode: "both" }),
       });
-      assert.equal(builtRes.status, 200);
+      // Immediately disconnect caller #1 while caller #2 stays connected
+      setTimeout(() => ac1.abort(), 5);
+      const [, builtRes] = await Promise.all([req1, req2]);
+      assert.equal(
+        builtRes.status,
+        200,
+        "second connected caller succeeds after first disconnects",
+      );
       assert.equal(fs.existsSync(path.join(v1Dir, "interactive", "index.html")), true);
       assert.equal(fs.existsSync(path.join(v2Dir, "interactive")), false);
-      const intEvent = events.find((e) => e.type === "render.interactive");
+      const intEvents = events.filter((e) => e.type === "render.interactive");
       assert.equal(
-        intEvent?.data.by,
+        intEvents.length,
+        1,
+        "deduplicated concurrent build publishes exactly one render.interactive event",
+      );
+      assert.equal(
+        intEvents[0]?.data.by,
         "panel",
         'panel-initiated render.interactive event carries by: "panel" (suppresses duplicate toast)',
       );
@@ -392,10 +411,25 @@ test(
         .getAttribute("href");
       assert.ok(bundleHref && standaloneHref);
 
-      // 3. Delete standalone.html on disk, trigger reload -> UI hides stale standalone links & button returns to "build interactive"
+      // 3. Independent on-disk availability:
+      // 3a. Delete index.html only -> bundle.zip MUST stay visible while showcase link disappears!
+      fs.rmSync(path.join(v1Dir, "interactive", "index.html"), { force: true });
+      await page.reload();
+      await page.waitForSelector('a[data-act="dl-interactive-zip"]');
+      assert.equal(
+        await page.locator('a[data-act="open-interactive-bundle"]').count(),
+        0,
+        "deleted index.html hidden",
+      );
+      assert.equal(
+        await page.locator('a[data-act="dl-interactive-zip"]').count(),
+        1,
+        "intact interactive.zip remains available even when index.html is removed",
+      );
+      // 3b. Delete standalone.html too -> standalone link hides & button returns to "build interactive"
       fs.rmSync(path.join(v1Dir, "interactive", "standalone.html"), { force: true });
       await page.reload();
-      await page.waitForSelector('a[data-act="open-interactive-bundle"]');
+      await page.waitForSelector('a[data-act="dl-interactive-zip"]');
       assert.equal(
         await page.locator('a[data-act="open-interactive-standalone"]').count(),
         0,
@@ -408,13 +442,46 @@ test(
         "build interactive",
       );
 
-      // 4. Rebuild via Download menu -> standalone link reappears live!
+      // 4. Rebuild via Download menu -> showcase + standalone links reappear live!
       await page.click('details.render-download summary[data-act="download"]');
       await page.waitForSelector('button[data-act="menu-build-interactive"]');
       await page.click('button[data-act="menu-build-interactive"]');
       await page.waitForSelector('a[data-act="open-interactive-standalone"]');
+      await page.waitForSelector('a[data-act="open-interactive-bundle"]');
 
-      // 5. Custom render modal: starts from config default ("bundle"), switching Draft -> Final preserves chosen mode ("none" override too!)
+      // 5. Custom render modal: starts from config default ("bundle"), preserves choice across Draft toggle,
+      //    and submitting with explicit "none" sends options.interactive === "none"!
+      //    Seed an approved annotation + edit timeline so Final submit button is unblocked, and intercept POST /api/render.
+      let submittedRenderBody: Record<string, unknown> | undefined;
+      await page.route("**/api/renders", async (route) => {
+        const resp = await route.fetch();
+        const json = (await resp.json()) as Record<string, unknown>;
+        json.hasEdit = true;
+        json.finalBlocker = null;
+        json.annotationVersions = [
+          {
+            version: 1,
+            vo: 1,
+            enabled: 0,
+            types: [],
+            redactions: 0,
+            accepted: true,
+            usable: true,
+            onLine: true,
+          },
+        ];
+        await route.fulfill({ response: resp, json });
+      });
+      await page.route("**/api/render", async (route) => {
+        submittedRenderBody = route.request().postDataJSON() as Record<string, unknown>;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ job: "mock-render-job" }),
+        });
+      });
+      await page.reload();
+      await page.waitForSelector('button[data-act="new-render"]');
       await page.click('button[data-act="new-render"]');
       await page.waitForSelector("details.render-change summary");
       await page.click("details.render-change summary");
@@ -433,15 +500,18 @@ test(
         "preserves user selection across Draft toggle",
       );
       await sel.selectOption("none");
+      await page.click('button[data-act="render-now"]');
+      await page.waitForTimeout(150);
+      assert.equal(submittedRenderBody?.kind, "final");
       assert.equal(
-        await sel.inputValue(),
+        (submittedRenderBody?.options as Record<string, unknown> | undefined)?.interactive,
         "none",
-        "explicit none overrides enabled config default",
+        'submitting Final with "none" sends explicit options.interactive="none" overriding config default',
       );
       assert.deepEqual(panelErrors, [], "zero page errors on Render tab");
       await page.close();
 
-      // 6. Open sandboxed bundle showcase (/interactive/.../index.html)
+      // 6. Open sandboxed bundle showcase (/interactive/.../index.html) and verify actual <video> playback progression!
       const bundlePage = await browser.newPage({ viewport: { width: 1400, height: 900 } });
       const bundleErrors: string[] = [];
       bundlePage.on("pageerror", (e) => bundleErrors.push(e.message));
@@ -457,24 +527,47 @@ test(
       assert.equal(iso.origin, "null");
       assert.equal(iso.storageBlocked, true);
       assert.equal(iso.fetchBlocked, true);
-      const videoReady = (await bundlePage.evaluate(`new Promise((resolve) => {
+      const videoProgressed = (await bundlePage.evaluate(`(async () => {
         const v = document.querySelector("video");
-        const done = () => resolve({ readyState: v.readyState, duration: v.duration });
-        if (v.readyState >= 1) return done();
-        v.addEventListener("loadedmetadata", done, { once: true });
-        setTimeout(done, 5000);
-      })`)) as { readyState: number; duration: number };
-      assert.ok(videoReady.readyState >= 1 && videoReady.duration > 2);
+        v.muted = true;
+        if (v.readyState < 1) {
+          await new Promise((r) => v.addEventListener("loadedmetadata", r, { once: true }));
+        }
+        await v.play();
+        await new Promise((r) => setTimeout(r, 350));
+        return { readyState: v.readyState, duration: v.duration, currentTime: v.currentTime };
+      })()`)) as { readyState: number; duration: number; currentTime: number };
+      assert.ok(videoProgressed.readyState >= 1 && videoProgressed.duration > 2);
+      assert.ok(
+        videoProgressed.currentTime > 0,
+        `bundle <video> actually advanced during playback (t=${videoProgressed.currentTime})`,
+      );
       assert.deepEqual(bundleErrors, []);
       await bundlePage.close();
 
-      // 7. Open sandboxed standalone HTML (/interactive/.../standalone.html)
+      // 7. Open sandboxed standalone HTML (/interactive/.../standalone.html) and verify playback progression!
       const soloPage = await browser.newPage({ viewport: { width: 1400, height: 900 } });
       const soloErrors: string[] = [];
       soloPage.on("pageerror", (e) => soloErrors.push(e.message));
       await soloPage.goto(`${base}${standaloneHref}`);
       await soloPage.waitForSelector("#slide-stage");
       assert.equal(await soloPage.evaluate("window.origin"), "null");
+      // Click play on standalone stage and verify time readout advances
+      await soloPage.evaluate(`(() => {
+        const a = document.querySelector("audio");
+        if (a) a.muted = true;
+      })()`);
+      await soloPage.click("#btn-play");
+      await soloPage.waitForTimeout(450);
+      const soloTime = (await soloPage.evaluate(`(() => {
+        const a = document.querySelector("audio");
+        const scrub = document.getElementById("scrubber");
+        return { audioTime: a ? a.currentTime : 0, scrubVal: scrub ? Number(scrub.value) : 0 };
+      })()`)) as { audioTime: number; scrubVal: number };
+      assert.ok(
+        soloTime.audioTime > 0 || soloTime.scrubVal > 0,
+        `standalone playback advanced (audio=${soloTime.audioTime}, scrub=${soloTime.scrubVal})`,
+      );
       assert.deepEqual(soloErrors, []);
       await soloPage.close();
     } finally {

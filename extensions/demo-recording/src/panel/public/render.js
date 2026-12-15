@@ -380,7 +380,7 @@ function interactiveArtifacts(r, v) {
   const base = v.interactiveBase;
   const rev = v.interactiveRev ? `&v=${v.interactiveRev}` : "";
   const hasBundle = !!(base && f.interactive && sizes[f.interactive] !== undefined);
-  const hasZip = !!(hasBundle && f.interactiveZip && sizes[f.interactiveZip] !== undefined);
+  const hasZip = !!(f.interactiveZip && sizes[f.interactiveZip] !== undefined);
   const hasStandalone = !!(
     base &&
     f.interactiveStandalone &&

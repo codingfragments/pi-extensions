@@ -40,8 +40,13 @@ import { isUsable } from "../workdir/stages.ts";
 import { readState } from "../workdir/state.ts";
 import type { GetRoute, PostRoute } from "./server.ts";
 
-/** Deduplicates simultaneous on-demand interactive builds for the exact same (project, version, variant, mode). */
-const inflightInteractive = new Map<string, ReturnType<typeof buildInteractiveForRender>>();
+/** Deduplicates simultaneous on-demand interactive builds with reference-counted cancellation and single-publish semantics. */
+interface InflightInteractive {
+  controller: AbortController;
+  waiters: number;
+  promise: ReturnType<typeof buildInteractiveForRender>;
+}
+const inflightInteractive = new Map<string, InflightInteractive>();
 
 export function rendersView(rt: Runtime) {
   const p = rt.activeProject();
@@ -396,34 +401,55 @@ export function renderRoutes(rt: Runtime): {
           variantKey = body.variant.trim();
         }
         const inflightKey = `${p.dir}\0${v}\0${variantKey ?? "*"}\0${mode}`;
-        let pending = inflightInteractive.get(inflightKey);
-        if (!pending) {
-          pending = buildInteractiveForRender({
+        let entry = inflightInteractive.get(inflightKey);
+        if (!entry) {
+          const controller = new AbortController();
+          const promise = buildInteractiveForRender({
             projectDir: p.dir,
             appDir: appDir(cfg.root, p.app.slug),
             config: cfg,
             version: v,
             ...(variantKey ? { variantKey } : {}),
             mode,
-            signal: ctx?.signal,
-          }).finally(() => {
-            inflightInteractive.delete(inflightKey);
-          });
-          inflightInteractive.set(inflightKey, pending);
+            signal: controller.signal,
+          })
+            .then((results) => {
+              rt.bus.publish(
+                "render.interactive",
+                {
+                  version: v,
+                  mode,
+                  by: "panel",
+                  variants: results.map((r) => r.variantKey),
+                  message: `render v${v}: built interactive (${mode}) for ${results.map((r) => r.variantKey).join(", ")}`,
+                },
+                p.slug,
+              );
+              return results;
+            })
+            .finally(() => {
+              inflightInteractive.delete(inflightKey);
+            });
+          entry = { controller, waiters: 0, promise };
+          inflightInteractive.set(inflightKey, entry);
         }
-        const results = await pending;
-        rt.bus.publish(
-          "render.interactive",
-          {
-            version: v,
-            mode,
-            by: "panel",
-            variants: results.map((r) => r.variantKey),
-            message: `render v${v}: built interactive (${mode}) for ${results.map((r) => r.variantKey).join(", ")}`,
-          },
-          p.slug,
-        );
-        return { version: v, mode, results };
+        entry.waiters += 1;
+        let released = false;
+        const release = (abortIfEmpty: boolean) => {
+          if (released || !entry) return;
+          released = true;
+          entry.waiters = Math.max(0, entry.waiters - 1);
+          if (abortIfEmpty && entry.waiters === 0) entry.controller.abort();
+        };
+        const onAbort = () => release(true);
+        ctx?.signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          const results = await entry.promise;
+          return { version: v, mode, results };
+        } finally {
+          ctx?.signal?.removeEventListener("abort", onAbort);
+          release(false);
+        }
       },
       /** { version, variant } → one zip with everything of the variant (built once, cached). */
       "render-zip": async (body) => {

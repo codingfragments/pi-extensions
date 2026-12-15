@@ -240,68 +240,94 @@ test("feedback store: concurrent multi-process writes lose zero updates and keep
   }
 });
 
-test("feedback store lock: recovers dead-PID lock, protects live holder, and serializes competing recovery", async () => {
+test("feedback store lock: protects paused live holder and releases immediately after SIGKILL", async () => {
   const root = tmpRoot();
+  const storeModule = path.resolve(import.meta.dirname, "..", "src", "feedback", "store.ts");
+  const holdScript = `
+    import { withStoreLock } from ${JSON.stringify(storeModule)};
+    const root = process.argv[1];
+    const holdMs = Number(process.argv[2]);
+    const arr = new Int32Array(new SharedArrayBuffer(4));
+    withStoreLock(root, () => {
+      process.stdout.write("LOCKED\\n");
+      Atomics.wait(arr, 0, 0, holdMs);
+    });
+  `;
+
+  const spawnHolder = (holdMs: number) =>
+    new Promise<{ child: ReturnType<typeof spawn>; done: Promise<number | null> }>(
+      (resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ["--input-type=module", "-e", holdScript, root, String(holdMs)],
+          {
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        let out = "";
+        let err = "";
+        const done = new Promise<number | null>((res) => {
+          child.on("close", (code) => res(code));
+        });
+        child.stderr.on("data", (c) => {
+          err += String(c);
+        });
+        child.stdout.on("data", (c) => {
+          out += String(c);
+          if (out.includes("LOCKED")) resolve({ child, done });
+        });
+        child.on("close", (code) => {
+          if (!out.includes("LOCKED")) reject(new Error(`holder exited ${code}: ${err}`));
+        });
+      },
+    );
+
   try {
-    const dir = path.join(root, "feedback");
-    fs.mkdirSync(dir, { recursive: true });
-    const lockFile = path.join(dir, ".lock");
-
-    // 1. Dead PID lock is recovered automatically via atomic rename+unlink
-    fs.writeFileSync(lockFile, "999999:deadbeef\n", "utf8");
-    const created = createFeedback(root, { title: "Recovered after dead PID" });
-    assert.equal(created.id, 1);
-    assert.equal(fs.existsSync(lockFile), false, "lock released cleanly after recovery");
-
-    // 2. Live PID lock with an old mtime (60s ago) must NOT be broken
-    fs.writeFileSync(lockFile, `${process.pid}:liveholder\n`, "utf8");
-    const old = new Date(Date.now() - 60_000);
-    fs.utimesSync(lockFile, old, old);
+    // 1. Live paused holder: contending call times out cleanly and never breaks the live lock
+    const h1 = await spawnHolder(350);
     assert.throws(
       () => withStoreLock(root, () => "should-not-run", { timeoutMs: 80 }),
       /Timed out waiting for feedback store lock/,
     );
-    assert.equal(
-      fs.readFileSync(lockFile, "utf8").trim(),
-      `${process.pid}:liveholder`,
-      "live holder's lock file remains untouched",
-    );
-    fs.unlinkSync(lockFile);
+    assert.equal(await h1.done, 0);
+    const afterLive = createFeedback(root, { title: "After live holder" });
+    assert.equal(afterLive.id, 1);
 
-    // 3. Competing stale-lock recovery: 4 concurrent processes start against the same dead-PID lock
-    fs.writeFileSync(lockFile, "999999:crashed-owner\n", "utf8");
-  } finally {
-    // cleaned up below after async subtest
-  }
-  const storeModule = path.resolve(import.meta.dirname, "..", "src", "feedback", "store.ts");
-  const script = `
-    import { createFeedback } from ${JSON.stringify(storeModule)};
-    const root = process.argv[1];
-    const worker = process.argv[2];
-    for (let i = 0; i < 10; i++) {
-      createFeedback(root, { title: worker + "-" + i, project: worker });
-    }
-  `;
-  const runWorker = (name: string) =>
-    new Promise<void>((resolve, reject) => {
-      const child = spawn(process.execPath, ["--input-type=module", "-e", script, root, name], {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let stderr = "";
-      child.stderr.on("data", (c) => {
-        stderr += String(c);
-      });
-      child.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`worker ${name} exited ${code}: ${stderr}`));
-      });
-    });
+    // 2. Crash (SIGKILL) while holding lock: OS kernel releases lock immediately; 4 concurrent writers proceed cleanly
+    const h2 = await spawnHolder(30_000);
+    h2.child.kill("SIGKILL");
+    await h2.done;
 
-  try {
+    const writeScript = `
+      import { createFeedback } from ${JSON.stringify(storeModule)};
+      const root = process.argv[1];
+      const worker = process.argv[2];
+      for (let i = 0; i < 10; i++) {
+        createFeedback(root, { title: worker + "-" + i, project: worker });
+      }
+    `;
+    const runWorker = (name: string) =>
+      new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ["--input-type=module", "-e", writeScript, root, name],
+          {
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        let stderr = "";
+        child.stderr.on("data", (c) => {
+          stderr += String(c);
+        });
+        child.on("close", (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`worker ${name} exited ${code}: ${stderr}`));
+        });
+      });
+
     await Promise.all([runWorker("r1"), runWorker("r2"), runWorker("r3"), runWorker("r4")]);
-    // 1 item from step 1 + 40 items from the 4 competing-recovery workers = 41
     const all = listFeedback(root);
-    assert.equal(all.length, 41, "competing stale-lock recovery lost zero updates");
+    assert.equal(all.length, 41, "SIGKILL crash + 4 concurrent writers lost zero updates");
     assert.equal(new Set(all.map((it) => it.id)).size, 41, "all 41 IDs are unique");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

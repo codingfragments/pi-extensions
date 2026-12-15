@@ -87,16 +87,20 @@ export function measureAreas(records: LogRecord[]): Measure {
   const pre: LogRecord[] = [];
   const place = (r: LogRecord, useCurrent: boolean) => {
     const { path, hash } = pageOf(r.url);
-    // the longest route that claims the page; else (after the plan) the area being worked on
-    let hit: Work | undefined;
-    let best = -1;
-    for (const a of areas) {
-      if (a.dropped) continue;
-      for (const route of a.routes)
-        if (routeClaims(route, path, hash) && route.length > best) {
-          best = route.length;
-          hit = a;
-        }
+    // explicit lane area first, then the longest route that claims the page, else (after the plan) the area being worked on
+    let hit: Work | undefined = r.area
+      ? areas.find((a) => !a.dropped && a.name.toLowerCase() === r.area?.trim().toLowerCase())
+      : undefined;
+    if (!hit) {
+      let best = -1;
+      for (const a of areas) {
+        if (a.dropped) continue;
+        for (const route of a.routes)
+          if (routeClaims(route, path, hash) && route.length > best) {
+            best = route.length;
+            hit = a;
+          }
+      }
     }
     const area = hit ?? (useCurrent ? current() : undefined);
     if (area) {

@@ -56,19 +56,27 @@ async function post(rt: Runtime, route: string, body: unknown = {}) {
 }
 
 test("every Activity row that runs an engine job can be cancelled, and the panel knows each one", () => {
-  assert.deepEqual(Object.keys(CANCELLABLE).sort(), ["design", "edit", "render", "take", "tts"]);
+  assert.deepEqual(Object.keys(CANCELLABLE).sort(), [
+    "design",
+    "edit",
+    "lanes",
+    "render",
+    "take",
+    "tts",
+  ]);
   assert.deepEqual(Object.keys(STOPPABLE).sort(), [
     "design",
     "director",
     "discovery",
     "edit",
+    "lanes",
     "render",
     "take",
     "tts",
   ]);
   for (const k of ["take", "tts", "discovery"])
     assert.ok(STOPPABLE[k as keyof typeof STOPPABLE].ask, `${k} asks first`);
-  for (const k of ["edit", "render", "design", "director"])
+  for (const k of ["edit", "render", "design", "lanes", "director"])
     assert.equal("ask" in STOPPABLE[k as keyof typeof STOPPABLE], false, `${k} stops at once`);
 });
 

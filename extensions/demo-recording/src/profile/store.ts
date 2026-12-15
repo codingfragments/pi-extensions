@@ -85,6 +85,23 @@ export function profileEntryFromEvent(e: BusEvent): ProfileEntry | undefined {
         },
       };
     }
+    case "discovery.lanes-finished": {
+      const ms = Number(d.wallMs);
+      if (!Number.isFinite(ms) || ms <= 0) return undefined;
+      return {
+        at,
+        stage: "discovery",
+        op: "lanes",
+        ...(typeof d.session === "string" ? { ref: `${d.session}:lanes` } : {}),
+        ms: Math.round(ms),
+        status: d.cancelled ? "cancelled" : "ok",
+        detail: {
+          ...(typeof d.laneCount === "number" ? { laneCount: d.laneCount } : {}),
+          ...(typeof d.speedup === "number" ? { speedup: d.speedup } : {}),
+          ...(typeof d.findings === "number" ? { findings: d.findings } : {}),
+        },
+      };
+    }
     case "take.finished": {
       const ms = Number(d.durationMs);
       if (!Number.isFinite(ms) || ms <= 0) return undefined;

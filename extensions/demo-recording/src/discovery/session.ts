@@ -85,8 +85,15 @@ export interface DiscoveryOptions {
   settleMaxMs?: number;
   /** Leave the (headed) browser window open when the session closes; it is closed when pi shuts down. */
   keepOpen?: boolean;
-  /** A repair look (autoheal): only looking. An action that would change something is blocked, not just audited. */
+  /** A repair look (autoheal) or parallel explorer lane: only looking. An action that would change something is blocked, not just audited. */
   readOnly?: boolean;
+  /** S6 parallel explorer lane: writes logs/dom to `<parentDir>/lanes/lane-<index>/`, screens to `<parentDir>/screens/l<index>-sNNN.jpg`, and leaves parent session lifecycle alone. */
+  lane?: {
+    index: number;
+    parentSessionId: string;
+    parentDir: string;
+    area: string;
+  };
 }
 
 export interface Budget {
@@ -230,6 +237,10 @@ function pathOf(url: string): string {
 export class DiscoverySession {
   readonly id: string;
   readonly dir: string;
+  /** Where screen JPEGs are written (`<dir>/screens` for serial sessions; `<parentDir>/screens` for parallel lanes). */
+  private readonly screensDir: string;
+  /** Prefix for screen filenames (`""` for serial sessions; `"l1-"` for lane 1). */
+  private readonly screenPrefix: string;
   readonly appSlug: string;
   readonly baseUrl: string;
   private readonly opts: DiscoveryOptions;
@@ -270,15 +281,21 @@ export class DiscoverySession {
     this.opts = opts;
     this.session = session;
     this.marker = marker;
-    this.id = id;
+    this.id = opts.lane ? opts.lane.parentSessionId : id;
     this.appSlug = opts.app.slug;
     this.baseUrl = opts.baseUrl ?? opts.app.baseUrl;
-    this.dir = path.join(appDir(opts.root, opts.app.slug), "discovery", id);
+    this.dir = opts.lane
+      ? path.join(opts.lane.parentDir, "lanes", `lane-${opts.lane.index}`)
+      : path.join(appDir(opts.root, opts.app.slug), "discovery", id);
+    this.screensDir = opts.lane
+      ? path.join(opts.lane.parentDir, "screens")
+      : path.join(this.dir, "screens");
+    this.screenPrefix = opts.lane ? `l${opts.lane.index}-` : "";
     this.policy = loadPolicy(appDir(opts.root, opts.app.slug));
     this.cursor = this.newCursor(session.page);
     this.startedAt = Date.now();
-    for (const sub of ["screens", "dom"])
-      fs.mkdirSync(path.join(this.dir, sub), { recursive: true });
+    fs.mkdirSync(this.screensDir, { recursive: true });
+    fs.mkdirSync(path.join(this.dir, "dom"), { recursive: true });
   }
 
   /** The cursor of discovery: it does not need to look human (that is for recordings), so it moves at once. */
@@ -292,11 +309,15 @@ export class DiscoverySession {
   }
 
   static async open(opts: DiscoveryOptions): Promise<DiscoverySession> {
-    let id = stamp((opts.now ?? (() => new Date()))());
+    let id = opts.lane ? opts.lane.parentSessionId : stamp((opts.now ?? (() => new Date()))());
     // Two sessions in the same second get distinct ids.
-    while (fs.existsSync(path.join(appDir(opts.root, opts.app.slug), "discovery", id)))
-      id = `${id.slice(0, 15)}${String(Number(id.slice(13)) + 1).padStart(2, "0")}`;
-    const sessionDir = path.join(appDir(opts.root, opts.app.slug), "discovery", id);
+    if (!opts.lane) {
+      while (fs.existsSync(path.join(appDir(opts.root, opts.app.slug), "discovery", id)))
+        id = `${id.slice(0, 15)}${String(Number(id.slice(13)) + 1).padStart(2, "0")}`;
+    }
+    const sessionDir = opts.lane
+      ? path.join(opts.lane.parentDir, "lanes", `lane-${opts.lane.index}`)
+      : path.join(appDir(opts.root, opts.app.slug), "discovery", id);
     const marker = newMarker();
     if (opts.browserLog) fs.mkdirSync(diagDir(sessionDir), { recursive: true });
     const launch = {
@@ -322,20 +343,22 @@ export class DiscoverySession {
     }
     ds.watchPage();
     if (opts.browserLog) ds.stopSampler = startProcessSampler(ds.dir, () => ds.marker);
-    writeSessionRecord(appDir(opts.root, opts.app.slug), {
-      id,
-      startedAt: new Date().toISOString(),
-      budgets: opts.budgets,
-      ...(opts.request ? { request: opts.request } : {}),
-    });
-    ds.emit("discovery.opened", {
-      session: id,
-      url: session.page.url(),
-      headed: !!opts.headed,
-      budgets: opts.budgets,
-      message: `discovery ${id} opened on ${pathOf(session.page.url())}${opts.headed ? " (headed)" : ""}`,
-    });
-    ds.startHeartbeat();
+    if (!opts.lane) {
+      writeSessionRecord(appDir(opts.root, opts.app.slug), {
+        id,
+        startedAt: new Date().toISOString(),
+        budgets: opts.budgets,
+        ...(opts.request ? { request: opts.request } : {}),
+      });
+      ds.emit("discovery.opened", {
+        session: id,
+        url: session.page.url(),
+        headed: !!opts.headed,
+        budgets: opts.budgets,
+        message: `discovery ${id} opened on ${pathOf(session.page.url())}${opts.headed ? " (headed)" : ""}`,
+      });
+      ds.startHeartbeat();
+    }
     return ds;
   }
 
@@ -526,6 +549,54 @@ export class DiscoverySession {
     });
   }
 
+  /** Merge records and verified targets captured by S6 parallel explorer lanes into this session's measured coverage. */
+  ingestLaneResults(
+    records: LogRecord[],
+    seen: Iterable<string>,
+    verified: Map<string, Target>,
+    doneAreas: string[] = [],
+  ): void {
+    for (const k of seen) this.seen.add(k);
+    for (const [k, t] of verified) this.verified.set(k, t);
+    for (const rec of records) {
+      if (rec.kind === "look" || rec.kind === "act") {
+        this.append("actions.jsonl", rec as Record<string, unknown>);
+      }
+    }
+    const m = this.measure();
+    for (const areaName of doneAreas) {
+      const a = m.areas.find((x) => x.name.toLowerCase() === areaName.trim().toLowerCase());
+      if (a && !a.markedDone && a.looks > 0) {
+        this.append("actions.jsonl", { kind: "area-done", area: a.name });
+      }
+    }
+    this.emitProgress();
+  }
+
+  /** Snapshot of this session's in-memory action log (used by S6 merge). */
+  actionRecords(): LogRecord[] {
+    return [...this.log];
+  }
+
+  /** Configured budgets for this session. */
+  configuredBudgets(): DiscoveryBudgets {
+    return { ...this.opts.budgets };
+  }
+
+  /** Current usage counters (screens, actions, elapsed minutes). */
+  usageCounts(): { screens: number; actions: number; elapsedMin: number } {
+    return {
+      screens: this.screens,
+      actions: this.actions,
+      elapsedMin: (Date.now() - this.startedAt) / 60000,
+    };
+  }
+
+  /** Saved storageState path used when opening this session, if any. */
+  savedStorageState(): string | undefined {
+    return this.opts.storageState;
+  }
+
   /** The action log as it is on disk, kept in memory too: progress is measured from it (measure.ts). */
   private log: LogRecord[] = [];
 
@@ -702,7 +773,7 @@ export class DiscoverySession {
     this.ensureOpen();
     this.requireBudget("screens");
     this.screens++;
-    const screen = `${this.id}/s${String(this.screens).padStart(3, "0")}`;
+    const screen = `${this.id}/${this.screenPrefix}s${String(this.screens).padStart(3, "0")}`;
     const file = screen.split("/")[1] as string;
     const jpeg = await this.page.screenshot({
       type: "jpeg",
@@ -723,7 +794,7 @@ export class DiscoverySession {
     const digest = truncated
       ? `${shown.slice(0, limit)}\n… (truncated ${shown.length - limit} chars — scroll or look at a narrower region)`
       : shown;
-    fs.writeFileSync(path.join(this.dir, "screens", `${file}.jpg`), jpeg);
+    fs.writeFileSync(path.join(this.screensDir, `${file}.jpg`), jpeg);
     fs.writeFileSync(path.join(this.dir, "dom", `${file}.yaml`), raw);
     const url = this.page.url();
     const title = await this.page.title();
@@ -731,17 +802,27 @@ export class DiscoverySession {
       this.sitemap.set(url, { title, firstScreen: screen });
       this.writeSitemap();
     }
-    this.append("actions.jsonl", { kind: "look", screen, url, title });
-    this.emit("discovery.look", {
+    this.append("actions.jsonl", {
+      kind: "look",
       screen,
       url,
       title,
-      media: `discovery/${this.id}/screens/${file}.jpg`,
-      budget: this.budget(),
-      message: `look ${screen}${title ? ` “${title}”` : ""} · ${pathOf(url)}`,
+      ...(this.opts.lane
+        ? { lane: `lane-${this.opts.lane.index}`, area: this.opts.lane.area }
+        : {}),
     });
-    this.lastStep = `look ${screen}${title ? ` “${title}”` : ""} · ${pathOf(url)}`;
-    this.emitProgress();
+    if (!this.opts.lane) {
+      this.emit("discovery.look", {
+        screen,
+        url,
+        title,
+        media: `discovery/${this.id}/screens/${file}.jpg`,
+        budget: this.budget(),
+        message: `look ${screen}${title ? ` “${title}”` : ""} · ${pathOf(url)}`,
+      });
+      this.lastStep = `look ${screen}${title ? ` “${title}”` : ""} · ${pathOf(url)}`;
+      this.emitProgress();
+    }
     return { screen, url, title, jpeg, digest, truncated, budget: this.budget() };
   }
 
@@ -992,7 +1073,9 @@ export class DiscoverySession {
       this.opts.readOnly && classified.level === "mutating"
         ? {
             level: "blocked",
-            reason: `this is a read-only repair look (it may change nothing): ${classified.reason}`,
+            reason: this.opts.lane
+              ? `this is a read-only parallel lane (state-changing flows run in the serial phase): ${classified.reason}`
+              : `this is a read-only repair look (it may change nothing): ${classified.reason}`,
           }
         : classified;
     const record = {
@@ -1200,19 +1283,29 @@ export class DiscoverySession {
     const result: ActResult = { action: p.action, verdict, url, urlChanged: url !== before };
     if (verifiedTarget) result.verifiedTarget = verifiedTarget;
     if (note) result.note = note;
-    this.append("actions.jsonl", { kind: "act", ...p, level: verdict.level, url });
-    const target = p.target ? describeTarget(p.target) : undefined;
-    this.emit("discovery.act", {
-      action: p.action,
-      ...(target ? { target } : {}),
+    this.append("actions.jsonl", {
+      kind: "act",
+      ...p,
       level: verdict.level,
       url,
-      ...(url !== before ? { from: before } : {}),
-      ...(note ? { note } : {}),
-      message: `${p.action}${target ? ` ${target}` : ""}${p.action === "goto" && p.url ? ` ${p.url}` : ""}${p.action === "press" && p.key ? ` ${p.key}` : ""} (${verdict.level})${url !== before ? ` → ${pathOf(url)}` : ""}`,
+      ...(this.opts.lane
+        ? { lane: `lane-${this.opts.lane.index}`, area: this.opts.lane.area }
+        : {}),
     });
-    this.lastStep = `${p.action}${target ? ` ${target}` : ""} · ${pathOf(url)}`;
-    this.emitProgress();
+    const target = p.target ? describeTarget(p.target) : undefined;
+    if (!this.opts.lane) {
+      this.emit("discovery.act", {
+        action: p.action,
+        ...(target ? { target } : {}),
+        level: verdict.level,
+        url,
+        ...(url !== before ? { from: before } : {}),
+        ...(note ? { note } : {}),
+        message: `${p.action}${target ? ` ${target}` : ""}${p.action === "goto" && p.url ? ` ${p.url}` : ""}${p.action === "press" && p.key ? ` ${p.key}` : ""} (${verdict.level})${url !== before ? ` → ${pathOf(url)}` : ""}`,
+      });
+      this.lastStep = `${p.action}${target ? ` ${target}` : ""} · ${pathOf(url)}`;
+      this.emitProgress();
+    }
     return result;
   }
 
@@ -1239,29 +1332,31 @@ export class DiscoverySession {
     // keepOpen: a window you asked to see stays open (it is closed when pi shuts down, or with `closeKept`); everything else closes, a frozen one by force
     if (this.opts.keepOpen && this.opts.headed) this.kept = this.session;
     else await this.session.close();
-    const bud = this.budget();
-    const prior = readSessionRecord(appDir(this.opts.root, this.appSlug), this.id);
-    writeSessionRecord(appDir(this.opts.root, this.appSlug), {
-      id: this.id,
-      startedAt: prior?.startedAt ?? new Date(this.startedAt).toISOString(),
-      budgets: this.opts.budgets,
-      ...(this.opts.request ? { request: this.opts.request } : {}),
-      closedAt: new Date().toISOString(),
-      usage: {
+    if (!this.opts.lane) {
+      const bud = this.budget();
+      const prior = readSessionRecord(appDir(this.opts.root, this.appSlug), this.id);
+      writeSessionRecord(appDir(this.opts.root, this.appSlug), {
+        id: this.id,
+        startedAt: prior?.startedAt ?? new Date(this.startedAt).toISOString(),
+        budgets: this.opts.budgets,
+        ...(this.opts.request ? { request: this.opts.request } : {}),
+        closedAt: new Date().toISOString(),
+        usage: {
+          screens: this.screens,
+          actions: this.actions,
+          minutes: +((Date.now() - this.startedAt) / 60000).toFixed(1),
+        },
+        exhausted: bud.exhausted,
+      });
+      this.emit("discovery.closed", {
+        session: this.id,
         screens: this.screens,
         actions: this.actions,
-        minutes: +((Date.now() - this.startedAt) / 60000).toFixed(1),
-      },
-      exhausted: bud.exhausted,
-    });
-    this.emit("discovery.closed", {
-      session: this.id,
-      screens: this.screens,
-      actions: this.actions,
-      durationMs: Math.max(0, Date.now() - this.startedAt),
-      budget: this.budget(),
-      message: `discovery ${this.id} closed · ${this.screens} screen(s), ${this.actions} action(s)`,
-    });
+        durationMs: Math.max(0, Date.now() - this.startedAt),
+        budget: this.budget(),
+        message: `discovery ${this.id} closed · ${this.screens} screen(s), ${this.actions} action(s)`,
+      });
+    }
   }
 
   get isClosed(): boolean {

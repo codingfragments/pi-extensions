@@ -19,7 +19,9 @@ import {
   type RegistryLike,
   contextWarning,
   improviseModelStatus,
+  resolveLaneModelSpecs,
   roleModelStatus,
+  visionRoleModelStatus,
   visionWarning,
 } from "./models.ts";
 
@@ -230,13 +232,16 @@ export async function runDoctor(
 
   // The cast (S5 part 12, docs/ACTORS.md): who plays what, and on which model.
   const designer = cfg.roles.annotationDesigner?.model;
+  const researcher = cfg.roles.researcher?.model;
   const sm = p.sessionModel
     ? `${p.sessionModel.provider}/${p.sessionModel.id}`
     : "the session model";
   add(
     "roles",
     "pass",
-    `Director, Researcher, Storyboard writer, Voice writer, Brand designer: ${sm} · Operator: ${cfg.improvise.models.join(" → ")} · ` +
+    `Director, Storyboard writer, Voice writer, Brand designer: ${sm} · ` +
+      `Researcher${cfg.discovery.lanes > 1 ? ` (${cfg.discovery.lanes} parallel lanes)` : ""}: ${researcher ? researcher.join(" → ") : sm} · ` +
+      `Operator: ${cfg.improvise.models.join(" → ")} · ` +
       `Annotation designer (+ Privacy officer): ${designer ? `separate run on ${designer.join(" → ")}` : sm} · Cutter, QA reviewer: engine (no model)`,
   );
   if (designer && p.registry) {
@@ -261,6 +266,34 @@ export async function runDoctor(
       "warn",
       `${designer.join(" → ")} (can't check without pi's model registry — run /demo doctor inside pi)`,
     );
+
+  // S6 parallel discovery lanes require a vision-capable model (roles.researcher.model -> session model).
+  if (cfg.discovery.lanes > 1 || researcher?.length) {
+    const laneSpecs = resolveLaneModelSpecs(researcher, p.sessionModel);
+    if (!laneSpecs.length) {
+      add(
+        "researcher lane model",
+        "warn",
+        "discovery.lanes > 1 needs a vision model — set roles.researcher.model or pick a vision session model in pi",
+      );
+    } else if (p.registry) {
+      const st = visionRoleModelStatus(laneSpecs, p.registry);
+      const ok = st.filter((x) => x.ok);
+      add(
+        "researcher lane model",
+        ok.length === 0 ? "warn" : ok.length < st.length ? "warn" : "pass",
+        st
+          .map((x) => `${x.ok ? "✔" : "✖"} ${x.spec}${x.ok ? " (images)" : ` (${x.reason})`}`)
+          .join("; ") + (ok.length ? "" : " — parallel lanes require an image-capable model"),
+      );
+    } else {
+      add(
+        "researcher lane model",
+        "warn",
+        `${laneSpecs.join(" → ")} (can't verify image capability without pi's model registry — run /demo doctor inside pi)`,
+      );
+    }
+  }
 
   return results;
 }

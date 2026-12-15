@@ -40,6 +40,11 @@ export const CANCELLABLE: Record<string, { job: string; what: string; keeps: str
     what: "the annotation designer",
     keeps: "The annotation versions you have are unchanged.",
   },
+  lanes: {
+    job: "lanes",
+    what: "the parallel discovery lanes",
+    keeps: "Screens and findings already collected by the lanes are merged and kept.",
+  },
 };
 
 export function cancelRoutes(rt: Runtime): { post: Record<string, PostRoute> } {

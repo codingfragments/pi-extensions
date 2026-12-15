@@ -89,3 +89,43 @@ export function roleModelStatus(specs: string[], registry: RegistryLike): RoleMo
 
 /** A separate designer run sends the whole input pack in one message: ≥ 64k context. */
 export const MIN_ROLE_CONTEXT = 64_000;
+
+export interface VisionRoleModelStatus extends RoleModelStatus {
+  hasVision: boolean;
+}
+
+/** Model chain for vision-required roles (e.g. S6 parallel discovery lanes): found + authenticated + image input. */
+export function visionRoleModelStatus(
+  specs: string[],
+  registry: RegistryLike,
+): VisionRoleModelStatus[] {
+  return roleModelStatus(specs, registry).map((b) => {
+    if (!b.ok) return { ...b, hasVision: false };
+    try {
+      const { provider, id } = parseModelSpec(b.spec);
+      const m = registry.find(provider, id) as { input?: string[] } | undefined;
+      const hasVision = Boolean(m?.input?.includes("image"));
+      if (!hasVision) {
+        return {
+          ...b,
+          ok: false,
+          hasVision: false,
+          reason: "no image input (parallel discovery lanes require a vision model)",
+        };
+      }
+      return { ...b, hasVision: true };
+    } catch {
+      return { ...b, hasVision: false };
+    }
+  });
+}
+
+/** Candidate vision model specs for S6 parallel discovery lanes: roles.researcher.model → active session model. */
+export function resolveLaneModelSpecs(
+  researcherModels: string[] | undefined,
+  sessionModel: ModelInfo | undefined,
+): string[] {
+  if (researcherModels?.length) return [...researcherModels];
+  if (sessionModel) return [`${sessionModel.provider}/${sessionModel.id}`];
+  return [];
+}

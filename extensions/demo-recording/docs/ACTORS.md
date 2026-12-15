@@ -78,7 +78,7 @@ model suggests, the engine places and weighs). That pairing is deliberate.
 |---|---|---|---|---|---|
 | **You** | human | every gate | everything in the panel | approvals, notes, directions, instructions | – |
 | **Director** | model | all of it | all reports, the project's memory | the plan, the next step, a summary for you | the **session model** |
-| **Researcher** | model + engine safety net | discovery | the app, the brief | discovery screens, findings | the session model |
+| **Researcher** | model + engine safety net | discovery | the app, the brief | discovery screens, findings | the session model, or **`roles.researcher.model`** (env `DEMO_REC_RESEARCHER_MODEL`) for S6 parallel lanes (`discovery.lanes > 1`, vision required) |
 | **Storyboard writer** | model + engine checks | storyboard | brief, findings, discovery | `storyboard/vN.yaml` | the session model |
 | **Operator** | model (live) + engine | recording | the live screen, the brief | improvised inputs in the take | **`improvise.models`** (separate call) |
 | **Voice writer** | model + engine checks | voice-over | take analysis, keyframes, brief, your notes and directions | `vo/script.vN.md` | the session model |

@@ -44,7 +44,10 @@ export interface DemoRecConfig {
    * Unset = the Director plays the role on the session model. The Operator's model is
    * `improvise.models`; the Cutter and the QA reviewer are engine roles (no model).
    */
-  roles: { annotationDesigner?: { model: string[] } };
+  roles: {
+    annotationDesigner?: { model: string[] };
+    researcher?: { model: string[] };
+  };
   /** Live input generation for `improvise` steps (S3): model chain, hesitation budget. */
   improvise: { models: string[]; hesitateMs: number; timeoutMs: number };
   /** Recording behaviour (S3): retries per scene, typo rate (0 = none). */
@@ -107,6 +110,7 @@ export interface DemoRecConfig {
    * after an action (milliseconds).
    */
   discovery: {
+    lanes: number;
     heartbeatSec: number;
     callTimeoutSec: number;
     browserLog: boolean;
@@ -118,10 +122,9 @@ export interface DemoRecConfig {
 }
 
 /** The roles the config can move to a separate model call, and why the others can't. */
-export const SEPARABLE_ROLES = ["annotationDesigner"] as const;
+export const SEPARABLE_ROLES = ["annotationDesigner", "researcher"] as const;
 const NOT_SEPARABLE: Record<string, string> = {
   director: "the Director is the session model itself (pick it in pi)",
-  researcher: "discovery is a multi-step tool loop with the browser — the Director plays it",
   storyboardWriter: "writing the storyboard needs the discovery context — the Director plays it",
   operator: 'its model is "improvise.models"',
   voiceWriter: "not separable yet (the direction loop needs the Director's context)",
@@ -163,8 +166,11 @@ function parseRoles(raw: unknown): DemoRecConfig["roles"] {
         `demo-recording config: "roles.${name}" ${NOT_SEPARABLE[name] ? `can't run separately: ${NOT_SEPARABLE[name]}` : `is not a role (separable: ${SEPARABLE_ROLES.join(", ")})`}`,
       );
     const m = (v as Record<string, unknown> | undefined)?.model;
-    if (m !== undefined)
-      out.annotationDesigner = { model: parseModelChain(m, `roles.${name}.model`) };
+    if (m !== undefined) {
+      const chain = parseModelChain(m, `roles.${name}.model`);
+      if (name === "annotationDesigner") out.annotationDesigner = { model: chain };
+      else if (name === "researcher") out.researcher = { model: chain };
+    }
   }
   return out;
 }
@@ -226,6 +232,7 @@ export function defaultConfig(home: string): DemoRecConfig {
     budgets: { discoveryScreens: 40, discoveryActions: 150, discoveryMinutes: 20 },
     media: { toolTimeoutMin: 30 },
     discovery: {
+      lanes: 1,
       heartbeatSec: 30,
       callTimeoutSec: 25,
       browserLog: false,
@@ -535,7 +542,7 @@ function applyFile(cfg: DemoRecConfig, raw: Record<string, unknown>, home: strin
   const dc = raw.discovery as Record<string, unknown> | undefined;
   if (dc !== undefined) {
     const whole = (
-      key: "heartbeatSec" | "callTimeoutSec" | "browserMemoryMb" | "settleMaxMs",
+      key: "lanes" | "heartbeatSec" | "callTimeoutSec" | "browserMemoryMb" | "settleMaxMs",
       min: number,
       max: number,
       unit: string,
@@ -548,6 +555,7 @@ function applyFile(cfg: DemoRecConfig, raw: Record<string, unknown>, home: strin
         );
       cfg.discovery[key] = v;
     };
+    whole("lanes", 1, 6, "parallel discovery lanes (1 = serial)");
     whole("heartbeatSec", 0, 300, "seconds (0 = no heartbeat)");
     whole("callTimeoutSec", 0, 600, "seconds (0 = no deadline)");
     whole("browserMemoryMb", 0, 65536, "megabytes (0 = Chromium's own limit)");
@@ -616,6 +624,15 @@ export function resolveConfig(input: ResolveInput = {}): DemoRecConfig {
       },
     };
     envSources.push("DEMO_REC_ANNOTATION_MODEL");
+  }
+  if (env.DEMO_REC_RESEARCHER_MODEL?.trim()) {
+    cfg.roles = {
+      ...cfg.roles,
+      researcher: {
+        model: parseModelChain(env.DEMO_REC_RESEARCHER_MODEL, "DEMO_REC_RESEARCHER_MODEL"),
+      },
+    };
+    envSources.push("DEMO_REC_RESEARCHER_MODEL");
   }
   if (env.DEMO_REC_BRAND) {
     cfg.brand = env.DEMO_REC_BRAND.trim();

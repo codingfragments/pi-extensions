@@ -42,6 +42,7 @@ const POLICY: Record<string, Record<string, Kind>> = {
     act: "free",
     survey: "free",
     plan: "free",
+    fanout: "announced",
     close: "free",
   },
   // the Director gives a verdict on two versions; it cannot use, approve or change one
@@ -83,6 +84,7 @@ const JOBS: Record<string, { file: string; guard: string | null }> = {
   record: { file: "tools/record.ts", guard: 'grants.consume("take"' },
   tts: { file: "tools/tts.ts", guard: 'grants.consume("tts"' },
   design: { file: "tools/designer.ts", guard: "design.announced" },
+  lanes: { file: "tools/browser.ts", guard: "discovery.lanes-announced" },
   edit: { file: "tools/edit.ts", guard: null }, // local ffmpeg: free
   render: { file: "tools/render.ts", guard: null }, // local ffmpeg: free
 };

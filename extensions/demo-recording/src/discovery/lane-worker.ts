@@ -12,6 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { EventBus } from "../bus.ts";
+import type { RegistryLike } from "../models.ts";
 import { type ModelAccess, type ModelLike, parseModelSpec } from "../recorder/improvise.ts";
 import type { Target } from "../storyboard/types.ts";
 import { AGENT_KINDS } from "../workdir/findings.ts";
@@ -19,11 +20,14 @@ import type { AppInfo } from "../workdir/layout.ts";
 import type { LogRecord } from "./measure.ts";
 import {
   type ActParams,
+  BlockedActionError,
   type Budget,
+  BudgetExhaustedError,
   type DiscoveryBudgets,
   DiscoverySession,
   type LookResult,
 } from "./session.ts";
+import { CallStalledError } from "./watchdog.ts";
 
 export interface LaneTask {
   index: number;
@@ -32,6 +36,7 @@ export interface LaneTask {
   startUrl?: string;
   routes?: string[];
   budget: DiscoveryBudgets;
+  deadlineAt: number;
 }
 
 export interface LaneFinding {
@@ -63,6 +68,9 @@ export interface LaneResult {
   seenTargets: string[];
   blockedActions: LaneBlockedAction[];
   actionRecords: LogRecord[];
+  /** Actual chargeable screens & actions attempted by this lane (debited to parent session). */
+  spentScreens: number;
+  spentActions: number;
   durationMs: number;
   error?: string;
   budget: Budget;
@@ -93,6 +101,7 @@ export interface RunLaneOptions {
   storageState?: string;
   briefSummary?: string;
   access: ModelAccess;
+  registry?: RegistryLike;
   modelSpecs: string[];
   bus?: EventBus;
   project?: string;
@@ -103,6 +112,8 @@ export interface RunLaneOptions {
   signal?: AbortSignal;
   onProgress?: (u: LaneProgressUpdate) => void;
 }
+
+class LaneAbortedError extends Error {}
 
 const LANE_CALL_TIMEOUT_MS = 90_000;
 const LANE_MAX_TOKENS = 1200;
@@ -169,11 +180,21 @@ export function resolveLaneStartUrl(baseUrl: string, startUrl?: string): string 
   return resolved.toString();
 }
 
-/** Pick the first available vision-capable model from candidate specs. */
-export function pickVisionModel(
+export interface EligibleVisionModel {
+  spec: string;
+  model: ModelLike;
+}
+
+/**
+ * Return all eligible authenticated vision-capable models from candidate specs in order.
+ * Throws when no candidate is available, authenticated, and image-capable.
+ */
+export function pickVisionModels(
   specs: string[],
   access: ModelAccess,
-): { spec: string; model: ModelLike } {
+  registry?: RegistryLike,
+): EligibleVisionModel[] {
+  const eligible: EligibleVisionModel[] = [];
   const tried: string[] = [];
   for (const spec of specs) {
     let provider: string;
@@ -189,15 +210,31 @@ export function pickVisionModel(
       tried.push(`${spec} (not found)`);
       continue;
     }
+    if (registry?.hasConfiguredAuth && !registry.hasConfiguredAuth(model as never)) {
+      tried.push(`${spec} (no credentials)`);
+      continue;
+    }
     if (!model.input?.includes("image")) {
       tried.push(`${spec} (no image input)`);
       continue;
     }
-    return { spec, model };
+    eligible.push({ spec, model });
   }
-  throw new Error(
-    `parallel discovery lanes require a vision-capable model; none available (${tried.join(", ") || "no candidate models configured"})`,
-  );
+  if (!eligible.length) {
+    throw new Error(
+      `parallel discovery lanes require a vision-capable model; none available (${tried.join(", ") || "no candidate models configured"})`,
+    );
+  }
+  return eligible;
+}
+
+/** Pick the first available authenticated vision-capable model from candidate specs. */
+export function pickVisionModel(
+  specs: string[],
+  access: ModelAccess,
+  registry?: RegistryLike,
+): EligibleVisionModel {
+  return pickVisionModels(specs, access, registry)[0] as EligibleVisionModel;
 }
 
 /** Parse one JSON action from a model reply (stripping optional markdown code fences). */
@@ -286,6 +323,7 @@ function parseTarget(raw: unknown): Target | undefined {
 function formatLookTurn(
   task: LaneTask,
   look: LookResult,
+  liveBudget: Budget,
   findings: LaneFinding[],
   note?: string,
   briefSummary?: string,
@@ -297,7 +335,7 @@ function formatLookTurn(
     briefSummary ? `Brief: ${briefSummary}` : null,
     note ? `Last step note: ${note}` : null,
     `Screen: ${look.screen} — ${look.title} — ${look.url}`,
-    `Budget: screens ${look.budget.screens}, actions ${look.budget.actions}, minutes ${look.budget.minutes}`,
+    `Budget: screens ${liveBudget.screens}, actions ${liveBudget.actions}, minutes ${liveBudget.minutes}`,
     findings.length
       ? `Findings recorded so far (${findings.length}): ${findings.map((f) => `[${f.kind}] ${f.text.slice(0, 80)}`).join(" | ")}`
       : "Findings recorded so far: none",
@@ -312,22 +350,59 @@ function formatLookTurn(
   ];
 }
 
-async function askLaneModel(
+/**
+ * Call one vision model with a bounded abort/deadline race so an uncooperative
+ * adapter can never hang cancellation or exceed the shared lane deadline.
+ */
+async function callOneModel(
   model: ModelLike,
   access: ModelAccess,
   messages: unknown[],
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  deadlineAt: number,
 ): Promise<string> {
+  if (signal?.aborted) throw new LaneAbortedError("lane model call cancelled");
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= 0) throw new BudgetExhaustedError("lane time budget exhausted");
+  const timeoutMs = Math.max(100, Math.min(LANE_CALL_TIMEOUT_MS, remainingMs));
+
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), LANE_CALL_TIMEOUT_MS);
-  const onAbort = () => ac.abort();
-  signal?.addEventListener("abort", onAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+
+  const raceStop = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      ac.abort();
+      reject(new LaneAbortedError("lane model call cancelled"));
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      ac.abort();
+      reject(
+        Date.now() >= deadlineAt
+          ? new BudgetExhaustedError("lane time budget exhausted")
+          : new Error(`lane model timed out after ${Math.round(timeoutMs / 1000)}s`),
+      );
+    }, timeoutMs);
+  });
+
+  const call = access.complete(
+    model,
+    { systemPrompt: SYSTEM_PROMPT, messages },
+    { maxTokens: LANE_MAX_TOKENS, signal: ac.signal },
+  );
+  // Observe late settlement cleanly if raceStop wins.
+  call.catch(() => undefined);
+
   try {
-    const res = await access.complete(
-      model,
-      { systemPrompt: SYSTEM_PROMPT, messages },
-      { maxTokens: LANE_MAX_TOKENS, signal: ac.signal },
-    );
+    const res = await Promise.race([call, raceStop]);
+    if (signal?.aborted || res.stopReason === "aborted") {
+      throw new LaneAbortedError("lane model call aborted");
+    }
     if (res.stopReason === "error" || res.errorMessage) {
       throw new Error(res.errorMessage ?? "model returned error");
     }
@@ -339,9 +414,33 @@ async function askLaneModel(
     if (!text) throw new Error("model returned empty response");
     return text;
   } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    if (timer) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
+}
+
+/** Try eligible vision models in order, falling back cleanly on non-abort model failures. */
+async function askLaneModelChain(
+  candidates: EligibleVisionModel[],
+  access: ModelAccess,
+  messages: unknown[],
+  signal: AbortSignal | undefined,
+  deadlineAt: number,
+): Promise<{ text: string; spec: string }> {
+  const errors: string[] = [];
+  for (const cand of candidates) {
+    if (signal?.aborted) throw new LaneAbortedError("lane model call cancelled");
+    if (Date.now() >= deadlineAt) throw new BudgetExhaustedError("lane time budget exhausted");
+    try {
+      const text = await callOneModel(cand.model, access, messages, signal, deadlineAt);
+      return { text, spec: cand.spec };
+    } catch (err) {
+      if (err instanceof LaneAbortedError || err instanceof BudgetExhaustedError) throw err;
+      if (signal?.aborted) throw new LaneAbortedError("lane model call cancelled");
+      errors.push(`${cand.spec}: ${(err as Error).message}`);
+    }
+  }
+  throw new Error(`every lane vision model failed (${errors.join("; ")})`);
 }
 
 export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult> {
@@ -352,7 +451,8 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
   const screens: string[] = [];
   const blockedActions: LaneBlockedAction[] = [];
   let ds: DiscoverySession | undefined;
-  let status: LaneStatus = "done";
+  // Default incomplete status: `"done"` is ONLY set when the model explicitly returns op="done".
+  let status: LaneStatus = "budget";
   let summary = "";
   let error: string | undefined;
   let chosenSpec: string | undefined;
@@ -384,33 +484,56 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
       summary = "Cancelled before launch.";
       return finalize();
     }
+    if (Date.now() >= opts.task.deadlineAt) {
+      status = "budget";
+      summary = "Time budget exhausted before launch.";
+      return finalize();
+    }
 
-    const picked = pickVisionModel(opts.modelSpecs, opts.access);
-    chosenSpec = picked.spec;
+    const candidates = pickVisionModels(opts.modelSpecs, opts.access, opts.registry);
+    chosenSpec = candidates[0]?.spec;
     const startUrl = resolveLaneStartUrl(opts.app.baseUrl, opts.task.startUrl);
     progress("running", `opening ${opts.task.area} (${new URL(startUrl).pathname})`);
 
-    ds = await DiscoverySession.open({
-      root: opts.root,
-      app: opts.app,
-      baseUrl: startUrl,
-      viewport: opts.viewport,
-      budgets: opts.task.budget,
-      ...(opts.storageState ? { storageState: opts.storageState } : {}),
-      ...(opts.bus ? { bus: opts.bus } : {}),
-      ...(opts.project ? { project: opts.project } : {}),
-      ...(opts.callTimeoutSec !== undefined ? { callTimeoutSec: opts.callTimeoutSec } : {}),
-      ...(opts.browserLog !== undefined ? { browserLog: opts.browserLog } : {}),
-      ...(opts.browserMemoryMb !== undefined ? { browserMemoryMb: opts.browserMemoryMb } : {}),
-      ...(opts.settleMaxMs !== undefined ? { settleMaxMs: opts.settleMaxMs } : {}),
-      readOnly: true,
-      lane: {
-        index: opts.task.index,
-        parentSessionId: opts.parentSessionId,
-        parentDir: opts.parentDir,
-        area: opts.task.area,
-      },
-    });
+    try {
+      ds = await DiscoverySession.open(
+        {
+          root: opts.root,
+          app: opts.app,
+          baseUrl: startUrl,
+          viewport: opts.viewport,
+          budgets: opts.task.budget,
+          deadlineAt: opts.task.deadlineAt,
+          ...(opts.storageState ? { storageState: opts.storageState } : {}),
+          ...(opts.bus ? { bus: opts.bus } : {}),
+          ...(opts.project ? { project: opts.project } : {}),
+          ...(opts.callTimeoutSec !== undefined ? { callTimeoutSec: opts.callTimeoutSec } : {}),
+          ...(opts.browserLog !== undefined ? { browserLog: opts.browserLog } : {}),
+          ...(opts.browserMemoryMb !== undefined ? { browserMemoryMb: opts.browserMemoryMb } : {}),
+          ...(opts.settleMaxMs !== undefined ? { settleMaxMs: opts.settleMaxMs } : {}),
+          readOnly: true,
+          lane: {
+            index: opts.task.index,
+            parentSessionId: opts.parentSessionId,
+            parentDir: opts.parentDir,
+            area: opts.task.area,
+          },
+        },
+        opts.signal,
+      );
+    } catch (openErr) {
+      if (openErr instanceof BlockedActionError) {
+        blockedActions.push({
+          action: "goto",
+          reason: openErr.message,
+          url: startUrl,
+        });
+        status = "done";
+        summary = `Start navigation blocked by origin confinement: ${openErr.message}`;
+        return finalize();
+      }
+      throw openErr;
+    }
 
     if (opts.signal?.aborted) {
       status = "cancelled";
@@ -428,26 +551,31 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
     );
     const history: { role: "user" | "assistant"; content: unknown; timestamp: number }[] = [];
     let lastNote: string | undefined;
+    let reachedTurnCap = true;
 
     for (let turn = 0; turn < maxTurns; turn++) {
       if (opts.signal?.aborted) {
         status = "cancelled";
+        reachedTurnCap = false;
         summary =
           summary ||
           `Cancelled after ${screens.length} screen(s) and ${findings.length} finding(s).`;
         break;
       }
-      if (currentLook.budget.exhausted) {
+      if (Date.now() >= opts.task.deadlineAt) {
         status = "budget";
+        reachedTurnCap = false;
         summary =
           summary ||
-          `Budget reached after ${screens.length} screen(s) and ${findings.length} finding(s).`;
+          `Time budget reached after ${screens.length} screen(s) and ${findings.length} finding(s).`;
         break;
       }
 
+      const liveBudget = ds.budget();
       const userContent = formatLookTurn(
         opts.task,
         currentLook,
+        liveBudget,
         findings,
         lastNote,
         opts.briefSummary,
@@ -461,12 +589,40 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
         { role: "user", content: userContent, timestamp: Date.now() },
       ];
 
-      let rawReply = await askLaneModel(picked.model, opts.access, messages, opts.signal);
+      const reply = await askLaneModelChain(
+        candidates,
+        opts.access,
+        messages,
+        opts.signal,
+        opts.task.deadlineAt,
+      );
+      chosenSpec = reply.spec;
+      let rawReply = reply.text;
+
+      if (opts.signal?.aborted) {
+        status = "cancelled";
+        reachedTurnCap = false;
+        summary =
+          summary ||
+          `Cancelled after ${screens.length} screen(s) and ${findings.length} finding(s).`;
+        break;
+      }
+
       let action: LaneModelAction;
       try {
         action = parseLaneAction(rawReply);
       } catch (parseErr) {
-        // 1-shot malformed-JSON repair
+        // Re-check abort and deadline before spending a repair call.
+        if (opts.signal?.aborted) {
+          status = "cancelled";
+          reachedTurnCap = false;
+          break;
+        }
+        if (Date.now() >= opts.task.deadlineAt) {
+          status = "budget";
+          reachedTurnCap = false;
+          break;
+        }
         const repairMsgs = [
           ...messages,
           { role: "assistant", content: [{ type: "text", text: rawReply }], timestamp: Date.now() },
@@ -481,8 +637,22 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
             timestamp: Date.now(),
           },
         ];
-        rawReply = await askLaneModel(picked.model, opts.access, repairMsgs, opts.signal);
+        const repaired = await askLaneModelChain(
+          candidates,
+          opts.access,
+          repairMsgs,
+          opts.signal,
+          opts.task.deadlineAt,
+        );
+        chosenSpec = repaired.spec;
+        rawReply = repaired.text;
         action = parseLaneAction(rawReply);
+      }
+
+      if (opts.signal?.aborted) {
+        status = "cancelled";
+        reachedTurnCap = false;
+        break;
       }
 
       history.push(
@@ -500,6 +670,7 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
 
       if (action.op === "done") {
         status = "done";
+        reachedTurnCap = false;
         summary = action.summary;
         break;
       }
@@ -517,10 +688,33 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
       }
 
       if (action.op === "look") {
-        currentLook = await ds.look({}, opts.signal);
-        screens.push(currentLook.screen);
-        progress("running", `look ${currentLook.screen}`, currentLook.screen);
-        continue;
+        try {
+          currentLook = await ds.look({}, opts.signal);
+          screens.push(currentLook.screen);
+          progress("running", `look ${currentLook.screen}`, currentLook.screen);
+          continue;
+        } catch (lookErr) {
+          if (lookErr instanceof BudgetExhaustedError) {
+            status = "budget";
+            reachedTurnCap = false;
+            summary =
+              summary ||
+              `Budget reached after ${screens.length} screen(s) and ${findings.length} finding(s).`;
+            break;
+          }
+          if (lookErr instanceof BlockedActionError) {
+            blockedActions.push({
+              action: "look",
+              reason: lookErr.message,
+              url: currentLook.url,
+            });
+            status = "budget";
+            reachedTurnCap = false;
+            summary = `Stopped: ${lookErr.message}`;
+            break;
+          }
+          throw lookErr;
+        }
       }
 
       // op === "act"
@@ -555,6 +749,7 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
         }
         if (ds.budget().exhausted) {
           status = "budget";
+          reachedTurnCap = false;
           summary =
             summary ||
             `Budget reached after ${screens.length} screen(s) and ${findings.length} finding(s).`;
@@ -564,33 +759,63 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
         screens.push(currentLook.screen);
         progress("running", `${action.step} → ${currentLook.screen}`, currentLook.screen);
       } catch (actErr) {
-        const msg = (actErr as Error).message;
-        if (opts.signal?.aborted) {
+        if (actErr instanceof BudgetExhaustedError) {
+          status = "budget";
+          reachedTurnCap = false;
+          summary =
+            summary ||
+            `Budget reached after ${screens.length} screen(s) and ${findings.length} finding(s).`;
+          break;
+        }
+        if (
+          actErr instanceof LaneAbortedError ||
+          (actErr instanceof CallStalledError && actErr.aborted) ||
+          opts.signal?.aborted
+        ) {
           status = "cancelled";
+          reachedTurnCap = false;
           summary = summary || "Cancelled during browser action.";
           break;
         }
-        if (/blocked/i.test(msg)) {
+        const msg = (actErr as Error).message;
+        if (actErr instanceof BlockedActionError || /origin|blocked/i.test(msg)) {
           blockedActions.push({
             action: action.step,
             ...(action.target ? { target: JSON.stringify(action.target) } : {}),
             reason: msg,
             url: currentLook.url,
           });
+          lastNote = `Action "${action.step}" was blocked: ${msg}. Flagged for serial follow-up; explore other read-only parts or finish.`;
+          progress("running", `blocked ${action.step}`, currentLook.screen);
+          continue;
         }
         lastNote = `Action "${action.step}" did not succeed: ${msg}. Try a different target from the ARIA digest or finish.`;
       }
     }
 
-    if (!summary) {
+    if (reachedTurnCap) {
+      status = "budget";
+      summary =
+        summary ||
+        `Reached turn limit (${maxTurns}) after ${screens.length} screen(s) and ${findings.length} finding(s).`;
+    } else if (!summary) {
       summary = `Explored ${opts.task.area}: ${screens.length} screen(s), ${findings.length} finding(s).`;
     }
     return finalize();
   } catch (err) {
-    if (opts.signal?.aborted) {
+    if (
+      err instanceof LaneAbortedError ||
+      (err instanceof CallStalledError && err.aborted) ||
+      opts.signal?.aborted
+    ) {
       status = "cancelled";
       summary =
         summary || `Cancelled after ${screens.length} screen(s) and ${findings.length} finding(s).`;
+    } else if (err instanceof BudgetExhaustedError) {
+      status = "budget";
+      summary =
+        summary ||
+        `Budget reached after ${screens.length} screen(s) and ${findings.length} finding(s).`;
     } else {
       status = "failed";
       error = (err as Error).message;
@@ -606,6 +831,7 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
     if (ds) {
       for (const [k, t] of ds.verified) verifiedTargets[k] = t;
     }
+    const usage = ds?.usageCounts() ?? { screens: screens.length, actions: 0, elapsedMin: 0 };
     const result: LaneResult = {
       lane: laneName,
       index: opts.task.index,
@@ -619,6 +845,8 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
       seenTargets: ds ? [...ds.seen] : [],
       blockedActions,
       actionRecords: ds ? ds.actionRecords() : [],
+      spentScreens: usage.screens,
+      spentActions: usage.actions,
       durationMs: Math.max(0, Date.now() - startedAt),
       ...(error ? { error } : {}),
       budget: ds

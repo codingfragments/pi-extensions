@@ -94,9 +94,15 @@ export function profileEntryFromEvent(e: BusEvent): ProfileEntry | undefined {
         op: "lanes",
         ...(typeof d.session === "string" ? { ref: `${d.session}:lanes` } : {}),
         ms: Math.round(ms),
-        status: d.cancelled ? "cancelled" : "ok",
+        status:
+          d.status === "failed"
+            ? "failed"
+            : d.cancelled || d.status === "cancelled"
+              ? "cancelled"
+              : "ok",
         detail: {
           ...(typeof d.laneCount === "number" ? { laneCount: d.laneCount } : {}),
+          ...(typeof d.failedLanes === "number" ? { failedLanes: d.failedLanes } : {}),
           ...(typeof d.speedup === "number" ? { speedup: d.speedup } : {}),
           ...(typeof d.findings === "number" ? { findings: d.findings } : {}),
         },

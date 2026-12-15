@@ -87,6 +87,8 @@ export interface DiscoveryOptions {
   keepOpen?: boolean;
   /** A repair look (autoheal) or parallel explorer lane: only looking. An action that would change something is blocked, not just audited. */
   readOnly?: boolean;
+  /** Shared absolute wall-clock deadline (epoch ms) for S6 parallel lanes so they never outlive the parent session's time budget. */
+  deadlineAt?: number;
   /** S6 parallel explorer lane: writes logs/dom to `<parentDir>/lanes/lane-<index>/`, screens to `<parentDir>/screens/l<index>-sNNN.jpg`, and leaves parent session lifecycle alone. */
   lane?: {
     index: number;
@@ -242,7 +244,10 @@ export class DiscoverySession {
   /** Prefix for screen filenames (`""` for serial sessions; `"l1-"` for lane 1). */
   private readonly screenPrefix: string;
   readonly appSlug: string;
+  readonly projectSlug: string | undefined;
   readonly baseUrl: string;
+  private readonly allowedOrigin: string;
+  private lastBlockedOrigin: string | undefined;
   private readonly opts: DiscoveryOptions;
   private readonly policy: Policy;
   private session: BrowserSession;
@@ -265,6 +270,12 @@ export class DiscoverySession {
   /** Screens taken by the survey: they do not use the screen budget (the engine took them, not the model's steps). */
   private surveyed = 0;
   private actions = 0;
+  /** Screens and actions consumed by S6 parallel explorer lanes merged into this parent session. */
+  private laneScreens = 0;
+  private laneActions = 0;
+  /** Monotonic counters so repeated fanouts in the same session never overwrite earlier lane evidence. */
+  private nextLaneIndex = 1;
+  private fanoutSeq = 0;
   readonly seen = new Set<string>();
   readonly verified = new Map<string, Target>();
   private readonly sitemap = new Map<string, { title: string; firstScreen: string }>();
@@ -283,7 +294,9 @@ export class DiscoverySession {
     this.marker = marker;
     this.id = opts.lane ? opts.lane.parentSessionId : id;
     this.appSlug = opts.app.slug;
+    this.projectSlug = opts.project;
     this.baseUrl = opts.baseUrl ?? opts.app.baseUrl;
+    this.allowedOrigin = new URL(opts.app.baseUrl).origin;
     this.dir = opts.lane
       ? path.join(opts.lane.parentDir, "lanes", `lane-${opts.lane.index}`)
       : path.join(appDir(opts.root, opts.app.slug), "discovery", id);
@@ -298,6 +311,75 @@ export class DiscoverySession {
     fs.mkdirSync(path.join(this.dir, "dom"), { recursive: true });
   }
 
+  /** Install browser-context navigation confinement for S6 lanes: aborts any out-of-origin document navigation (links, popups, AND HTTP 3xx redirects before they ever contact the off-origin host). */
+  private async installLaneOriginGuard(session: BrowserSession): Promise<void> {
+    if (!this.opts.lane) return;
+    await session.context.route("**/*", async (route) => {
+      const req = route.request();
+      if (!req.isNavigationRequest()) return route.continue();
+      const rawUrl = req.url();
+      if (rawUrl === "about:blank") return route.continue();
+      let sameOrigin = false;
+      try {
+        sameOrigin = new URL(rawUrl).origin === this.allowedOrigin;
+      } catch {
+        sameOrigin = false;
+      }
+      if (!sameOrigin) {
+        this.recordBlockedOrigin(rawUrl);
+        return route.abort("blockedbyclient");
+      }
+      // Inspect 3xx redirect Location headers before Chromium follows them off-origin.
+      try {
+        const resp = await route.fetch({ maxRedirects: 0 });
+        const status = resp.status();
+        const loc = resp.headers().location;
+        if (status >= 300 && status < 400 && loc) {
+          const target = new URL(loc, rawUrl);
+          if (target.origin !== this.allowedOrigin) {
+            this.recordBlockedOrigin(target.toString());
+            return route.abort("blockedbyclient");
+          }
+        }
+        return route.fulfill({ response: resp });
+      } catch {
+        return route.abort("failed");
+      }
+    });
+  }
+
+  private recordBlockedOrigin(rawUrl: string): void {
+    this.lastBlockedOrigin = rawUrl;
+    try {
+      this.append("audit.jsonl", {
+        action: "navigate",
+        url: rawUrl,
+        level: "blocked",
+        reason: `parallel lane navigation blocked: off-origin URL ${rawUrl} (allowed origin: ${this.allowedOrigin})`,
+      });
+    } catch {
+      // ignore audit write failure during route abort
+    }
+  }
+
+  /** Verify the committed page URL stays on the app's origin before observing or transmitting anything in a lane. */
+  private assertLaneOrigin(): void {
+    if (!this.opts.lane) return;
+    const current = this.page.url();
+    if (!current || current === "about:blank") return;
+    let origin = "";
+    try {
+      origin = new URL(current).origin;
+    } catch {
+      origin = "";
+    }
+    if (origin !== this.allowedOrigin) {
+      throw new BlockedActionError(
+        `BLOCKED by parallel lane origin confinement: page left ${this.allowedOrigin} for ${current}`,
+      );
+    }
+  }
+
   /** The cursor of discovery: it does not need to look human (that is for recordings), so it moves at once. */
   private newCursor(page: Page): Cursor {
     const c = new Cursor(page, createRng(Date.now() >>> 0), {
@@ -308,7 +390,8 @@ export class DiscoverySession {
     return c;
   }
 
-  static async open(opts: DiscoveryOptions): Promise<DiscoverySession> {
+  static async open(opts: DiscoveryOptions, signal?: AbortSignal): Promise<DiscoverySession> {
+    if (signal?.aborted) throw new Error("discovery open cancelled");
     let id = opts.lane ? opts.lane.parentSessionId : stamp((opts.now ?? (() => new Date()))());
     // Two sessions in the same second get distinct ids.
     if (!opts.lane) {
@@ -329,17 +412,36 @@ export class DiscoverySession {
       ...(opts.storageState ? { storageState: opts.storageState } : {}),
     };
     const session = await openSession(launch);
-    session.context.setDefaultTimeout(10_000);
-    session.context.setDefaultNavigationTimeout(30_000);
-    const ds = new DiscoverySession(opts, session, id, marker);
+    const abortClose = () => {
+      killMarker(marker);
+      void session.close().catch(() => undefined);
+    };
+    signal?.addEventListener("abort", abortClose, { once: true });
+    let ds: DiscoverySession | undefined;
     try {
+      if (signal?.aborted) throw new Error("discovery open cancelled");
+      session.context.setDefaultTimeout(10_000);
+      session.context.setDefaultNavigationTimeout(30_000);
+      ds = new DiscoverySession(opts, session, id, marker);
+      await ds.installLaneOriginGuard(session);
       await session.page.goto(ds.baseUrl, { waitUntil: "load" });
+      if (signal?.aborted) throw new Error("discovery open cancelled");
+      ds.assertLaneOrigin();
       await ds.settle();
+      if (signal?.aborted) throw new Error("discovery open cancelled");
+      ds.assertLaneOrigin();
       await ds.cursor.place(ds.cursor.pos);
       if (opts.headed) await session.page.bringToFront().catch(() => undefined);
     } catch (err) {
-      await session.close();
+      await session.close().catch(() => undefined);
+      if (ds?.lastBlockedOrigin) {
+        throw new BlockedActionError(
+          `BLOCKED by parallel lane origin confinement: initial navigation redirected off-origin to ${ds.lastBlockedOrigin}`,
+        );
+      }
       throw err;
+    } finally {
+      signal?.removeEventListener("abort", abortClose);
     }
     ds.watchPage();
     if (opts.browserLog) ds.stopSampler = startProcessSampler(ds.dir, () => ds.marker);
@@ -413,6 +515,8 @@ export class DiscoverySession {
         if (err instanceof CallStalledError) {
           this.callLog({ call, ms, ok: false, stalled: true, aborted: err.aborted });
           this.inFlight = undefined;
+          // Intentional cancellation of a parallel lane must close cleanly, never relaunch a replacement browser.
+          if (err.aborted && this.opts.lane) throw err;
           throw await this.recover(err);
         }
         this.callLog({ call, ms, ok: false, error: (err as Error).message.split("\n")[0] });
@@ -463,12 +567,14 @@ export class DiscoverySession {
       });
       session.context.setDefaultTimeout(10_000);
       session.context.setDefaultNavigationTimeout(30_000);
+      await this.installLaneOriginGuard(session);
       this.session = session;
       this.cursor = this.newCursor(session.page);
       this.watchPage();
       await session.page
         .goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 })
         .catch(() => undefined);
+      this.assertLaneOrigin();
       await this.settle();
       this.emit("discovery.recovered", {
         call: stalled.call,
@@ -549,13 +655,29 @@ export class DiscoverySession {
     });
   }
 
-  /** Merge records and verified targets captured by S6 parallel explorer lanes into this session's measured coverage. */
+  /** Allocate monotonically increasing lane indices so repeated fanouts never overwrite earlier lane evidence. */
+  allocateLaneIndices(count: number): { indices: number[]; fanoutSeq: number } {
+    const start = this.nextLaneIndex;
+    this.nextLaneIndex += count;
+    const fanoutSeq = ++this.fanoutSeq;
+    return {
+      indices: Array.from({ length: count }, (_, i) => start + i),
+      fanoutSeq,
+    };
+  }
+
+  /** Merge records, verified targets, and actual consumed budget from S6 parallel explorer lanes into this parent session. */
   ingestLaneResults(
     records: LogRecord[],
     seen: Iterable<string>,
     verified: Map<string, Target>,
     doneAreas: string[] = [],
+    spent?: { screens: number; actions: number },
   ): void {
+    if (spent) {
+      this.laneScreens += Math.max(0, Math.floor(spent.screens));
+      this.laneActions += Math.max(0, Math.floor(spent.actions));
+    }
     for (const k of seen) this.seen.add(k);
     for (const [k, t] of verified) this.verified.set(k, t);
     for (const rec of records) {
@@ -583,12 +705,29 @@ export class DiscoverySession {
     return { ...this.opts.budgets };
   }
 
-  /** Current usage counters (screens, actions, elapsed minutes). */
+  /** Absolute wall-clock deadline (epoch ms) for this session. */
+  deadlineAt(): number {
+    return this.opts.deadlineAt ?? this.startedAt + this.opts.budgets.discoveryMinutes * 60_000;
+  }
+
+  /** Chargeable usage counters (excludes free survey screens; includes merged lane usage). */
   usageCounts(): { screens: number; actions: number; elapsedMin: number } {
     return {
-      screens: this.screens,
-      actions: this.actions,
+      screens: this.screensUsed(),
+      actions: this.actionsUsed(),
       elapsedMin: (Date.now() - this.startedAt) / 60000,
+    };
+  }
+
+  /** Exact remaining chargeable budget and shared absolute deadline for S6 fanout slicing. */
+  remainingBudget(): { screens: number; actions: number; remainingMs: number; deadlineAt: number } {
+    const b = this.opts.budgets;
+    const dl = this.deadlineAt();
+    return {
+      screens: Math.max(0, b.discoveryScreens - this.screensUsed()),
+      actions: Math.max(0, b.discoveryActions - this.actionsUsed()),
+      remainingMs: Math.max(0, dl - Date.now()),
+      deadlineAt: dl,
     };
   }
 
@@ -690,7 +829,7 @@ export class DiscoverySession {
       now: Date.now(),
       budgetUsed: {
         screens: this.screensUsed() / b.discoveryScreens,
-        actions: this.actions / b.discoveryActions,
+        actions: this.actionsUsed() / b.discoveryActions,
         minutes: minutes / b.discoveryMinutes,
       },
       budgetMinutes: b.discoveryMinutes,
@@ -704,7 +843,15 @@ export class DiscoverySession {
   }
 
   private screensUsed(): number {
-    return this.screens - this.surveyed;
+    return Math.max(0, this.screens - this.surveyed) + this.laneScreens;
+  }
+
+  private actionsUsed(): number {
+    return this.actions + this.laneActions;
+  }
+
+  private timeExhausted(): boolean {
+    return Date.now() >= this.deadlineAt();
   }
 
   budget(): Budget {
@@ -712,22 +859,21 @@ export class DiscoverySession {
     const minutes = (Date.now() - this.startedAt) / 60000;
     return {
       screens: `${this.screensUsed()}/${b.discoveryScreens}`,
-      actions: `${this.actions}/${b.discoveryActions}`,
+      actions: `${this.actionsUsed()}/${b.discoveryActions}`,
       minutes: `${minutes.toFixed(1)}/${b.discoveryMinutes}`,
       exhausted:
         this.screensUsed() >= b.discoveryScreens ||
-        this.actions >= b.discoveryActions ||
-        minutes >= b.discoveryMinutes,
+        this.actionsUsed() >= b.discoveryActions ||
+        this.timeExhausted(),
     };
   }
 
   private requireBudget(kind: "screens" | "actions"): void {
     const b = this.opts.budgets;
-    const minutes = (Date.now() - this.startedAt) / 60000;
     const over =
       (kind === "screens" && this.screensUsed() >= b.discoveryScreens) ||
-      (kind === "actions" && this.actions >= b.discoveryActions) ||
-      minutes >= b.discoveryMinutes;
+      (kind === "actions" && this.actionsUsed() >= b.discoveryActions) ||
+      this.timeExhausted();
     if (over) {
       const bud = this.budget();
       throw new BudgetExhaustedError(
@@ -771,6 +917,7 @@ export class DiscoverySession {
     opts: { fullPage?: boolean; fullDigest?: boolean } = {},
   ): Promise<LookResult> {
     this.ensureOpen();
+    this.assertLaneOrigin();
     this.requireBudget("screens");
     this.screens++;
     const screen = `${this.id}/${this.screenPrefix}s${String(this.screens).padStart(3, "0")}`;
@@ -1127,7 +1274,7 @@ export class DiscoverySession {
         const target = needTarget();
         await this.waitForTarget(target);
         const info = await this.describe(target);
-        if (!info && p.action === "click" && "css" in target) {
+        if (!info && p.action === "click" && ("css" in target || this.opts.readOnly)) {
           throw new BlockedActionError(
             `BLOCKED by the safety net: could not inspect ${describeTarget(target)} before clicking. Use a {role, name} target so the action can be checked.`,
           );
@@ -1136,6 +1283,7 @@ export class DiscoverySession {
           target: describeTarget(target),
         });
         const { box } = await resolveBox(this.page, target, 3000);
+        this.lastBlockedOrigin = undefined;
         await this.cursor.moveTo(aimPoint(box, createRng(this.actions)), box.w);
         if (p.action === "click") await this.cursor.click();
         verifiedTarget = target;
@@ -1143,18 +1291,30 @@ export class DiscoverySession {
       }
       case "type": {
         if (!p.text) throw new Error("act type needs text");
-        if (p.target) {
-          await this.waitForTarget(p.target);
-          const { box } = await resolveBox(this.page, p.target, 3000);
-          await this.cursor.moveTo(aimPoint(box, createRng(this.actions)), box.w);
-          await this.cursor.click();
-          verifiedTarget = p.target;
+        // Inspect and authorize BEFORE any focus, click, clear, or typing so a read-only lane never mutates inputs.
+        if (p.target) await this.waitForTarget(p.target);
+        const info = await this.describe(p.target);
+        if (this.opts.readOnly) {
+          const isSearchInput =
+            Boolean(info) &&
+            (info?.role === "searchbox" ||
+              info?.inputType === "search" ||
+              Boolean(info?.searchForm));
+          if (!isSearchInput) {
+            const reason = !info
+              ? "could not inspect target input before typing in a read-only session"
+              : `typing into non-search input "${info.name || info.role}" is blocked in a read-only parallel lane`;
+            this.append("audit.jsonl", {
+              action: "type",
+              ...(p.target ? { target: describeTarget(p.target) } : {}),
+              name: info?.name ?? "",
+              role: info?.role ?? "",
+              level: "blocked",
+              reason,
+            });
+            throw new BlockedActionError(`BLOCKED by the safety net: ${reason}`);
+          }
         }
-        if (p.clear) {
-          await this.page.keyboard.press("ControlOrMeta+A");
-          await this.page.keyboard.press("Backspace");
-        }
-        const info = await this.describe();
         const ctx: ActionContext = {
           action: "type",
           submit: !!p.submit,
@@ -1169,18 +1329,51 @@ export class DiscoverySession {
               }
             : {}),
         };
-        // Gate before typing so a blocked submit never leaves half-typed text behind.
         verdict = this.gate(ctx, {
           text: p.text,
           ...(p.target ? { target: describeTarget(p.target) } : {}),
         });
+        if (p.target) {
+          const { box } = await resolveBox(this.page, p.target, 3000);
+          await this.cursor.moveTo(aimPoint(box, createRng(this.actions)), box.w);
+          await this.cursor.click();
+          verifiedTarget = p.target;
+        }
+        if (p.clear) {
+          await this.page.keyboard.press("ControlOrMeta+A");
+          await this.page.keyboard.press("Backspace");
+        }
         await this.page.keyboard.type(p.text, { delay: 30 });
         if (p.submit) await this.page.keyboard.press("Enter");
         break;
       }
       case "press": {
         if (!p.key) throw new Error("act press needs a key");
+        const READ_ONLY_KEYS = new Set([
+          "Escape",
+          "ArrowDown",
+          "ArrowUp",
+          "ArrowLeft",
+          "ArrowRight",
+          "PageDown",
+          "PageUp",
+          "Home",
+          "End",
+          "Tab",
+        ]);
         const info = await this.describe();
+        if (this.opts.readOnly && !READ_ONLY_KEYS.has(p.key)) {
+          const reason = `pressing "${p.key}" is blocked in a read-only parallel lane (only non-mutating navigation keys are allowed)`;
+          this.append("audit.jsonl", {
+            action: "press",
+            key: p.key,
+            name: info?.name ?? "",
+            role: info?.role ?? "",
+            level: "blocked",
+            reason,
+          });
+          throw new BlockedActionError(`BLOCKED by the safety net: ${reason}`);
+        }
         verdict = this.gate(
           {
             action: "press",
@@ -1251,10 +1444,23 @@ export class DiscoverySession {
       case "goto": {
         if (!p.url) throw new Error("act goto needs a url (absolute or relative to the app)");
         const url = new URL(p.url, this.baseUrl);
-        const origin = new URL(this.baseUrl).origin;
-        const sameOrigin = url.origin === origin || this.policy.allowOrigins.includes(url.origin);
+        const sameOrigin = this.opts.lane
+          ? url.origin === this.allowedOrigin
+          : url.origin === this.allowedOrigin || this.policy.allowOrigins.includes(url.origin);
         verdict = this.gate({ action: "goto", sameOrigin }, { url: url.toString() });
-        await this.page.goto(url.toString(), { waitUntil: "load" });
+        this.lastBlockedOrigin = undefined;
+        try {
+          await this.page.goto(url.toString(), { waitUntil: "load" });
+        } catch (err) {
+          if (this.lastBlockedOrigin) {
+            const blocked = this.lastBlockedOrigin;
+            this.lastBlockedOrigin = undefined;
+            throw new BlockedActionError(
+              `BLOCKED by parallel lane origin confinement: navigation redirected off-origin to ${blocked}`,
+            );
+          }
+          throw err;
+        }
         break;
       }
       case "back": {
@@ -1275,6 +1481,14 @@ export class DiscoverySession {
     }
 
     await this.settle();
+    if (this.lastBlockedOrigin) {
+      const blocked = this.lastBlockedOrigin;
+      this.lastBlockedOrigin = undefined;
+      throw new BlockedActionError(
+        `BLOCKED by parallel lane origin confinement: navigation to ${blocked} was aborted`,
+      );
+    }
+    this.assertLaneOrigin();
     const url = this.page.url();
     if (verifiedTarget) {
       const key = targetKey(verifiedTarget) ?? JSON.stringify(verifiedTarget);
@@ -1328,10 +1542,16 @@ export class DiscoverySession {
     if (this.beatTimer) clearTimeout(this.beatTimer);
     this.unsubscribeBus?.();
     this.stopSampler?.();
-    this.writeSitemap();
-    // keepOpen: a window you asked to see stays open (it is closed when pi shuts down, or with `closeKept`); everything else closes, a frozen one by force
-    if (this.opts.keepOpen && this.opts.headed) this.kept = this.session;
-    else await this.session.close();
+    let artifactErr: unknown;
+    try {
+      this.writeSitemap();
+    } catch (err) {
+      artifactErr = err;
+    } finally {
+      // keepOpen: a window you asked to see stays open (it is closed when pi shuts down, or with `closeKept`); everything else closes reliably even if artifact writes fail
+      if (this.opts.keepOpen && this.opts.headed) this.kept = this.session;
+      else await this.session.close().catch(() => undefined);
+    }
     if (!this.opts.lane) {
       const bud = this.budget();
       const prior = readSessionRecord(appDir(this.opts.root, this.appSlug), this.id);
@@ -1342,21 +1562,22 @@ export class DiscoverySession {
         ...(this.opts.request ? { request: this.opts.request } : {}),
         closedAt: new Date().toISOString(),
         usage: {
-          screens: this.screens,
-          actions: this.actions,
+          screens: this.screensUsed(),
+          actions: this.actionsUsed(),
           minutes: +((Date.now() - this.startedAt) / 60000).toFixed(1),
         },
         exhausted: bud.exhausted,
       });
       this.emit("discovery.closed", {
         session: this.id,
-        screens: this.screens,
-        actions: this.actions,
+        screens: this.screensUsed(),
+        actions: this.actionsUsed(),
         durationMs: Math.max(0, Date.now() - this.startedAt),
         budget: this.budget(),
-        message: `discovery ${this.id} closed · ${this.screens} screen(s), ${this.actions} action(s)`,
+        message: `discovery ${this.id} closed · ${this.screensUsed()} screen(s), ${this.actionsUsed()} action(s)`,
       });
     }
+    if (artifactErr) throw artifactErr;
   }
 
   get isClosed(): boolean {

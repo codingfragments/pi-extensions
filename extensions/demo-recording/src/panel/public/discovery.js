@@ -258,7 +258,7 @@ function Evidence({ id, onOpen }) {
     html`<a class="ds-chip ds-evidence" href=${href} target="_blank" rel="noopener noreferrer" title=${title} data-evidence=${id}>${label}</a>`;
   if (/^f-\d+$/.test(id))
     return html`<button class="ds-chip ds-evidence" type="button" data-evidence=${id} title="Look at this finding" onClick=${() => onOpen({ kind: "finding", id })}>${id}</button>`;
-  if (/^[\w-]+\/s\d+$/.test(id))
+  if (/^[\w-]+\/(?:l\d+-)?s\d+$/.test(id))
     return html`<button class="ds-chip ds-evidence" type="button" data-evidence=${id} title="Look at this screen" onClick=${() => onOpen({ kind: "screen", id })}>${id}</button>`;
   if (id.startsWith("file:"))
     return link(media("project", id.slice(5)), id.slice(5), "open the source file");

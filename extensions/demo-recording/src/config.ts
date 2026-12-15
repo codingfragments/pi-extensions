@@ -325,7 +325,10 @@ function applyFile(cfg: DemoRecConfig, raw: Record<string, unknown>, home: strin
       throw new Error('demo-recording config: "voiceName" must be a string');
     cfg.voiceName = raw.voiceName;
   }
-  if (raw.roles !== undefined) cfg.roles = parseRoles(raw.roles);
+  if (raw.roles !== undefined) {
+    const parsed = parseRoles(raw.roles);
+    cfg.roles = { ...cfg.roles, ...parsed };
+  }
   const imp = raw.improvise as Record<string, unknown> | undefined;
   if (imp !== undefined) {
     if (imp.models !== undefined) {

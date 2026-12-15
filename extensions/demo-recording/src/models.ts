@@ -120,12 +120,18 @@ export function visionRoleModelStatus(
   });
 }
 
-/** Candidate vision model specs for S6 parallel discovery lanes: roles.researcher.model → active session model. */
+/** Candidate vision model specs for S6 parallel discovery lanes: roles.researcher.model → active session model fallback. */
 export function resolveLaneModelSpecs(
   researcherModels: string[] | undefined,
   sessionModel: ModelInfo | undefined,
 ): string[] {
-  if (researcherModels?.length) return [...researcherModels];
-  if (sessionModel) return [`${sessionModel.provider}/${sessionModel.id}`];
-  return [];
+  const out: string[] = [];
+  for (const s of researcherModels ?? []) {
+    if (s && !out.includes(s)) out.push(s);
+  }
+  if (sessionModel) {
+    const sm = `${sessionModel.provider}/${sessionModel.id}`;
+    if (!out.includes(sm)) out.push(sm);
+  }
+  return out;
 }

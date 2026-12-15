@@ -357,6 +357,7 @@ deterministic step, no model).
 | (pi's session model) | Director and every role it plays | whatever you picked in pi | a vision model with ≥ 200k context is recommended |
 | `improvise.models` | **Operator** | `anthropic/claude-haiku-4-5`, `openai/gpt-5.4-mini` | an ordered chain; env `DEMO_REC_IMPROVISE_MODELS` |
 | `roles.annotationDesigner.model` | **Annotation designer** | *unset* (the agent turn on the session model) | one `provider/id` or an ordered list; env `DEMO_REC_ANNOTATION_MODEL` |
+| `roles.researcher.model` | **Researcher** (S6 parallel lanes) | *unset* (falls back to the active vision session model) | vision-capable `provider/id` or ordered chain for `discovery.lanes > 1`; env `DEMO_REC_RESEARCHER_MODEL` |
 | `align.model` | word timings (Whisper) | `base.en` | local, not an LLM |
 | `ttsChain`, `voiceName`, `tts.*` | the voice | ElevenLabs → OpenAI → Kokoro | one engine per video |
 
@@ -368,7 +369,7 @@ can run separately; the config explains the others:
 | Role | Why not |
 |---|---|
 | Director | it *is* the session model; pick it in pi |
-| Researcher, Storyboard writer, Brand designer | multi-step work that needs the browser, the conversation, or the discovery context: the Director plays them |
+| Storyboard writer, Brand designer | multi-step work that needs the conversation or full discovery context: the Director plays them (serial Researcher discovery is also played by the Director; only opt-in S6 parallel lanes use `roles.researcher.model`) |
 | Voice writer | not separable yet: the direction loop needs the Director's context |
 | Operator | its model is `improvise.models` (no second key to keep in sync) |
 | Cutter, QA reviewer | engine roles: deterministic, no model |
@@ -387,7 +388,7 @@ under "Operator" and the designer's under "Annotation designer".
 
 ## 8. The separate Annotation designer run
 
-The one role that can run as its own model call. It exists for cost and
+The Annotation designer can run as its own single-shot model call (alongside the opt-in S6 parallel Researcher lanes). It exists for cost and
 speed: the designer's work is *"a compact pack in, a list of suggestions
 out"*, which does not need the session model's context or its tool loop.
 

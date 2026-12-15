@@ -372,8 +372,8 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
           return result(`${progressLine(rt) ?? "plan updated"}${price}`);
         }
         case "fanout": {
-          const d = requireSession(rt);
           const p = rt.requireProject();
+          const d = requireSession(rt, p);
           const cfg = rt.getConfig();
           const requested = params.lanes ?? [];
           if (requested.length < 2 || requested.length > 6) {
@@ -412,6 +412,9 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
               "no model available for parallel discovery lanes — set roles.researcher.model or select a vision session model in pi",
             );
           }
+          if (signal?.aborted) {
+            throw new Error("parallel discovery fanout cancelled before starting");
+          }
           const briefFile = path.join(p.dir, "brief.md");
           const briefText = fs.existsSync(briefFile) ? fs.readFileSync(briefFile, "utf8") : "";
           const briefSummary = briefText
@@ -423,10 +426,11 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
             ...(l.startUrl ? { startUrl: l.startUrl } : {}),
             ...(l.routes?.length ? { routes: l.routes } : {}),
           }));
-          // Run-and-tell (P1a): announced via discovery.lanes-announced inside runDiscoveryFanout
-          const job = rt.jobs.start<FanoutResult>("lanes", p.slug, (jobSignal) => {
-            const onAbort = () => job.controller.abort();
-            signal?.addEventListener("abort", onAbort, { once: true });
+          let partialOutcome: FanoutResult | undefined;
+          const job = rt.jobs.start<FanoutResult>("lanes", p.slug, (jobSignal, runningJob) => {
+            const onAbort = () => runningJob.controller.abort();
+            if (signal?.aborted) runningJob.controller.abort();
+            else signal?.addEventListener("abort", onAbort, { once: true });
             return runDiscoveryFanout({
               parentSession: d,
               root: cfg.root,
@@ -437,6 +441,7 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
               briefSummary,
               lanes: laneSpecs,
               access,
+              registry: rt.registry,
               modelSpecs,
               bus: rt.bus,
               callTimeoutSec: cfg.discovery.callTimeoutSec,
@@ -444,21 +449,40 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
               browserMemoryMb: cfg.discovery.browserMemoryMb,
               settleMaxMs: cfg.discovery.settleMaxMs,
               signal: jobSignal,
-            }).finally(() => {
-              signal?.removeEventListener("abort", onAbort);
-            });
+            })
+              .then((res) => {
+                partialOutcome = res;
+                if (res.status === "failed") {
+                  throw new Error(
+                    `all ${res.laneCount} parallel discovery lanes failed (${res.lanes.map((l) => `${l.lane}: ${l.error ?? l.summary}`).join("; ")})`,
+                  );
+                }
+                if (res.cancelled) {
+                  throw new Error("parallel discovery fanout cancelled");
+                }
+                return res;
+              })
+              .finally(() => {
+                signal?.removeEventListener("abort", onAbort);
+              });
           });
           await job.done;
-          if (!job.result) {
+          const res = job.result ?? partialOutcome;
+          if (!res) {
             throw new Error(job.error ?? "parallel discovery fanout failed");
           }
-          return result(formatFanoutReport(job.result), {
-            laneCount: job.result.laneCount,
-            model: job.result.model,
-            findings: job.result.mergedFindings.length,
-            dedupedCount: job.result.dedupedCount,
-            cancelled: job.result.cancelled,
-            wallMs: job.result.wallMs,
+          if (res.status === "failed") {
+            throw new Error(job.error ?? formatFanoutReport(res));
+          }
+          return result(formatFanoutReport(res), {
+            laneCount: res.laneCount,
+            model: res.model,
+            status: res.status,
+            failedLanes: res.failedLanes,
+            findings: res.mergedFindings.length,
+            dedupedCount: res.dedupedCount,
+            cancelled: res.cancelled,
+            wallMs: res.wallMs,
           });
         }
         default: {
@@ -481,9 +505,18 @@ function progressLine(rt: Runtime): string | undefined {
   return d && !d.isClosed ? formatDiscoveryProgress(d.progress()) : undefined;
 }
 
-function requireSession(rt: Runtime): DiscoverySession {
+function requireSession(
+  rt: Runtime,
+  active?: { slug: string; app: { slug: string } },
+): DiscoverySession {
   const d = rt.discovery;
   if (!d || d.isClosed)
     throw new Error("no discovery session — call demo_rec_browser with action open first");
+  const proj = active ?? rt.activeProject();
+  if (proj && (d.appSlug !== proj.app.slug || (d.projectSlug && d.projectSlug !== proj.slug))) {
+    throw new Error(
+      `open discovery session ${d.id} belongs to project "${d.projectSlug ?? d.appSlug}", not active project "${proj.slug}" — close it (action="close") and open a fresh session for "${proj.slug}"`,
+    );
+  }
   return d;
 }

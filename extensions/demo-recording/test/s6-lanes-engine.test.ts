@@ -89,12 +89,18 @@ async function startMultiFlowApps(): Promise<FixtureHandle> {
       res.end();
       return;
     }
+    if (u.pathname === "/billing-redirect") {
+      res.writeHead(302, { location: "/undeclared-login" });
+      res.end();
+      return;
+    }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     if (u.pathname === "/analytics") {
       res.end(`<!doctype html><html><head><title>Analytics</title></head><body>
         <h1>Analytics Overview</h1>
         <form role="search">
           <input type="search" aria-label="Filter endpoints" placeholder="Search endpoints" oninput="document.getElementById('search-out').textContent=this.value" />
+          <input type="number" aria-label="Max rows" value="10" oninput="fetch('/api/mutate',{method:'POST'})" />
           <input type="checkbox" aria-label="Include archived" onchange="fetch('/api/mutate',{method:'POST'})" />
         </form>
         <div id="search-out"></div>
@@ -252,8 +258,10 @@ test(
       const access = scriptedAccess(
         {
           Analytics: [
-            // Mixed search-form checkbox MUST be blocked even though it sits inside <form role="search">
+            // Mixed search-form controls: typing into checkbox/number AND directly clicking checkbox MUST all be blocked
             '{"op":"act","step":"type","target":{"role":"checkbox","name":"Include archived"},"text":"x"}',
+            '{"op":"act","step":"click","target":{"role":"checkbox","name":"Include archived"}}',
+            '{"op":"act","step":"type","target":{"role":"spinbutton","name":"Max rows"},"text":"99"}',
             // Typing into a real searchbox IS allowed in read-only mode
             '{"op":"act","step":"type","target":{"role":"searchbox","name":"Filter endpoints"},"text":"orders"}',
             '{"op":"act","step":"click","target":{"role":"button","name":"Show SQL breakdown"}}',
@@ -457,7 +465,8 @@ test(
         bus,
         project: proj.slug,
       });
-      // Billing is FIRST (current()) and declares /billing, while its lane only sees an UNMATCHED route (/undeclared-login)
+      // Billing is FIRST (current()) and declares /billing, while its lane hits a SAME-ORIGIN 302
+      // redirect from /billing-redirect -> /undeclared-login: page.url() must update so Billing earns 0 looks!
       parent.setPlan(["Billing", "Team"], { Billing: ["/billing"], Team: ["/team"] });
 
       await runDiscoveryFanout({
@@ -468,7 +477,11 @@ test(
         app: proj.app,
         viewport: { width: 1280, height: 800 },
         lanes: [
-          { area: "Billing", goal: "Wrongly opens unmatched page", startUrl: "/undeclared-login" },
+          {
+            area: "Billing",
+            goal: "Hits same-origin redirect to unmatched page",
+            startUrl: "/billing-redirect",
+          },
           { area: "Team", goal: "Check team", startUrl: "/team" },
         ],
         access: scriptedAccess({

@@ -338,7 +338,7 @@ export class DiscoverySession {
       }
       // Walk every 3xx redirect hop manually (Playwright does not re-run route handlers for subsequent hops).
       try {
-        let firstResp = await route.fetch({ maxRedirects: 0 });
+        const firstResp = await route.fetch({ maxRedirects: 0 });
         let curUrl = rawUrl;
         let curResp = firstResp;
         let hops = 0;
@@ -358,8 +358,11 @@ export class DiscoverySession {
           curUrl = next.toString();
           curResp = await route.fetch({ url: curUrl, method: "GET", maxRedirects: 0 });
         }
-        // Fulfill with the final verified same-origin response (never handing an unvalidated redirect back to Chromium).
-        if (hops > 0) firstResp = curResp;
+        // If the chain redirected across same-origin URLs, issue a single 302 to the verified final
+        // same-origin URL so Chromium updates `page.url()` accurately for measured route coverage.
+        if (hops > 0 && curUrl !== rawUrl) {
+          return route.fulfill({ status: 302, headers: { location: curUrl } });
+        }
         return route.fulfill({ response: firstResp });
       } catch {
         return route.abort("failed");
@@ -411,6 +414,9 @@ export class DiscoverySession {
 
   static async open(opts: DiscoveryOptions, signal?: AbortSignal): Promise<DiscoverySession> {
     if (signal?.aborted) throw new Error("discovery open cancelled");
+    if (opts.deadlineAt !== undefined && Date.now() >= opts.deadlineAt) {
+      throw new BudgetExhaustedError("lane time budget exhausted before launch");
+    }
     let id = opts.lane ? opts.lane.parentSessionId : stamp((opts.now ?? (() => new Date()))());
     // Two sessions in the same second get distinct ids.
     if (!opts.lane) {
@@ -440,12 +446,17 @@ export class DiscoverySession {
     let ds: DiscoverySession | undefined;
     try {
       if (signal?.aborted) throw new Error("discovery open cancelled");
-      session.context.setDefaultTimeout(10_000);
-      session.context.setDefaultNavigationTimeout(30_000);
+      const openRemaining = opts.deadlineAt !== undefined ? opts.deadlineAt - Date.now() : 30_000;
+      if (opts.deadlineAt !== undefined && openRemaining <= 0) {
+        throw new BudgetExhaustedError("lane time budget exhausted during open");
+      }
+      const navTimeout = Math.max(1, Math.min(30_000, openRemaining));
+      session.context.setDefaultTimeout(Math.min(10_000, navTimeout));
+      session.context.setDefaultNavigationTimeout(navTimeout);
       const created = new DiscoverySession(opts, session, id, marker);
       ds = created;
       await created.installLaneOriginGuard(session);
-      await session.page.goto(created.baseUrl, { waitUntil: "load" });
+      await session.page.goto(created.baseUrl, { waitUntil: "load", timeout: navTimeout });
       if (signal?.aborted) throw new Error("discovery open cancelled");
       created.assertLaneOrigin();
       await created.settle();
@@ -533,6 +544,9 @@ export class DiscoverySession {
           "cannot run serial discovery browser calls while parallel discovery lanes are active",
         );
       }
+      if (this.opts.deadlineAt !== undefined && Date.now() >= this.opts.deadlineAt) {
+        throw new BudgetExhaustedError("lane time budget exhausted");
+      }
       const startedAt = Date.now();
       this.inFlight = { call, startedAt, deadlineMs };
       try {
@@ -544,7 +558,10 @@ export class DiscoverySession {
         if (err instanceof CallStalledError) {
           this.callLog({ call, ms, ok: false, stalled: true, aborted: err.aborted });
           this.inFlight = undefined;
-          // Intentional cancellation of a parallel lane must close cleanly, never relaunch a replacement browser.
+          // Intentional cancellation or deadline expiry of a parallel lane terminates cleanly, never relaunching a browser.
+          if (this.opts.deadlineAt !== undefined && Date.now() >= this.opts.deadlineAt) {
+            throw new BudgetExhaustedError("lane time budget exhausted");
+          }
           if (err.aborted && this.opts.lane) throw err;
           throw await this.recover(err);
         }
@@ -954,8 +971,9 @@ export class DiscoverySession {
 
   private deadlineMs(act?: { action: string; ms?: number; text?: string }): number {
     const base = deadlineFor((this.opts.callTimeoutSec ?? 25) * 1000, act);
-    if (!this.opts.deadlineAt) return base;
-    const rem = Math.max(1000, this.opts.deadlineAt - Date.now());
+    if (this.opts.deadlineAt === undefined) return base;
+    const rem = this.opts.deadlineAt - Date.now();
+    if (rem <= 0) return 1;
     return base > 0 ? Math.min(base, rem) : rem;
   }
 
@@ -1325,6 +1343,38 @@ export class DiscoverySession {
             `BLOCKED by the safety net: could not inspect ${describeTarget(target)} before clicking. Use a {role, name} target so the action can be checked.`,
           );
         }
+        if (this.opts.readOnly && p.action === "click" && info) {
+          const MUTABLE_CLICK_ROLES = new Set([
+            "checkbox",
+            "radio",
+            "switch",
+            "combobox",
+            "listbox",
+            "slider",
+            "spinbutton",
+          ]);
+          const MUTABLE_CLICK_TYPES = new Set([
+            "checkbox",
+            "radio",
+            "file",
+            "range",
+            "color",
+            "submit",
+            "reset",
+          ]);
+          if (MUTABLE_CLICK_ROLES.has(info.role) || MUTABLE_CLICK_TYPES.has(info.inputType)) {
+            const reason = `clicking mutable control "${info.name || info.role}" (role=${info.role}, type=${info.inputType || "none"}) is blocked in a read-only parallel lane`;
+            this.append("audit.jsonl", {
+              action: "click",
+              target: describeTarget(target),
+              name: info.name,
+              role: info.role,
+              level: "blocked",
+              reason,
+            });
+            throw new BlockedActionError(`BLOCKED by the safety net: ${reason}`);
+          }
+        }
         verdict = this.gate(this.contextFor(p.action, target, info), {
           target: describeTarget(target),
         });
@@ -1337,29 +1387,18 @@ export class DiscoverySession {
       }
       case "type": {
         if (!p.text) throw new Error("act type needs text");
+        // Positive allowlist for read-only search inputs: only plain text/search inputs (never number/date/checkbox/button).
+        const ALLOWED_SEARCH_TYPES = new Set(["", "search", "text"]);
+        const isEditableSearchInfo = (el: ElementInfo | null): boolean =>
+          Boolean(el) &&
+          ALLOWED_SEARCH_TYPES.has(el?.inputType ?? "") &&
+          (el?.role === "searchbox" ||
+            (el?.role === "textbox" && (el?.inputType === "search" || Boolean(el?.searchForm))));
         // Inspect and authorize BEFORE any focus, click, clear, or typing so a read-only lane never mutates inputs.
         if (p.target) await this.waitForTarget(p.target);
         const info = await this.describe(p.target);
         if (this.opts.readOnly) {
-          // Require an ACTUAL editable search input (never a button/checkbox/select that happens to live inside a search form).
-          const NON_TEXT_TYPES = new Set([
-            "button",
-            "submit",
-            "reset",
-            "checkbox",
-            "radio",
-            "file",
-            "range",
-            "color",
-            "hidden",
-          ]);
-          const isEditableSearchTarget =
-            Boolean(info) &&
-            !NON_TEXT_TYPES.has(info?.inputType ?? "") &&
-            (info?.role === "searchbox" ||
-              (info?.role === "textbox" &&
-                (info?.inputType === "search" || Boolean(info?.searchForm))));
-          if (!isEditableSearchTarget) {
+          if (!isEditableSearchInfo(info)) {
             const reason = !info
               ? "could not inspect target input before typing in a read-only session"
               : `typing into non-search target "${info.name || info.role}" (role=${info.role}, type=${info.inputType || "none"}) is blocked in a read-only parallel lane`;
@@ -1405,9 +1444,9 @@ export class DiscoverySession {
         }
         if (this.opts.readOnly) {
           const focused = await this.describe();
-          if (!focused || (focused.role !== "searchbox" && focused.role !== "textbox")) {
+          if (!isEditableSearchInfo(focused)) {
             throw new BlockedActionError(
-              `BLOCKED by the safety net: focus did not land on an editable search input before typing (focused role=${focused?.role ?? "none"})`,
+              `BLOCKED by the safety net: focus did not land on an authorized search input before typing (focused role=${focused?.role ?? "none"}, type=${focused?.inputType || "none"})`,
             );
           }
         }

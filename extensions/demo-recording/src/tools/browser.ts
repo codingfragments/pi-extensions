@@ -50,7 +50,7 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
       "act with steps: [...] runs up to 8 actions in ONE call (a route walk: goto, scroll, click …) and returns one look of where it ends: use it instead of one call per step. " +
       "Every browser call has a deadline: a browser that does not answer is restarted on the same page and you are told. A list that loads more on scroll extends once, then scrolls stay inside what is loaded. " +
       'plan: right after the first look, declare the areas you will explore (areas: [...], with routes: {area: ["/path"]} so looks and actions are counted for the right area); progress is MEASURED from what you saw, so marking an area done (done: name) does not move it by itself. An area you will not explore is left out on purpose with drop + why. The storyboard is refused while a declared area was never seen or dropped. ' +
-      "fanout: (opt-in S6 parallel discovery, when discovery.lanes > 1) after open + plan + survey, run 2–6 independent read-only explorer lanes concurrently (each with its own browser sharing the app login, per-lane budget slice, and vision model), then merge screens, targets, measured coverage, and deduplicated findings back into this session. State-changing flows stay in the serial phase. " +
+      "fanout: (opt-in S6 parallel discovery; effective limit is the Start Discovery request's Lanes choice when present, otherwise Config discovery.lanes; must be > 1) after open + plan + survey, run 2–6 independent read-only explorer lanes concurrently (each with its own browser sharing the app login, per-lane budget slice, and vision model), then merge screens, targets, measured coverage, and deduplicated findings back into this session. State-changing flows stay in the serial phase. " +
       "close: end the session. Budgets for screens/actions/minutes are enforced.",
     parameters: Type.Object({
       action: StringEnum(["open", "look", "act", "survey", "plan", "fanout", "close"] as const),
@@ -207,6 +207,7 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
             browserMemoryMb: cfg.discovery.browserMemoryMb,
             settleMaxMs: cfg.discovery.settleMaxMs,
             ...(asked ? { request: asked.id } : {}),
+            ...(asked?.lanes !== undefined ? { requestLanes: asked.lanes } : {}),
             bus: rt.bus,
             project: p.slug,
             // the Start window's switch shows the window in front and keeps it open afterwards; the Director's own `headed` only shows it
@@ -381,14 +382,20 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
               `fanout requires 2 to 6 lanes (got ${requested.length}); for a single area use serial look/act`,
             );
           }
-          if (cfg.discovery.lanes <= 1) {
+          const reqLanes = d.requestedLanes();
+          const maxLanes = reqLanes ?? cfg.discovery.lanes;
+          if (maxLanes <= 1) {
             throw new Error(
-              `parallel discovery lanes are opt-in (discovery.lanes is ${cfg.discovery.lanes}). Set discovery.lanes (2..6) in Config or continue serially with look/act.`,
+              reqLanes !== undefined
+                ? "parallel discovery lanes are disabled for this run (Start discovery selected 1 · serial). Start a new discovery request with 2+ lanes or continue serially with look/act."
+                : `parallel discovery lanes are opt-in (discovery.lanes is ${cfg.discovery.lanes}). Set discovery.lanes (2..6) in Config, pick 2+ lanes in Start discovery, or continue serially with look/act.`,
             );
           }
-          if (requested.length > cfg.discovery.lanes) {
+          if (requested.length > maxLanes) {
             throw new Error(
-              `requested ${requested.length} lanes, but discovery.lanes is capped at ${cfg.discovery.lanes} — pass at most ${cfg.discovery.lanes} lanes or raise discovery.lanes in Config`,
+              reqLanes !== undefined
+                ? `requested ${requested.length} lanes, but this run's Start discovery request is capped at ${maxLanes} — pass at most ${maxLanes} lanes or start a new request with more lanes`
+                : `requested ${requested.length} lanes, but discovery.lanes is capped at ${maxLanes} — pass at most ${maxLanes} lanes or raise discovery.lanes in Config`,
             );
           }
           const access = rt.modelAccess;

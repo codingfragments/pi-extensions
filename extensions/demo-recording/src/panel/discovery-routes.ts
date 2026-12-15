@@ -33,6 +33,17 @@ import { recordInput } from "../workdir/inputs.ts";
 import { appDir } from "../workdir/layout.ts";
 import type { GetRoute, PostRoute } from "./server.ts";
 
+/** Read persisted S6 parallel lane summary for a session (survives panel reloads). */
+function readSessionLanes(appPath: string, sessionId: string): unknown {
+  const mergeFile = path.join(appPath, "discovery", sessionId, "lanes", "merge.json");
+  if (!fs.existsSync(mergeFile)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(mergeFile, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 export function discoveryRoutes(rt: Runtime): {
   get: Record<string, GetRoute>;
   post: Record<string, PostRoute>;
@@ -84,6 +95,8 @@ export function discoveryRoutes(rt: Runtime): {
           pending: pendingRequest(p.dir) ?? null,
           requests: readRequests(p.dir).slice(-5),
           defaults: standard,
+          defaultLanes: cfg.discovery.lanes,
+          lanes: last ? readSessionLanes(app, last.id) : null,
           briefDraft: (() => {
             try {
               return /_TODO_/.test(fs.readFileSync(path.join(p.dir, "brief.md"), "utf8"));
@@ -124,6 +137,7 @@ export function discoveryRoutes(rt: Runtime): {
           preset: body.preset,
           base: typeof body.base === "string" ? body.base : undefined,
           headed: body.headed === true,
+          ...(body.lanes !== undefined ? { lanes: body.lanes } : {}),
           by: "panel",
         });
         return { request: req };

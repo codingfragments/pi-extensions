@@ -157,14 +157,16 @@ a login page and there is no saved login, say so and ask them to log in the same
    - **A scouting run** (the Project page's first-look preset) is the survey plus a
      few deep looks: write the storyboard proposal from that. The user enhances
      it later if they want more.
-   - **Parallel discovery lanes (S6, opt-in `discovery.lanes > 1`):** once the
-     serial opening (`open` → `look` → `plan` → `survey`) identifies 2+ independent
-     read-only areas, call `demo_rec_browser` with `action: "fanout"` and
-     `lanes: [{ area, goal, startUrl, routes }]` (up to `discovery.lanes`). Each
-     lane runs in its own read-only browser sharing the app login, and the engine
-     merges all lane screens, measured coverage, and deduplicated findings back
-     into the session. Any flow that mutates state (cart, settings, form submit)
-     stays in your serial phase after fanout returns.
+   - **Parallel discovery lanes (S6, opt-in via Config `discovery.lanes > 1` or
+     the Start Discovery dialog's Lanes picker):** once the serial opening
+     (`open` → `look` → `plan` → `survey`) identifies 2+ independent read-only
+     areas, call `demo_rec_browser` with `action: "fanout"` and
+     `lanes: [{ area, goal, startUrl, routes }]` (up to the effective session
+     lane limit). Each lane runs in its own read-only browser sharing the app
+     login, and the engine merges all lane screens, measured coverage, and
+     deduplicated findings back into the session. Any flow that mutates state
+     (cart, settings, form submit) stays in your serial phase after fanout
+     returns. If the user picked `1 · Serial` for the run, stay serial.
 5. **Make the app do something.** Static dashboards make weak demos. Run real
    searches, open details, ask the assistant a question, and read what comes
    back. Note what each result MEANS for the viewer (what problem it solves,

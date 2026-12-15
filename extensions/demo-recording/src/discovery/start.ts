@@ -32,6 +32,8 @@ export interface StartRequest {
   base?: string;
   /** Show the browser window in front and keep it open afterwards. */
   headed?: boolean;
+  /** Per-run parallel discovery lane count override (1 = serial, 2..6 = parallel). */
+  lanes?: unknown;
   /** Where the request came from: the panel, or the chat (a typed answer). */
   by?: "panel" | "chat";
 }
@@ -63,13 +65,14 @@ export function requestDiscovery(rt: Runtime, body: StartRequest): DiscoveryRequ
     preset: body.preset,
     ...(base ? { base } : {}),
     ...(body.headed ? { headed: true } : {}),
+    ...(body.lanes !== undefined ? { lanes: body.lanes } : {}),
   });
   const by = body.by ?? "panel";
   recordInput(p.dir, {
     stage: "discovery",
     source: by,
     kind: "direction",
-    text: `${body.mode === "enhance" ? "enhance discovery" : "start discovery"} (${budget.discoveryScreens} screens, ${budget.discoveryActions} actions, ${budget.discoveryMinutes} min${req.preset === "custom" ? "" : `, ${req.preset}`})${req.notes ? `: ${req.notes}` : ""}${req.areas.length ? ` · areas: ${req.areas.join("; ")}` : ""}`,
+    text: `${body.mode === "enhance" ? "enhance discovery" : "start discovery"} (${budget.discoveryScreens} screens, ${budget.discoveryActions} actions, ${budget.discoveryMinutes} min${req.preset === "custom" ? "" : `, ${req.preset}`}${req.lanes && req.lanes > 1 ? `, ${req.lanes} lanes` : ""})${req.notes ? `: ${req.notes}` : ""}${req.areas.length ? ` · areas: ${req.areas.join("; ")}` : ""}`,
   });
   rt.bus.publish(
     "discovery.requested",

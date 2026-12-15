@@ -272,6 +272,25 @@ test("S6 finding deduplication: merges cross-lane duplicates, keeps conflicting 
         screen: "20261215-120000/l2-s003",
       },
     },
+    // Conflicting signed numbers ("+14%" vs "-14%") MUST NOT collapse
+    {
+      lane: "lane-1",
+      area: "Analytics",
+      finding: {
+        kind: "value",
+        text: "Revenue change +14% month over month",
+        screen: "20261215-120000/l1-s004",
+      },
+    },
+    {
+      lane: "lane-2",
+      area: "Analytics",
+      finding: {
+        kind: "value",
+        text: "Revenue change -14% month over month",
+        screen: "20261215-120000/l2-s004",
+      },
+    },
     // Same-lane similar findings MUST NOT collapse into each other
     {
       lane: "lane-3",
@@ -294,7 +313,7 @@ test("S6 finding deduplication: merges cross-lane duplicates, keeps conflicting 
   ]);
 
   assert.equal(dedupedCount, 1);
-  assert.equal(merged.length, 5);
+  assert.equal(merged.length, 7);
   assert.deepEqual(merged[0]?.lanes, ["lane-1", "lane-2"]);
   assert.equal(merged[0]?.evidence.length, 2);
 });
@@ -368,6 +387,22 @@ scenes:
       "nested lane span is not double-counted in discovery total",
     );
     assert.equal(prof.pipelineMs, 120_000);
+
+    // Partial lane outcome preserves failed status + outcome metadata
+    const partialEv = profileEntryFromEvent({
+      seq: 3,
+      at: "2026-12-15T12:03:00.000Z",
+      type: "discovery.lanes-finished",
+      data: {
+        session: "20261215-120000",
+        wallMs: 12_000,
+        laneCount: 2,
+        failedLanes: 1,
+        status: "partial",
+      },
+    });
+    assert.equal(partialEv?.status, "failed");
+    assert.equal(partialEv?.detail?.outcome, "partial");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -458,6 +458,8 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
                   );
                 }
                 if (res.cancelled) {
+                  // Ensure model-originated aborts also mark job.status = "cancelled" (not "failed").
+                  if (!runningJob.controller.signal.aborted) runningJob.controller.abort();
                   throw new Error("parallel discovery fanout cancelled");
                 }
                 return res;

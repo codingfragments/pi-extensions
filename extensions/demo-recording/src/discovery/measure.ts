@@ -105,7 +105,8 @@ export function measureAreas(records: LogRecord[]): Measure {
       );
       if (assigned && assigned.routes.length === 0) hit = assigned;
     }
-    const area = hit ?? (useCurrent ? current() : undefined);
+    // Explicitly attributed lane records NEVER fall back to serial `current()`: an unmatched route stays unassigned.
+    const area = hit ?? (r.area ? undefined : useCurrent ? current() : undefined);
     if (area) {
       if (r.kind === "look") area.looks++;
       else area.acts++;

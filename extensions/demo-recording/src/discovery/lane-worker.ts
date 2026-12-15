@@ -528,7 +528,8 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
           reason: openErr.message,
           url: startUrl,
         });
-        status = "done";
+        status = "failed";
+        error = openErr.message;
         summary = `Start navigation blocked by origin confinement: ${openErr.message}`;
         return finalize();
       }
@@ -568,6 +569,16 @@ export async function runDiscoveryLane(opts: RunLaneOptions): Promise<LaneResult
         summary =
           summary ||
           `Time budget reached after ${screens.length} screen(s) and ${findings.length} finding(s).`;
+        break;
+      }
+      // Enforce live action budget BEFORE calling the model again (preserving initial-screen analysis when actionsUsed === 0).
+      const liveUsage = ds.usageCounts();
+      if (liveUsage.actions >= opts.task.budget.discoveryActions) {
+        status = "budget";
+        reachedTurnCap = false;
+        summary =
+          summary ||
+          `Action budget reached after ${screens.length} screen(s) and ${findings.length} finding(s).`;
         break;
       }
 

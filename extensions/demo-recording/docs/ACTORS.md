@@ -51,7 +51,8 @@ The crew is **not** ten separate agents. Splitting work between model runs
 costs context and tokens at every hand-off, so by default **every model role
 is a skill that the Director plays** on the session model. A role runs as a
 separate model call only where its work is a pure function of a compact input
-(today: the Operator and, opt-in, the Annotation designer).
+or an explicit opt-in parallel pass (today: the Operator, opt-in Annotation
+designer, and opt-in S6 parallel Researcher lanes).
 
 ---
 
@@ -148,13 +149,13 @@ needs you or the Director · model profile · failure modes**.
   with evidence and a suggestion). Findings are marked *auto*, *use* or
   *ignore* by you; a *use* finding **must** appear in the recording and the
   narration.
-- **Tools:** `demo_rec_browser` (open, look, act, plan, close).
-- **Decides alone:** what to explore, what to click.
+- **Tools:** `demo_rec_browser` (open, look, act, survey, plan, fanout, close).
+- **Decides alone:** what to explore, what to click (in serial mode; S6 parallel lanes via `fanout` are strictly read-only).
 - **Engine guard:** a hard denylist blocks destructive, financial and sharing
-  actions; every state-changing action is audited and shown; budgets cap
+  actions; every state-changing action is audited and shown (or blocked in read-only parallel lanes); budgets cap
   screens, actions and minutes; a per-app `policy.json` can allow what you
   know is safe.
-- **Model profile:** vision, as the Director.
+- **Model profile:** vision, as the Director (or `roles.researcher.model` for opt-in S6 parallel lanes).
 - **Failure modes:** a blocked action (reported, not worked around), exhausted
   budgets, an expired login, a screen the page text alone can't explain.
 

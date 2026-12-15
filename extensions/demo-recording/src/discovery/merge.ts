@@ -160,7 +160,7 @@ function tokensOf(s: string): Set<string> {
 }
 
 function numbersOf(s: string): string[] {
-  const matches = s.match(/\d+(?:[.,]\d+)?/g) ?? [];
+  const matches = s.match(/[+-]?\d+(?:[.,]\d+)?/g) ?? [];
   return [...new Set(matches.map((m) => m.replace(/,/g, "")))].sort();
 }
 
@@ -176,9 +176,9 @@ function areSimilarFindings(kind: LaneFinding["kind"], a: string, b: string): bo
   const na = normalizeText(a);
   const nb = normalizeText(b);
   if (!na || !nb) return false;
-  if (na === nb) return true;
-  // Never collapse findings with conflicting numeric observations (e.g. "14 seats" vs "24 seats").
+  // Check signed numeric compatibility BEFORE normalized equality so "+14%" and "-14%" never collapse.
   if (!compatibleNumbers(a, b)) return false;
+  if (na === nb) return true;
   if (
     kind !== "value" &&
     na.length >= 16 &&

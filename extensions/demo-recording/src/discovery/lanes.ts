@@ -89,6 +89,21 @@ export async function runDiscoveryFanout(opts: RunFanoutOptions): Promise<Fanout
     opts.lanes.map((l) => l.budget),
   );
 
+  // Reserve the parent session so concurrent serial browser calls cannot overspend the sliced budget.
+  opts.parentSession.beginFanout();
+  try {
+    return await runReservedFanout(opts, primarySpec, remaining, slices);
+  } finally {
+    opts.parentSession.endFanout();
+  }
+}
+
+async function runReservedFanout(
+  opts: RunFanoutOptions,
+  primarySpec: string,
+  remaining: { screens: number; actions: number; remainingMs: number; deadlineAt: number },
+  slices: DiscoveryBudgets[],
+): Promise<FanoutResult> {
   // Allocate monotonic lane IDs so sequential fanouts never overwrite earlier lane evidence.
   const { indices, fanoutSeq } = opts.parentSession.allocateLaneIndices(opts.lanes.length);
 

@@ -79,12 +79,23 @@ async function startMultiFlowApps(): Promise<FixtureHandle> {
       res.end();
       return;
     }
+    if (u.pathname === "/redirect-hop1") {
+      res.writeHead(302, { location: "/redirect-hop2" });
+      res.end();
+      return;
+    }
+    if (u.pathname === "/redirect-hop2") {
+      res.writeHead(302, { location: offOriginUrl });
+      res.end();
+      return;
+    }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     if (u.pathname === "/analytics") {
       res.end(`<!doctype html><html><head><title>Analytics</title></head><body>
         <h1>Analytics Overview</h1>
         <form role="search">
           <input type="search" aria-label="Filter endpoints" placeholder="Search endpoints" oninput="document.getElementById('search-out').textContent=this.value" />
+          <input type="checkbox" aria-label="Include archived" onchange="fetch('/api/mutate',{method:'POST'})" />
         </form>
         <div id="search-out"></div>
         <p id="metric">P95 latency: 142ms across 8 endpoints</p>
@@ -241,7 +252,9 @@ test(
       const access = scriptedAccess(
         {
           Analytics: [
-            // Typing into a searchbox IS allowed in read-only mode
+            // Mixed search-form checkbox MUST be blocked even though it sits inside <form role="search">
+            '{"op":"act","step":"type","target":{"role":"checkbox","name":"Include archived"},"text":"x"}',
+            // Typing into a real searchbox IS allowed in read-only mode
             '{"op":"act","step":"type","target":{"role":"searchbox","name":"Filter endpoints"},"text":"orders"}',
             '{"op":"act","step":"click","target":{"role":"button","name":"Show SQL breakdown"}}',
             '{"op":"finding","kind":"value","text":"P95 latency is 142ms and slowest SQL query takes 98ms"}',
@@ -257,8 +270,10 @@ test(
             '{"op":"act","step":"click","target":{"role":"button","name":"Delete invoice"}}',
             // 4. Clicking external off-origin link MUST be aborted at browser-context route layer
             '{"op":"act","step":"click","target":{"role":"link","name":"External partner link"}}',
-            // 5. Navigating to a same-origin URL that 302-redirects off-origin MUST be aborted
+            // 5. Single-hop 302 redirect off-origin MUST be aborted
             '{"op":"act","step":"goto","url":"/redirect-out"}',
+            // 6. Chained 2-hop 302 redirect (/redirect-hop1 -> /redirect-hop2 -> off-origin) MUST be aborted with 0 off-origin hits
+            '{"op":"act","step":"goto","url":"/redirect-hop1"}',
             // Duplicate meaning finding (similar to Analytics) -> collapses across distinct lanes
             '{"op":"finding","kind":"meaning","text":"Live SQL breakdown pinpoints slow queries without leaving the dashboard for teams"}',
             '{"op":"finding","kind":"value","text":"Monthly billing total is $4,820 across 14 active seats"}',
@@ -280,7 +295,7 @@ test(
             arrived++;
             if (arrived >= 2) releaseBarrier?.();
             if (arrived < 2) {
-              await Promise.race([twoArrived, new Promise((r) => setTimeout(r, 1500))]);
+              await Promise.race([twoArrived, new Promise((r) => setTimeout(r, 15_000))]);
             }
             activeCalls--;
           },
@@ -336,8 +351,8 @@ test(
       assert.ok(billingLane);
       assert.equal(billingLane.status, "done");
       assert.ok(
-        billingLane.blockedActions.length >= 5,
-        `expected >=5 blocked actions (type, press, click, external link, 302 redirect), got ${billingLane.blockedActions.length}`,
+        billingLane.blockedActions.length >= 6,
+        `expected >=6 blocked actions (type, press, click, external link, 1-hop & 2-hop 302 redirects), got ${billingLane.blockedActions.length}`,
       );
 
       // Announcement fires strictly BEFORE the first lane progress event
@@ -442,9 +457,9 @@ test(
         bus,
         project: proj.slug,
       });
-      parent.setPlan(["Home", "Billing"], { Home: ["/"], Billing: ["/billing"] });
+      // Billing is FIRST (current()) and declares /billing, while its lane only sees an UNMATCHED route (/undeclared-login)
+      parent.setPlan(["Billing", "Team"], { Billing: ["/billing"], Team: ["/team"] });
 
-      // Billing lane deliberately starts on "/" (wrong route!) instead of "/billing"
       await runDiscoveryFanout({
         parentSession: parent,
         root,
@@ -453,12 +468,12 @@ test(
         app: proj.app,
         viewport: { width: 1280, height: 800 },
         lanes: [
-          { area: "Home", goal: "Check home", startUrl: "/" },
-          { area: "Billing", goal: "Wrongly opens home", startUrl: "/" },
+          { area: "Billing", goal: "Wrongly opens unmatched page", startUrl: "/undeclared-login" },
+          { area: "Team", goal: "Check team", startUrl: "/team" },
         ],
         access: scriptedAccess({
-          Home: ['{"op":"done","summary":"saw home"}'],
           Billing: ['{"op":"done","summary":"never visited billing"}'],
+          Team: ['{"op":"done","summary":"saw team"}'],
         }),
         modelSpecs: ["test/vision-primary"],
         bus,
@@ -466,8 +481,18 @@ test(
 
       const m = parent.measure();
       const billing = m.areas.find((a) => a.name === "Billing");
-      assert.equal(billing?.looks, 0, "Billing got 0 looks when lane only viewed /");
+      const team = m.areas.find((a) => a.name === "Team");
+      assert.equal(
+        billing?.looks,
+        0,
+        "Billing got 0 looks even though it was current() when lane only viewed /undeclared-login",
+      );
       assert.equal(billing?.markedDone, false, "unvisited Billing area was NOT marked done");
+      assert.ok(m.unassigned.looks >= 1, "unmatched lane route counted as unassigned");
+      assert.ok(
+        team && team.looks >= 1 && team.markedDone,
+        "Team properly earned coverage and done",
+      );
     } finally {
       await parent?.close().catch(() => {});
       await appSrv.close();

@@ -477,14 +477,36 @@ Transparent seat billing shows $4,820 total.
       );
       await rt.shutdown();
 
-      // Verify BOTH index.html (bundle) and standalone.html in real Playwright Chromium
+      // Verify BOTH index.html (bundle) and standalone.html in real Playwright Chromium (1920x1080 wide layout)
       srv = await serveDir(path.join(varDir, "interactive"));
       for (const pageFile of ["index.html", "standalone.html"]) {
-        const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+        const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
         const errors: string[] = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.goto(`${srv.url}/${pageFile}`);
         await page.waitForSelector("#chapter-list .chapter-item");
+
+        // Full-width wide-screen layout & exact equal height between playback card and chapters panel
+        const gridBox = await page.locator(".player-grid").boundingBox();
+        const videoBox = await page.locator(".video-card").boundingBox();
+        const chBox = await page.locator(".chapters-panel").boundingBox();
+        assert.ok(gridBox && videoBox && chBox, `${pageFile}: player grid boxes present`);
+        assert.ok(
+          gridBox.width > 1700,
+          `${pageFile}: uses full width on 1920px viewport (got ${gridBox.width}px)`,
+        );
+        assert.ok(
+          videoBox.width > 1250,
+          `${pageFile}: playback stage expands into wide screen space (got ${videoBox.width}px)`,
+        );
+        assert.ok(
+          Math.abs(videoBox.height - chBox.height) <= 1,
+          `${pageFile}: chapters panel matches playback card height (${videoBox.height}px vs ${chBox.height}px)`,
+        );
+        assert.ok(
+          Math.abs(videoBox.y + videoBox.height - (chBox.y + chBox.height)) <= 1,
+          `${pageFile}: bottom edges align`,
+        );
 
         assert.equal(await page.evaluate("window.__xss"), undefined, `${pageFile}: XSS blocked`);
         assert.equal(await page.locator(".chapter-item").count(), 3);

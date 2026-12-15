@@ -258,10 +258,11 @@ test(
       const access = scriptedAccess(
         {
           Analytics: [
-            // Mixed search-form controls: typing into checkbox/number AND directly clicking checkbox MUST all be blocked
+            // Mixed search-form controls: typing/clicking checkbox and number input MUST all be blocked
             '{"op":"act","step":"type","target":{"role":"checkbox","name":"Include archived"},"text":"x"}',
             '{"op":"act","step":"click","target":{"role":"checkbox","name":"Include archived"}}',
             '{"op":"act","step":"type","target":{"role":"spinbutton","name":"Max rows"},"text":"99"}',
+            '{"op":"act","step":"click","target":{"role":"spinbutton","name":"Max rows"}}',
             // Typing into a real searchbox IS allowed in read-only mode
             '{"op":"act","step":"type","target":{"role":"searchbox","name":"Filter endpoints"},"text":"orders"}',
             '{"op":"act","step":"click","target":{"role":"button","name":"Show SQL breakdown"}}',
@@ -465,11 +466,14 @@ test(
         bus,
         project: proj.slug,
       });
-      // Billing is FIRST (current()) and declares /billing, while its lane hits a SAME-ORIGIN 302
-      // redirect from /billing-redirect -> /undeclared-login: page.url() must update so Billing earns 0 looks!
-      parent.setPlan(["Billing", "Team"], { Billing: ["/billing"], Team: ["/team"] });
+      // Billing is FIRST (current()) and declares /billing-redirect, which 302-redirects same-origin
+      // to /undeclared-login: if page.url() stayed on /billing-redirect Billing would falsely earn coverage!
+      parent.setPlan(["Billing", "Team"], {
+        Billing: ["/billing", "/billing-redirect"],
+        Team: ["/team"],
+      });
 
-      await runDiscoveryFanout({
+      const covRes = await runDiscoveryFanout({
         parentSession: parent,
         root,
         projectDir: proj.dir,
@@ -492,6 +496,14 @@ test(
         bus,
       });
 
+      const billingLook = covRes.lanes
+        .find((l) => l.area === "Billing")
+        ?.actionRecords.find((r) => r.kind === "look");
+      assert.match(
+        billingLook?.url ?? "",
+        /\/undeclared-login$/,
+        "same-origin 302 updated observed page.url() to final /undeclared-login",
+      );
       const m = parent.measure();
       const billing = m.areas.find((a) => a.name === "Billing");
       const team = m.areas.find((a) => a.name === "Team");

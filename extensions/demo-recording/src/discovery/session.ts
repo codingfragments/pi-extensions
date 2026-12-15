@@ -456,7 +456,13 @@ export class DiscoverySession {
       const created = new DiscoverySession(opts, session, id, marker);
       ds = created;
       await created.installLaneOriginGuard(session);
-      await session.page.goto(created.baseUrl, { waitUntil: "load", timeout: navTimeout });
+      const gotoRemaining = opts.deadlineAt !== undefined ? opts.deadlineAt - Date.now() : 30_000;
+      if (opts.deadlineAt !== undefined && gotoRemaining <= 0) {
+        throw new BudgetExhaustedError("lane time budget exhausted before initial navigation");
+      }
+      const gotoTimeout = Math.max(1, Math.min(30_000, gotoRemaining));
+      session.context.setDefaultNavigationTimeout(gotoTimeout);
+      await session.page.goto(created.baseUrl, { waitUntil: "load", timeout: gotoTimeout });
       if (signal?.aborted) throw new Error("discovery open cancelled");
       created.assertLaneOrigin();
       await created.settle();
@@ -547,10 +553,17 @@ export class DiscoverySession {
       if (this.opts.deadlineAt !== undefined && Date.now() >= this.opts.deadlineAt) {
         throw new BudgetExhaustedError("lane time budget exhausted");
       }
+      // Recalculate exact remaining deadline AFTER waiting in `this.chain` so queued time never causes overshoot.
+      const effectiveDeadlineMs = (() => {
+        if (this.opts.deadlineAt === undefined) return deadlineMs;
+        const rem = this.opts.deadlineAt - Date.now();
+        if (rem <= 0) throw new BudgetExhaustedError("lane time budget exhausted");
+        return deadlineMs > 0 ? Math.min(deadlineMs, rem) : rem;
+      })();
       const startedAt = Date.now();
-      this.inFlight = { call, startedAt, deadlineMs };
+      this.inFlight = { call, startedAt, deadlineMs: effectiveDeadlineMs };
       try {
-        const out = await withDeadline(call, deadlineMs, fn, signal);
+        const out = await withDeadline(call, effectiveDeadlineMs, fn, signal);
         this.callLog({ call, ms: Date.now() - startedAt, ok: true });
         return out;
       } catch (err) {
@@ -1361,6 +1374,12 @@ export class DiscoverySession {
             "color",
             "submit",
             "reset",
+            "number",
+            "date",
+            "datetime-local",
+            "month",
+            "week",
+            "time",
           ]);
           if (MUTABLE_CLICK_ROLES.has(info.role) || MUTABLE_CLICK_TYPES.has(info.inputType)) {
             const reason = `clicking mutable control "${info.name || info.role}" (role=${info.role}, type=${info.inputType || "none"}) is blocked in a read-only parallel lane`;

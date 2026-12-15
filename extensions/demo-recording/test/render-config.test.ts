@@ -27,6 +27,7 @@ test("defaults: keep 3 drafts, no brands list (= the brand), no subtitles, logo 
     subtitles: false,
     logoBug: true,
     annotationTypes: "all",
+    interactive: "none",
   });
 });
 
@@ -45,6 +46,7 @@ test("render.* is parsed; mistakes are named", () => {
     subtitles: true,
     logoBug: false,
     annotationTypes: ["callout", "chapter"],
+    interactive: "none",
   });
   assert.equal(read({ render: { annotationTypes: "all" } }).render.annotationTypes, "all");
   assert.equal(

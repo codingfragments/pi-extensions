@@ -970,25 +970,34 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
 
     for (let k = 0; k < workingStoryboard.scenes.length; k++) {
       let attempt = 1;
-      let pendingReshotFix: InFlightFixRecord | undefined;
+      /** Reshot fixes applied to this scene: re-anchored on every replacement attempt until the scene succeeds. */
+      const pendingReshotFixes: InFlightFixRecord[] = [];
       for (;;) {
         const scene = workingStoryboard.scenes[k] as Scene;
         checkCancel();
         currentScene = scene.id;
         const scenePos = { ...cursor.pos };
-        const startEvent = log.log("scene-start", {
-          scene: scene.id,
-          data: { title: scene.title, attempt, cursor: scenePos },
-        });
-        if (pendingReshotFix) {
-          // Anchor reshot fix timestamp exactly to the replacement scene-start so atMs, event.t, and scene.start agree.
-          pendingReshotFix.atMs = startEvent.t;
-          log.log("inflight-fix", {
+        const startNow = Date.now();
+        const startEvent = log.log(
+          "scene-start",
+          {
             scene: scene.id,
-            step: pendingReshotFix.step,
-            data: { ...pendingReshotFix },
-          });
-          pendingReshotFix = undefined;
+            data: { title: scene.title, attempt, cursor: scenePos },
+          },
+          startNow,
+        );
+        for (const rec of pendingReshotFixes) {
+          // Pass the exact same `startNow` so event.t, event.data.atMs, and take.json.inFlightFixes[].atMs are guaranteed equal.
+          rec.atMs = startEvent.t;
+          log.log(
+            "inflight-fix",
+            {
+              scene: scene.id,
+              step: rec.step,
+              data: { ...rec },
+            },
+            startNow,
+          );
         }
         try {
           const c: RunCtx = {
@@ -1232,7 +1241,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
               scene: scene.id,
               data: { attempt, after: message, inFlightFix: true },
             });
-            pendingReshotFix = err.record;
+            pendingReshotFixes.push(err.record);
             continue;
           }
           const expired = err instanceof SessionExpiredError;

@@ -4,6 +4,7 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -28,9 +29,15 @@ async function chromium() {
   }
 }
 const browserType = await chromium();
+const hasFfmpeg = spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0;
 
 async function makeFixtureVideo(outMp4: string): Promise<void> {
   fs.mkdirSync(path.dirname(outMp4), { recursive: true });
+  if (!hasFfmpeg) {
+    // CI runner without ffmpeg: deterministic non-empty bytes for API/Range/ZIP/security tests
+    fs.writeFileSync(outMp4, Buffer.alloc(4096, 0x42));
+    return;
+  }
   await ffmpeg([
     "-f",
     "lavfi",
@@ -375,7 +382,7 @@ test(
 
 test(
   "Item 34 PR 2 (Chromium E2E): interactive UI build flow, missing-artifact hiding, modal preservation & sandboxed playback",
-  { skip: !browserType && "needs Playwright Chromium", timeout: 120_000 },
+  { skip: (!browserType || !hasFfmpeg) && "needs Playwright Chromium + ffmpeg", timeout: 120_000 },
   async () => {
     const fx = await seedFixture({ interactiveDefault: "bundle" });
     const { root, rt, finalRec, v1Dir } = fx;

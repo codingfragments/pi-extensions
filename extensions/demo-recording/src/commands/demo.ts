@@ -35,6 +35,8 @@ import { allowedMessage, deniedMessage } from "../grants.ts";
 import { formatProfile, profileProject } from "../profile/report.ts";
 import { ACTIVE_ENTRY, archiveProject, deleteProject } from "../projects/manage.ts";
 import { settleGrantQuestion } from "../question-flow.ts";
+import { buildInteractiveForRender } from "../render/interactive.ts";
+import { listRenders } from "../render/store.ts";
 import type { Runtime } from "../runtime.ts";
 import { configFiles } from "../tools/config.ts";
 import { startRender } from "../tools/render.ts";
@@ -80,6 +82,7 @@ const USAGE = [
   "/demo voiceover [notes…]                        analyze the latest take and write the voice-over",
   "/demo render                                    check the voice, synthesize, and render the edit (a draft)",
   "/demo render final|draft [brand …]              render a final (needs accepted annotations) or a draft — Render tab",
+  "/demo render interactive [vN] [bundle|standalone|both]  build interactive HTML walkthrough for an existing final render",
   "/demo voices                                    list your ElevenLabs voices and pick one",
   "/demo brand [list | use <name> [--project] | new [zip/folder] | rerender [name]]  brand packages",
   "/demo config [show [prefix] | set <key> <value> [--project] | unset <key> [--project]]",
@@ -221,9 +224,59 @@ function cmdVoiceover(pi: ExtensionAPI, rt: Runtime, rest: string[], ctx: Extens
   );
 }
 
-function cmdRender(pi: ExtensionAPI, rt: Runtime, rest: string[], ctx: ExtensionCommandContext) {
+async function cmdRender(
+  pi: ExtensionAPI,
+  rt: Runtime,
+  rest: string[],
+  ctx: ExtensionCommandContext,
+) {
   const p = rt.requireProject();
   const kind = rest[0];
+  if (kind === "interactive") {
+    const cfg = rt.getConfig();
+    let version: number | undefined;
+    let mode: "bundle" | "standalone" | "both" = "both";
+    for (const tok of rest.slice(1)) {
+      const vm = /^v?(\d+)$/.exec(tok);
+      if (vm) version = Number(vm[1]);
+      else if (tok === "bundle" || tok === "standalone" || tok === "both") mode = tok;
+      else
+        return report(
+          ctx,
+          `unknown option "${tok}" — usage: /demo render interactive [vN] [bundle|standalone|both]`,
+          "warning",
+        );
+    }
+    const targetV =
+      version ?? listRenders(p.dir).find((r) => r.kind === "final" && r.status === "done")?.version;
+    if (targetV === undefined) {
+      return report(ctx, "no completed final render yet — run /demo render final first", "warning");
+    }
+    const built = await buildInteractiveForRender({
+      projectDir: p.dir,
+      appDir: appDir(cfg.root, p.app.slug),
+      config: cfg,
+      version: targetV,
+      mode,
+    });
+    const summary = built
+      .map(
+        (b) =>
+          `${b.variantKey}: ${[
+            b.absolutePaths.interactive ? `bundle=${b.absolutePaths.interactive}` : null,
+            b.absolutePaths.interactiveStandalone
+              ? `standalone=${b.absolutePaths.interactiveStandalone}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(", ")}`,
+      )
+      .join("\n");
+    return report(
+      ctx,
+      `interactive walkthrough (${mode}) built for render v${targetV}:\n${summary}`,
+    );
+  }
   if (kind === "final" || kind === "draft") {
     // The Render stage (S5 part 9): a background engine job, no agent turn (like the panel).
     const brands = rest.slice(1).filter(Boolean);
@@ -662,7 +715,7 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
             await rt.ensurePanel();
             return cmdVoiceover(pi, rt, rest, ctx);
           case "render":
-            return cmdRender(pi, rt, rest, ctx);
+            return await cmdRender(pi, rt, rest, ctx);
           case "voices":
             return await cmdVoices(rt, ctx);
           case "config":

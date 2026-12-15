@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AnnotationType } from "../annotations/types.ts";
+import type { InteractiveMode } from "../config.ts";
 import { hasLegacyLevels, legacyLevels, summarize } from "../qa/summary.ts";
 import type { QaReport, QaSummary } from "../qa/types.ts";
 import { writeZip } from "../util/zip.ts";
@@ -24,6 +25,8 @@ export interface RenderOptionsRec {
   /** Also write *.subtitled.mp4 with burned-in subtitles (D61). */
   subtitles: boolean;
   logoBug: boolean;
+  /** Interactive walkthrough output mode (item 34): none | bundle | standalone | both. */
+  interactive?: InteractiveMode;
 }
 
 export interface RenderFiles {
@@ -35,6 +38,12 @@ export interface RenderFiles {
   scenesVtt?: string[];
   callouts?: string;
   poster?: string;
+  /** Showcase bundle entry HTML relative to variant dir (e.g. `interactive/index.html`). */
+  interactive?: string;
+  /** Single-file zero-MP4 interactive HTML relative to variant dir (e.g. `interactive/standalone.html`). */
+  interactiveStandalone?: string;
+  /** Zipped showcase bundle relative to variant dir (e.g. `interactive.zip`). */
+  interactiveZip?: string;
 }
 
 export interface RenderVariantRec {

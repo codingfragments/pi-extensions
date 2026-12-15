@@ -11,8 +11,10 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { ANNOTATION_TYPES } from "../annotations/types.ts";
+import { INTERACTIVE_MODES, type InteractiveMode } from "../config.ts";
 import type { Job } from "../jobs.ts";
 import { formatQa, readQa, renderEvent, runQaSafe } from "../qa/run.ts";
+import { buildInteractiveForRender } from "../render/interactive.ts";
 import {
   type RenderRequest,
   finalBlocker,
@@ -30,6 +32,7 @@ import {
 import { reportAs } from "../roles.ts";
 import type { Runtime } from "../runtime.ts";
 import { firstLine, jobFacts } from "../util/events.ts";
+import { appDir } from "../workdir/layout.ts";
 import { readState } from "../workdir/state.ts";
 import { result } from "./common.ts";
 
@@ -46,6 +49,7 @@ export function startRender(rt: Runtime, request: RenderRequest): Job<RenderReco
     (signal) =>
       runRender({
         projectDir: p.dir,
+        appDir: appDir(cfg.root, p.app.slug),
         config: cfg,
         request,
         signal,
@@ -164,15 +168,27 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
     description:
       "Render stage (background engine job, no LLM/TTS). start: a new render version — kind draft (any annotation version, full video only, " +
       "960×540, DRAFT tag) or final (needs an accepted annotation version; full + scenes + transcript VTT + callouts SRT + poster at full size). " +
-      'Options (all optional: a FINAL takes what is not given from the config, render.brands / subtitles / logoBug / annotationTypes, so do not ask the user for them): brands (several → one variant each), annotationTypes ("all" or a list, e.g. ["chapter"] or [] for none — the annotation version ' +
-      "stays as approved), subtitles (also writes *.subtitled.mp4), logoBug. Every final gets QA automatically (values said vs. shown, error " +
+      'Options (all optional: a FINAL takes what is not given from the config, render.brands / subtitles / logoBug / annotationTypes / interactive, so do not ask the user for them): brands (several → one variant each), annotationTypes ("all" or a list, e.g. ["chapter"] or [] for none — the annotation version ' +
+      "stays as approved), subtitles (also writes *.subtitled.mp4), logoBug, interactive (none | bundle | standalone | both — builds a branded interactive HTML walkthrough alongside or as a single-file alternative to MP4). interactive (action): build interactive walkthrough HTML for an existing completed final render without re-encoding MP4. Every final gets QA automatically (values said vs. shown, error " +
       "toasts, sync drift, frozen/black/silent stretches, redaction gaps); qa: show a final's report. status / cancel / list. You get a [demo-recording] message when it's " +
       "done — don't poll. The user accepts the deliverable and deletes renders in the panel; you cannot.",
     parameters: Type.Object({
-      action: StringEnum(["start", "status", "cancel", "list", "qa"] as const),
+      action: StringEnum(["start", "interactive", "status", "cancel", "list", "qa"] as const),
       version: Type.Optional(
         Type.Number({
-          description: "qa: the final render whose QA report to show (default: newest final)",
+          description:
+            "qa / interactive: the final render version to inspect or build interactive HTML for (default: newest final)",
+        }),
+      ),
+      interactive: Type.Optional(
+        StringEnum(INTERACTIVE_MODES, {
+          description:
+            'start / interactive: interactive HTML mode — "none", "bundle" (HTML + MP4 + zip), "standalone" (single-file HTML with keyframes & audio, zero MP4), or "both"',
+        }),
+      ),
+      variant: Type.Optional(
+        Type.String({
+          description: "interactive: optional variant key or brand name (default: all variants)",
         }),
       ),
       kind: Type.Optional(
@@ -205,7 +221,7 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
         }),
       ),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id, params, signal, _onUpdate, ctx) {
       rt.bindUi(ctx?.ui);
       const p = rt.requireProject();
       switch (params.action) {
@@ -231,6 +247,55 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
           if (j) j.controller.abort();
           return result(j ? `cancelling ${j.id}` : "no render running");
         }
+        case "interactive": {
+          const cfg = rt.getConfig();
+          const v =
+            params.version ??
+            listRenders(p.dir).find((r) => r.kind === "final" && r.status === "done")?.version;
+          if (v === undefined)
+            throw new Error("No completed final render yet — render a final first.");
+          const mode: Exclude<InteractiveMode, "none"> =
+            params.interactive && params.interactive !== "none" ? params.interactive : "both";
+          const built = await buildInteractiveForRender({
+            projectDir: p.dir,
+            appDir: appDir(cfg.root, p.app.slug),
+            config: cfg,
+            version: v,
+            ...(params.variant ? { variantKey: params.variant } : {}),
+            mode,
+            ...(signal ? { signal } : {}),
+          });
+          rt.bus.publish(
+            "render.finished",
+            {
+              version: v,
+              by: "agent",
+              interactive: mode,
+              message: `built interactive walkthrough (${mode}) for render v${v}`,
+            },
+            p.slug,
+          );
+          const lines = built.map(
+            (b) =>
+              `- ${b.variantKey}: ${[
+                b.absolutePaths.interactive ? `bundle: ${b.absolutePaths.interactive}` : null,
+                b.absolutePaths.interactiveZip ? `zip: ${b.absolutePaths.interactiveZip}` : null,
+                b.absolutePaths.interactiveStandalone
+                  ? `standalone: ${b.absolutePaths.interactiveStandalone}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}`,
+          );
+          return result(
+            `Built interactive walkthrough (${mode}) for render v${v}:\n${lines.join("\n")}`,
+            {
+              version: v,
+              mode,
+              built,
+            },
+          );
+        }
         case "start": {
           const job = startRender(rt, {
             kind: params.kind ?? "draft",
@@ -246,6 +311,7 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
                 : {}),
               ...(params.subtitles !== undefined ? { subtitles: params.subtitles } : {}),
               ...(params.logoBug !== undefined ? { logoBug: params.logoBug } : {}),
+              ...(params.interactive !== undefined ? { interactive: params.interactive } : {}),
             },
             ...(params.confirmUnredacted ? { confirmUnredacted: true } : {}),
             by: "agent",

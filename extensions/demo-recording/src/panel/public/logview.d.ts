@@ -9,3 +9,7 @@ export interface LogEvent {
 export function collapseProgress<E extends LogEvent>(
   events: E[],
 ): (E & { ticks?: number; firstAt?: string })[];
+export function latestInteractiveEvent<E extends LogEvent>(
+  events: E[],
+  projectSlug?: string,
+): E | null;

@@ -6,16 +6,19 @@
  * "Use no annotations" for the Annotations tab.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { annotationVersions, readAnnotations, writeAnnotations } from "../annotations/file.ts";
 import { logoBugStatus } from "../brand/assets.ts";
 import { listBrands, loadBrandDir } from "../brand/brand.ts";
+import { INTERACTIVE_MODES, type InteractiveMode } from "../config.ts";
 import { listAnnotationDrafts, preferredAnnotationDraft } from "../drafts/annotations.ts";
 import { findingsFor } from "../qa/findings.ts";
 import { addIgnore, listIgnores, removeIgnore } from "../qa/ignores.ts";
 import { confirmItem, qaBlocker, readQa } from "../qa/run.ts";
 import type { IgnoreScope } from "../qa/types.ts";
+import { buildInteractiveForRender } from "../render/interactive.ts";
 import { type RenderRequest, finalBlocker, latestTimelineFor } from "../render/run.ts";
 import {
   deleteRenderFiles,
@@ -32,10 +35,19 @@ import type { Runtime } from "../runtime.ts";
 import { startQa, startRender } from "../tools/render.ts";
 import { openInBrowser } from "../util/open.ts";
 import { recordInput } from "../workdir/inputs.ts";
+import { appDir } from "../workdir/layout.ts";
 import { STAGES, type Stage } from "../workdir/stages.ts";
 import { isUsable } from "../workdir/stages.ts";
 import { readState } from "../workdir/state.ts";
 import type { GetRoute, PostRoute } from "./server.ts";
+
+/** Deduplicates simultaneous on-demand interactive builds with reference-counted cancellation and single-publish semantics. */
+interface InflightInteractive {
+  controller: AbortController;
+  waiters: number;
+  promise: ReturnType<typeof buildInteractiveForRender>;
+}
+const inflightInteractive = new Map<string, InflightInteractive>();
 
 export function rendersView(rt: Runtime) {
   const p = rt.activeProject();
@@ -55,6 +67,7 @@ export function rendersView(rt: Runtime) {
       subtitles: cfg.render.subtitles,
       logoBug: cfg.render.logoBug,
       annotationTypes: cfg.render.annotationTypes,
+      interactive: cfg.render.interactive,
       annotations: state.line.annotations ?? null,
       keepDrafts: cfg.render.keepDrafts,
     },
@@ -99,17 +112,41 @@ export function rendersView(rt: Runtime) {
           f.vtt,
           f.callouts,
           f.poster,
+          f.interactive,
+          f.interactiveStandalone,
+          f.interactiveZip,
           ...(f.scenes ?? []),
           ...(f.scenesSubtitled ?? []),
           ...(f.scenesVtt ?? []),
         ].filter((x): x is string => !!x);
         const sizes: Record<string, number> = {};
+        let interactiveRev = 0;
         if (present)
           for (const rel of all) {
             const file = path.join(p.dir, v.dir, rel);
-            if (fs.existsSync(file)) sizes[rel] = fs.statSync(file).size;
+            if (fs.existsSync(file)) {
+              const st = fs.statSync(file);
+              sizes[rel] = st.size;
+              if (
+                rel === f.interactive ||
+                rel === f.interactiveStandalone ||
+                rel === f.interactiveZip
+              ) {
+                interactiveRev = Math.max(interactiveRev, Math.trunc(st.mtimeMs));
+              }
+            }
           }
-        return { ...v, present, sizes };
+        const interactiveBase =
+          r.kind === "final" && r.status === "done" && !r.deleted && !r.pruned && present
+            ? `/interactive/${rt.interactiveCap(p.slug)}/${encodeURIComponent(p.slug)}/v${r.version}/${encodeURIComponent(v.key)}`
+            : undefined;
+        return {
+          ...v,
+          present,
+          sizes,
+          ...(interactiveBase ? { interactiveBase } : {}),
+          ...(interactiveRev > 0 ? { interactiveRev } : {}),
+        };
       }),
     })),
     legacy: legacyRenders(p.dir),
@@ -332,6 +369,127 @@ export function renderRoutes(rt: Runtime): {
           p.slug,
         );
         return { deleted: v, bytes };
+      },
+      /** { version, variant?, mode? } → build interactive walkthrough HTML/zip on demand for a completed final render (no MP4 re-encode). */
+      "render-interactive": async (body, ctx) => {
+        const p = requireProject();
+        const cfg = rt.getConfig();
+        if (
+          typeof body.version !== "number" ||
+          !Number.isInteger(body.version) ||
+          body.version < 1
+        ) {
+          throw new Error('"version" must be a positive integer');
+        }
+        const v = body.version;
+        let mode: Exclude<InteractiveMode, "none">;
+        if (body.mode === undefined) {
+          mode = "both";
+        } else if (
+          typeof body.mode !== "string" ||
+          body.mode === "none" ||
+          !(INTERACTIVE_MODES as readonly string[]).includes(body.mode)
+        ) {
+          throw new Error('"mode" must be one of bundle, standalone, both');
+        } else {
+          mode = body.mode as Exclude<InteractiveMode, "none">;
+        }
+        let variantKey: string | undefined;
+        if (body.variant !== undefined) {
+          if (typeof body.variant !== "string" || !body.variant.trim()) {
+            throw new Error('"variant" must be a non-empty string when provided');
+          }
+          variantKey = body.variant.trim();
+        }
+        const inflightKey = `${p.dir}\0${v}\0${variantKey ?? "*"}\0${mode}`;
+        let entry = inflightInteractive.get(inflightKey);
+        if (!entry) {
+          const controller = new AbortController();
+          const job = `interactive-v${v}-${crypto.randomUUID().slice(0, 8)}`;
+          const promise = buildInteractiveForRender({
+            projectDir: p.dir,
+            appDir: appDir(cfg.root, p.app.slug),
+            config: cfg,
+            version: v,
+            ...(variantKey ? { variantKey } : {}),
+            mode,
+            signal: controller.signal,
+            onProgress: (prog) => {
+              rt.bus.publish(
+                "interactive.progress",
+                {
+                  job,
+                  version: v,
+                  mode,
+                  done: prog.done,
+                  total: prog.total,
+                  label: prog.label,
+                  message: `render v${v} interactive (${prog.done}/${prog.total}): ${prog.label}`,
+                },
+                p.slug,
+              );
+            },
+          })
+            .then((results) => {
+              rt.bus.publish(
+                "render.interactive",
+                {
+                  job,
+                  version: v,
+                  mode,
+                  by: "panel",
+                  variants: results.map((r) => r.variantKey),
+                  message: `render v${v}: built interactive (${mode}) for ${results.map((r) => r.variantKey).join(", ")}`,
+                },
+                p.slug,
+              );
+              return results;
+            })
+            .catch((err: Error) => {
+              rt.bus.publish(
+                "interactive.failed",
+                {
+                  job,
+                  version: v,
+                  mode,
+                  by: "panel",
+                  status: "failed",
+                  message: `render v${v}: interactive failed — ${err.message}`,
+                },
+                p.slug,
+              );
+              throw err;
+            })
+            .finally(() => {
+              if (inflightInteractive.get(inflightKey) === entry) {
+                inflightInteractive.delete(inflightKey);
+              }
+            });
+          entry = { controller, waiters: 0, promise };
+          inflightInteractive.set(inflightKey, entry);
+        }
+        entry.waiters += 1;
+        let released = false;
+        const release = (abortIfEmpty: boolean) => {
+          if (released || !entry) return;
+          released = true;
+          entry.waiters = Math.max(0, entry.waiters - 1);
+          if (abortIfEmpty && entry.waiters === 0) {
+            if (inflightInteractive.get(inflightKey) === entry) {
+              inflightInteractive.delete(inflightKey);
+            }
+            entry.controller.abort();
+          }
+        };
+        const onAbort = () => release(true);
+        ctx?.signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          const results = await entry.promise;
+          return { version: v, mode, results };
+        } finally {
+          ctx?.signal?.removeEventListener("abort", onAbort);
+          release(false);
+        }
       },
       /** { version, variant } → one zip with everything of the variant (built once, cached). */
       "render-zip": async (body) => {

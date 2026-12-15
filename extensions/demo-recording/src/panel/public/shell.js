@@ -152,7 +152,17 @@ export function App() {
     const fresh = events.filter((e) => e.seq > seen.current);
     if (!fresh.length) return;
     seen.current = fresh.at(-1).seq;
-    const live = fresh.filter((e) => e.seq > historyUntil.current);
+    const activeSlug = state?.project?.slug;
+    const live = fresh.filter(
+      (e) =>
+        e.seq > historyUntil.current &&
+        !(
+          activeSlug &&
+          e.project &&
+          e.project !== activeSlug &&
+          (e.type.startsWith("interactive.") || e.type === "render.interactive")
+        ),
+    );
     // run-and-tell (steps.js): a result that arrived by itself is a badge on its screen, and a toast when you are
     // looking at that screen; an alert is never silent
     for (const e of live) {
@@ -182,7 +192,10 @@ export function App() {
     [tab],
   );
 
-  const rows = useMemo(() => activityRows(events), [events]);
+  const rows = useMemo(
+    () => activityRows(events, state?.project?.slug),
+    [events, state?.project?.slug],
+  );
   const discovery = rows.some((r) => r.key === "discovery" && r.state === "running");
   // what the Director is doing (pi's events, via the engine): the band, the strip and the stepper all say it
   const director = useMemo(() => directorNow(state, events), [state, events]);

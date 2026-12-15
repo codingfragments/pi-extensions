@@ -457,6 +457,14 @@ export async function runRender(o: {
           variant,
           mode: iMode,
           ...(o.signal ? { signal: o.signal } : {}),
+          onProgress: (prog) => {
+            const frac = prog.total > 0 ? Math.min(1, Math.max(0, prog.done / prog.total)) : 0;
+            o.onProgress?.({
+              done: +(bi + 0.95 + 0.049 * frac).toFixed(3),
+              total: plan.brands.length,
+              label: `${key}: interactive (${prog.done}/${prog.total}) ${prog.label}`,
+            });
+          },
         });
         variant.files = { ...variant.files, ...built.files };
         if (built.warnings.length) {

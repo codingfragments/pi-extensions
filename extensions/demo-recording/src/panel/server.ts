@@ -62,6 +62,15 @@ export type PostRoute = (
   ctx?: RouteContext,
 ) => unknown | Promise<unknown>;
 
+export interface InteractiveTarget {
+  /** Absolute path to the variant's `interactive/` directory. */
+  dir: string;
+  /** Exact basename of the variant's rendered MP4 file (the only MP4 allowed beside index.html). */
+  fullName: string;
+  /** Project slug (used for attachment download filename). */
+  slug: string;
+}
+
 export interface PanelOptions {
   bus: EventBus;
   /** Preferred port; 0 = ephemeral. Falls back to the next free ports. */
@@ -76,8 +85,27 @@ export interface PanelOptions {
   postMaxBody?: Record<string, number>;
   /** Media roots: GET /media/<root>/<path> serves files below that directory. */
   media?: () => Record<string, string | undefined>;
+  /** Resolver for sandboxed interactive HTML walkthrough previews: GET /interactive/<cap>/<slug>/v<N>/<variant>/<file>. */
+  interactive?: (
+    slug: string,
+    version: number,
+    variantKey: string,
+  ) => InteractiveTarget | undefined;
   /** Override the token (tests). Defaults to 32 random bytes, hex. */
   token?: string;
+}
+
+/**
+ * Scoped 128-bit capability token for `/interactive/<cap>/<slug>/...` previews.
+ * Derived via HMAC-SHA256 from the panel session token and project slug so preview URLs
+ * NEVER expose the panel bearer token and cannot authenticate to `/api/*`, `/ws`, or `/media/*`.
+ */
+export function interactivePreviewCap(panelToken: string, projectSlug: string): string {
+  return crypto
+    .createHmac("sha256", panelToken)
+    .update(`interactive-preview-v1:${projectSlug}`)
+    .digest("hex")
+    .slice(0, 32);
 }
 
 export interface PanelHandle {
@@ -163,34 +191,46 @@ function readJson(
   });
 }
 
-function serveMedia(
+function pipeFileSafely(
   res: http.ServerResponse,
-  roots: Record<string, string | undefined>,
-  pathname: string,
-  range?: string,
+  file: string,
+  streamOpts?: { start?: number; end?: number },
 ): void {
-  const [, , rootName, ...rest] = pathname.split("/");
-  const base = rootName ? roots[rootName] : undefined;
-  const rel = decodeURIComponent(rest.join("/"));
-  if (!base || !rel) {
-    sendJson(res, 404, { error: "not found" });
+  const stream = fs.createReadStream(file, streamOpts);
+  const cleanup = () => {
+    if (!stream.destroyed) stream.destroy();
+  };
+  res.on("close", cleanup);
+  stream.on("error", () => {
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: "failed to read file" });
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
+function sendRangeFile(
+  res: http.ServerResponse,
+  file: string,
+  contentType: string,
+  range?: string,
+  extraHeaders: Record<string, string> = {},
+  headOnly = false,
+): void {
+  let size: number;
+  try {
+    size = fs.statSync(file).size;
+  } catch {
+    if (!res.headersSent) sendJson(res, 404, { error: "not found" });
     return;
   }
-  const root = path.resolve(base);
-  const file = path.resolve(root, rel);
-  if (
-    !file.startsWith(root + path.sep) ||
-    !MEDIA_EXT.has(path.extname(file).toLowerCase()) ||
-    !fs.existsSync(file)
-  ) {
-    sendJson(res, 404, { error: "not found" });
-    return;
-  }
-  const size = fs.statSync(file).size;
-  const headers = {
-    "content-type": MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream",
+  const headers: Record<string, string> = {
+    "content-type": contentType,
     "cache-control": "private, max-age=3600",
     "accept-ranges": "bytes",
+    ...extraHeaders,
   };
   // Byte ranges: video seeking (Safari won't play MP4 without them).
   const m = /^bytes=(\d*)-(\d*)$/.exec(String(range ?? ""));
@@ -210,13 +250,220 @@ function serveMedia(
     res.writeHead(206, {
       ...headers,
       "content-range": `bytes ${start}-${end}/${size}`,
-      "content-length": end - start + 1,
+      "content-length": String(end - start + 1),
     });
-    fs.createReadStream(file, { start, end }).pipe(res);
+    if (headOnly) {
+      res.end();
+      return;
+    }
+    pipeFileSafely(res, file, { start, end });
     return;
   }
-  res.writeHead(200, { ...headers, "content-length": size });
-  fs.createReadStream(file).pipe(res);
+  res.writeHead(200, { ...headers, "content-length": String(size) });
+  if (headOnly) {
+    res.end();
+    return;
+  }
+  pipeFileSafely(res, file);
+}
+
+function serveMedia(
+  res: http.ServerResponse,
+  roots: Record<string, string | undefined>,
+  pathname: string,
+  range?: string,
+): void {
+  const [, , rootName, ...rest] = pathname.split("/");
+  const base = rootName ? roots[rootName] : undefined;
+  let rel: string;
+  try {
+    rel = decodeURIComponent(rest.join("/"));
+  } catch {
+    sendJson(res, 400, { error: "bad path encoding" });
+    return;
+  }
+  if (!base || !rel) {
+    sendJson(res, 404, { error: "not found" });
+    return;
+  }
+  const root = path.resolve(base);
+  const file = path.resolve(root, rel);
+  if (
+    !file.startsWith(root + path.sep) ||
+    !MEDIA_EXT.has(path.extname(file).toLowerCase()) ||
+    !fs.existsSync(file)
+  ) {
+    sendJson(res, 404, { error: "not found" });
+    return;
+  }
+  // Mutable rebuilt archives (interactive.zip) must never serve stale cached bytes after a rebuild.
+  const extra: Record<string, string> =
+    path.basename(file) === "interactive.zip" ? { "cache-control": "no-store" } : {};
+  sendRangeFile(
+    res,
+    file,
+    MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream",
+    range,
+    extra,
+  );
+}
+
+/**
+ * Serve sandboxed interactive walkthrough previews (`index.html`, `standalone.html`, and the
+ * variant's exact sibling MP4) under `/interactive/<cap>/<slug>/v<N>/<variant>/<file>`.
+ * HTML responses carry `CSP: sandbox allow-scripts allow-downloads` (opaque origin `null`),
+ * isolating them completely from the panel origin, `sessionStorage`, and `/api/*`.
+ */
+function serveInteractive(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  token: string,
+  boundPort: () => number,
+  resolver?: PanelOptions["interactive"],
+): void {
+  try {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { "content-type": "text/plain" });
+      res.end("method not allowed");
+      return;
+    }
+    if (!resolver) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    // Exact 6-segment path: /interactive/<cap>/<slug>/v<N>/<variant>/<file>
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.length !== 6 || parts[0] !== "interactive") {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    let cap: string;
+    let slug: string;
+    let verSeg: string;
+    let variantKey: string;
+    let fileName: string;
+    try {
+      cap = decodeURIComponent(parts[1] ?? "");
+      slug = decodeURIComponent(parts[2] ?? "");
+      verSeg = decodeURIComponent(parts[3] ?? "");
+      variantKey = decodeURIComponent(parts[4] ?? "");
+      fileName = decodeURIComponent(parts[5] ?? "");
+    } catch {
+      sendJson(res, 400, { error: "bad path encoding" });
+      return;
+    }
+    if (!slug || !safeEqual(cap, interactivePreviewCap(token, slug))) {
+      sendJson(res, 401, { error: "unauthorized" });
+      return;
+    }
+    const vm = /^v(\d+)$/.exec(verSeg);
+    if (!vm) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    const version = Number(vm[1]);
+    if (
+      !fileName ||
+      fileName.includes("/") ||
+      fileName.includes("\\") ||
+      fileName === "." ||
+      fileName === ".."
+    ) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    const target = resolver(slug, version, variantKey);
+    if (!target) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    const isHtml = fileName === "index.html" || fileName === "standalone.html";
+    const isMp4 = fileName === target.fullName;
+    if (!isHtml && !isMp4) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    if (!fs.existsSync(target.dir)) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    const realDir = fs.realpathSync(target.dir);
+    const candidate = path.join(realDir, fileName);
+    if (!fs.existsSync(candidate)) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    const realFile = fs.realpathSync(candidate);
+    if (!realFile.startsWith(realDir + path.sep) || !fs.statSync(realFile).isFile()) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+
+    if (isMp4) {
+      sendRangeFile(
+        res,
+        realFile,
+        "video/mp4",
+        req.headers.range,
+        {
+          "cache-control": "private, max-age=300",
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "no-referrer",
+        },
+        req.method === "HEAD",
+      );
+      return;
+    }
+
+    const p = boundPort();
+    const mediaSrc =
+      fileName === "index.html"
+        ? `http://127.0.0.1:${p} http://localhost:${p} data: blob:`
+        : "data: blob:";
+    const csp = [
+      "sandbox allow-scripts allow-downloads",
+      "default-src 'none'",
+      "script-src 'unsafe-inline'",
+      "style-src 'unsafe-inline'",
+      "img-src data: blob:",
+      `media-src ${mediaSrc}`,
+      "font-src data:",
+      "connect-src 'none'",
+      "form-action 'none'",
+      "base-uri 'none'",
+      "frame-ancestors 'none'",
+    ].join("; ");
+
+    const headers: Record<string, string> = {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": csp,
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+    };
+    if (url.searchParams.get("download") === "1") {
+      const safeSlug = target.slug.replace(/[^a-zA-Z0-9._-]+/g, "-") || "demo";
+      const safeVar = variantKey.replace(/[^a-zA-Z0-9._-]+/g, "-") || "variant";
+      const suffix = fileName === "standalone.html" ? "standalone" : "showcase";
+      headers["content-disposition"] =
+        `attachment; filename="${safeSlug}-v${version}-${safeVar}-${suffix}.html"`;
+    }
+    const size = fs.statSync(realFile).size;
+    headers["content-length"] = String(size);
+    res.writeHead(200, headers);
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    pipeFileSafely(res, realFile);
+  } catch {
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: "failed to serve interactive preview" });
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  }
 }
 
 function listen(server: http.Server, port: number): Promise<number> {
@@ -237,6 +484,7 @@ function listen(server: http.Server, port: number): Promise<number> {
 
 export async function startPanel(opts: PanelOptions): Promise<PanelHandle> {
   const token = opts.token ?? crypto.randomBytes(32).toString("hex");
+  let boundPort = opts.port;
 
   const server = http.createServer((req, res) => {
     if (!isLoopbackHost(req.headers.host)) {
@@ -246,6 +494,9 @@ export async function startPanel(opts: PanelOptions): Promise<PanelHandle> {
     }
     const url = new URL(req.url ?? "/", `http://${HOST}`);
     if (url.pathname === "/api/health") return sendJson(res, 200, { ok: true });
+    if (url.pathname.startsWith("/interactive/")) {
+      return serveInteractive(req, res, url, token, () => boundPort, opts.interactive);
+    }
     if (url.pathname.startsWith("/media/")) {
       if (!safeEqual(tokenFrom(req, url), token))
         return sendJson(res, 401, { error: "unauthorized" });
@@ -329,6 +580,7 @@ export async function startPanel(opts: PanelOptions): Promise<PanelHandle> {
   for (let i = 0; i < attempts; i++) {
     try {
       port = await listen(server, opts.port === 0 ? 0 : opts.port + i);
+      boundPort = port;
       break;
     } catch (err) {
       lastErr = err;

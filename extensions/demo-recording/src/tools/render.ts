@@ -5,6 +5,7 @@
  * does those, in the panel's Render tab.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -266,18 +267,52 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
           if (v === undefined)
             throw new Error("No usable completed final render yet — render a final first.");
           const mode: Exclude<InteractiveMode, "none"> = params.interactive ?? "both";
-          const built = await buildInteractiveForRender({
-            projectDir: p.dir,
-            appDir: appDir(cfg.root, p.app.slug),
-            config: cfg,
-            version: v,
-            ...(params.variant ? { variantKey: params.variant } : {}),
-            mode,
-            ...(signal ? { signal } : {}),
-          });
+          const job = `interactive-v${v}-${crypto.randomUUID().slice(0, 8)}`;
+          let built: Awaited<ReturnType<typeof buildInteractiveForRender>>;
+          try {
+            built = await buildInteractiveForRender({
+              projectDir: p.dir,
+              appDir: appDir(cfg.root, p.app.slug),
+              config: cfg,
+              version: v,
+              ...(params.variant ? { variantKey: params.variant } : {}),
+              mode,
+              ...(signal ? { signal } : {}),
+              onProgress: (prog) => {
+                rt.bus.publish(
+                  "interactive.progress",
+                  {
+                    job,
+                    version: v,
+                    mode,
+                    done: prog.done,
+                    total: prog.total,
+                    label: prog.label,
+                    message: `render v${v} interactive (${prog.done}/${prog.total}): ${prog.label}`,
+                  },
+                  p.slug,
+                );
+              },
+            });
+          } catch (err) {
+            rt.bus.publish(
+              "interactive.failed",
+              {
+                job,
+                version: v,
+                mode,
+                by: "agent",
+                status: "failed",
+                message: `render v${v}: interactive failed — ${(err as Error).message}`,
+              },
+              p.slug,
+            );
+            throw err;
+          }
           rt.bus.publish(
             "render.interactive",
             {
+              job,
               version: v,
               by: "agent",
               mode,

@@ -1435,6 +1435,8 @@ dialog.ds-dialog::backdrop {
   inset-block-start: calc(100% + var(--space-1));
   z-index: var(--layer-drawer);
   min-inline-size: 18rem;
+  max-block-size: 70vh;
+  overflow-y: auto;
   margin: 0;
   padding: var(--space-2);
   list-style: none;

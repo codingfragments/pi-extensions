@@ -7,6 +7,7 @@
  * idempotently on `session_shutdown`.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -41,7 +42,13 @@ import { projectRoutes } from "./panel/project-routes.ts";
 import { questionRoutes } from "./panel/question-routes.ts";
 import { renderRoutes } from "./panel/render-routes.ts";
 import { panelRoutes } from "./panel/routes.ts";
-import { type GetRoute, type PanelHandle, type PostRoute, startPanel } from "./panel/server.ts";
+import {
+  type GetRoute,
+  type PanelHandle,
+  type PostRoute,
+  interactivePreviewCap,
+  startPanel,
+} from "./panel/server.ts";
 import { stageRoutes } from "./panel/stage-routes.ts";
 import { versionRoutes } from "./panel/version-routes.ts";
 import { voiceListRoutes } from "./panel/voice-list-routes.ts";
@@ -52,6 +59,7 @@ import { linkFixDraft } from "./qa/apply.ts";
 import { type Question, cancelAskedSince, questionText } from "./questions.ts";
 import { type ModelAccess, modelAccessFrom } from "./recorder/improvise.ts";
 import { renderDefaultsWords } from "./render/run.ts";
+import { readRender, variantPresent } from "./render/store.ts";
 import { PANEL_PREFIX } from "./roles.ts";
 import { startDesigner } from "./tools/designer.ts";
 import { readManifest } from "./tts/synthesize.ts";
@@ -125,6 +133,12 @@ export class Runtime {
   private config: DemoRecConfig | undefined;
   private panel: PanelHandle | undefined;
   private panelStarting: Promise<PanelHandle> | undefined;
+  private readonly panelToken = crypto.randomBytes(32).toString("hex");
+
+  /** Scoped 128-bit capability token for `/interactive/<cap>/<slug>/...` previews (never the panel bearer token). */
+  interactiveCap(slug: string): string {
+    return interactivePreviewCap(this.panel?.token ?? this.panelToken, slug);
+  }
   private activeSlug: string | undefined;
   private readonly resolve: (projectConfigFile?: string) => DemoRecConfig;
   private configKey = "";
@@ -648,6 +662,7 @@ export class Runtime {
       this.panelStarting = startPanel({
         bus: this.bus,
         port: this.getConfig().panelPort,
+        token: this.panelToken,
         getState: () => this.snapshot(),
         get: tables.get,
         post: tables.post,
@@ -660,6 +675,21 @@ export class Runtime {
             feedback: feedbackShotsDir(root),
           };
           return p ? { app: appDir(root, p.app.slug), project: p.dir, ...shared } : shared;
+        },
+        interactive: (slug, version, variantKey) => {
+          const p = this.activeProject();
+          if (!p || p.slug !== slug) return undefined;
+          const rec = readRender(p.dir, version);
+          if (!rec || rec.kind !== "final" || rec.status !== "done" || rec.deleted || rec.pruned) {
+            return undefined;
+          }
+          const v = rec.variants.find((x) => x.key === variantKey);
+          if (!v || !variantPresent(p.dir, v)) return undefined;
+          return {
+            dir: path.join(p.dir, v.dir, "interactive"),
+            fullName: path.basename(v.files.full),
+            slug: p.slug,
+          };
         },
       }).then((handle) => {
         this.panel = handle;

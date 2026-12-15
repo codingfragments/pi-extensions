@@ -530,6 +530,7 @@ export class Runtime {
     const brand = brandRoutes(this);
     const stages = stageRoutes({
       recording: () => !!this.jobs.running("record"),
+      defaultWorkers: () => this.getConfig().recording.workers,
       grant: (kind, project, target) => {
         this.grants.issue(kind, project, target, "panel");
       },

@@ -83,21 +83,40 @@ function recordingRow(events) {
       at: ev.seq,
     };
   const p = ev.data.progress;
+  // Notice-only `take.progress` events (e.g. headed 1-worker fallback) carry only `message` without a ProgressSnapshot.
+  if (!p?.scenes) {
+    return {
+      key: "take",
+      title: "Recording",
+      state: "running",
+      fraction: 0,
+      detail: ev.data.message ?? "starting…",
+      at: ev.seq,
+    };
+  }
+  const parallel = p.workers && p.workers.max > 1;
   const segments = p.scenes.map((s, i) => ({
     key: s.id,
     label: `${i + 1}. ${s.title}${s.attempt > 1 ? ` (retry ${s.attempt - 1})` : ""}`,
     weight: s.weight,
     done: s.done,
-    state: s.done >= 0.999 ? "done" : i + 1 === p.scene.index ? "current" : "todo",
+    // In parallel mode, mark every scene actively making progress as `current`.
+    state:
+      s.done >= 0.999
+        ? "done"
+        : i + 1 === p.scene.index || (parallel && s.done > 0)
+          ? "current"
+          : "todo",
     restarted: s.attempt > 1,
   }));
+  const workerNote = parallel ? ` · ${p.workers.active}/${p.workers.max} workers` : "";
   return {
     key: "take",
-    title: "Recording",
+    title: parallel ? `Recording · ${p.workers.max}w` : "Recording",
     state: "running",
     fraction: p.fraction,
     segments,
-    detail: `scene ${p.scene.index}/${p.scene.total} · step ${p.step.index}/${p.step.total} · ${p.step.label} · ${mmss(p.elapsedMs)} elapsed · ~${mmss(p.etaMs)} left`,
+    detail: `scene ${p.scene.index}/${p.scene.total} · step ${p.step.index}/${p.step.total} · ${p.step.label}${workerNote} · ${mmss(p.elapsedMs)} elapsed · ~${mmss(p.etaMs)} left`,
     at: ev.seq,
   };
 }

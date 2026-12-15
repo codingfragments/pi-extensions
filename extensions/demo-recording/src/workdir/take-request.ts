@@ -1,7 +1,9 @@
 /**
- * What the Recording tab's "Request a new take" asked for besides the take itself: today, whether to show the browser window (a real browser sometimes shows what a
- * hidden one hides). The Director records the take with demo_rec_record; this file is how the choice reaches that call even if the Director forgets to pass it on.
- * Consumed when the take starts.
+ * What the Recording tab's "Request a new take" asked for besides the take itself:
+ * whether to show the browser window (`headed`) and how many parallel recording
+ * workers to use (`workers`, 1..4; S6b). The Director records the take with
+ * `demo_rec_record`; this file is how the user's panel choices reach that call
+ * even if the Director forgets to pass them on. Consumed when the take starts.
  */
 
 import fs from "node:fs";
@@ -10,7 +12,22 @@ import path from "node:path";
 export interface TakeRequest {
   storyboard: number;
   headed: boolean;
+  /** Optional per-take parallel worker override (1..4; S6b). */
+  workers?: number;
   at: string;
+}
+
+/** Validate an optional parallel worker count (integer 1..4, rejecting booleans/arrays/objects). */
+export function checkWorkers(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  let n: number;
+  if (typeof raw === "number") n = raw;
+  else if (typeof raw === "string" && /^\s*\d+\s*$/.test(raw)) n = Number(raw.trim());
+  else throw new Error('"workers" must be a whole number from 1 to 4');
+  if (!Number.isInteger(n) || n < 1 || n > 4) {
+    throw new Error(`"workers" must be a whole number from 1 to 4 (got ${n})`);
+  }
+  return n;
 }
 
 const file = (projectDir: string) => path.join(projectDir, "take-request.json");
@@ -20,10 +37,14 @@ export function writeTakeRequest(
   r: Omit<TakeRequest, "at">,
   now = new Date(),
 ): void {
-  fs.writeFileSync(
-    file(projectDir),
-    `${JSON.stringify({ ...r, at: now.toISOString() }, null, 2)}\n`,
-  );
+  const workers = checkWorkers(r.workers);
+  const payload: TakeRequest = {
+    storyboard: r.storyboard,
+    headed: Boolean(r.headed),
+    ...(workers !== undefined ? { workers } : {}),
+    at: now.toISOString(),
+  };
+  fs.writeFileSync(file(projectDir), `${JSON.stringify(payload, null, 2)}\n`);
 }
 
 export function readTakeRequest(projectDir: string, storyboard?: number): TakeRequest | undefined {

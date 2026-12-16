@@ -42,7 +42,7 @@ export function healMessage(
           "You must NOT: record a take, approve anything, edit the brief, start another discovery, spend (text to speech, a take), or touch other scenes beyond what the fix needs. If the cause is not clear after the look, say so and write no draft: the user decides.",
         ]),
   );
-  if (r.notes) lines.push(`Notes: ${r.notes}`);
+  if (r.notes) lines.push(`${autopilot ? "Notes" : "Their notes"}: ${r.notes}`);
   return lines.join("\n");
 }
 

@@ -166,7 +166,9 @@ export function addIgnore(
     throw new Error("a reason is required: why is it fine to leave this alone?");
   if (o.scope === "scene" && !it.scene)
     throw new Error(
-      `${o.itemId} belongs to no scene: ignore it as a finding or for the whole project`,
+      it.check === "length"
+        ? `${o.itemId} belongs to no scene: ignore it as a finding or for the whole project`
+        : `${o.itemId} belongs to no scene: ignore it for the whole project`,
     );
   if (o.scope === "finding" && !it.scene && it.check !== "length")
     throw new Error(`${o.itemId} belongs to no scene: ignore it for the whole project`);

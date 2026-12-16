@@ -277,6 +277,7 @@ async function startFixtureServer() {
     res.end(`<!doctype html><html><body>
       <h1>Home</h1>
       <a href="/slow-hydrate">Open Slow Hydrating Dashboard</a>
+      <button id="async-nav" onclick="setTimeout(() => { location.href = '/slow-hydrate'; }, 60)">Async Redirect</button>
       <button id="quiet-btn">Quiet Click</button>
     </body></html>`);
   });
@@ -352,7 +353,7 @@ test(
           "      - do: goto",
           '        url: "/"',
           "      - do: click",
-          '        target: { role: link, name: "Open Slow Hydrating Dashboard" }',
+          '        target: { role: button, name: "Async Redirect" }',
           "      - do: click",
           '        target: { role: button, name: "Ready Action" }',
           "        settle: false",

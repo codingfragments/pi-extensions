@@ -72,6 +72,10 @@ export function effectiveStepSettleMs(
 export interface MainFrameNavTracker {
   /** Resolves once all currently tracked main-frame document navigations have finished/committed. */
   waitForPending: () => Promise<boolean>;
+  /** True if at least one main-frame document navigation is currently in flight. */
+  hasPending: () => boolean;
+  /** Monotonic count of main-frame document navigations started while tracking. */
+  navCount: () => number;
   /** True if at least one main-frame document navigation was started while tracking. */
   sawNavigation: () => boolean;
   /** Detach all listeners cleanly. */
@@ -80,12 +84,12 @@ export interface MainFrameNavTracker {
 
 /**
  * Track main-frame document navigation requests initiated during a step (e.g. clicking a link
- * whose server takes 800 ms to send response headers), so `waitForStability()` never
- * exits early with `"unchanged"` on the outgoing document while the destination is in flight.
+ * whose server takes 800 ms to send response headers, or an async JS redirect after click),
+ * so `waitForStability()` never exits early with `"unchanged"` on the outgoing document.
  */
 export function trackMainFrameNav(page: Page): MainFrameNavTracker {
   let pending = 0;
-  let saw = false;
+  let count = 0;
   let waiters: (() => void)[] = [];
 
   const notifyIfClear = () => {
@@ -98,7 +102,7 @@ export function trackMainFrameNav(page: Page): MainFrameNavTracker {
   const onRequest = (req: Request) => {
     try {
       if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
-        saw = true;
+        count += 1;
         pending += 1;
       }
     } catch {
@@ -126,9 +130,11 @@ export function trackMainFrameNav(page: Page): MainFrameNavTracker {
   }
 
   return {
-    sawNavigation: () => saw,
+    sawNavigation: () => count > 0,
+    hasPending: () => pending > 0,
+    navCount: () => count,
     waitForPending: () => {
-      if (pending <= 0) return Promise.resolve(saw);
+      if (pending <= 0) return Promise.resolve(count > 0);
       return new Promise<boolean>((resolve) => {
         waiters.push(() => resolve(true));
       });
@@ -220,39 +226,39 @@ export async function waitForStability(
     return Promise.race(racers);
   };
 
+  const awaitTrackedNav = async (): Promise<"none" | "loaded" | "cap" | "aborted"> => {
+    if (!opts.navTracker) return "none";
+    const pendingOutcome = await raceGuards(opts.navTracker.waitForPending());
+    if (pendingOutcome === "aborted" || pendingOutcome === "cap") return pendingOutcome;
+    if (pendingOutcome === true || opts.navTracker.sawNavigation()) {
+      urlChanged = true;
+      const left = Math.max(1, deadline - Date.now());
+      const loadOutcome = await raceGuards(
+        page
+          .waitForLoadState("load", { timeout: left })
+          .then(() => "loaded" as const)
+          .catch(() => "loaded" as const),
+      );
+      return loadOutcome;
+    }
+    return "none";
+  };
+
   try {
-    // If a main-frame document navigation was initiated by the step (e.g. slow response headers),
-    // wait for it to commit + load within our absolute deadline before probing the destination!
-    if (opts.navTracker) {
-      const pendingOutcome = await raceGuards(opts.navTracker.waitForPending());
-      if (pendingOutcome === "aborted" || pendingOutcome === "cap") {
+    // If a main-frame document navigation was initiated before probing, wait for it to commit + load first.
+    let handledNavCount = 0;
+    if (opts.navTracker && (opts.navTracker.hasPending() || opts.navTracker.sawNavigation())) {
+      const navRes = await awaitTrackedNav();
+      if (navRes === "aborted" || navRes === "cap") {
         return {
           waitedMs: Date.now() - startedAt,
-          reason: pendingOutcome,
+          reason: navRes,
           mutations: totalMutations,
           busySeen: anyBusy,
           urlChanged: urlChanged || opts.navTracker.sawNavigation(),
         };
       }
-      if (pendingOutcome === true || opts.navTracker.sawNavigation()) {
-        urlChanged = true;
-        const left = Math.max(1, deadline - Date.now());
-        const loadOutcome = await raceGuards(
-          page
-            .waitForLoadState("load", { timeout: left })
-            .then(() => "loaded" as const)
-            .catch(() => "loaded" as const),
-        );
-        if (loadOutcome === "aborted" || loadOutcome === "cap") {
-          return {
-            waitedMs: Date.now() - startedAt,
-            reason: loadOutcome,
-            mutations: totalMutations,
-            busySeen: anyBusy,
-            urlChanged,
-          };
-        }
-      }
+      handledNavCount = opts.navTracker.navCount();
     }
 
     for (let pass = 0; pass < 3; pass++) {
@@ -474,6 +480,27 @@ export async function waitForStability(
           urlChanged ||
           outcome.hrefChanged ||
           (opts.urlBefore !== undefined && page.url() !== opts.urlBefore);
+
+        // If an async JS redirect started a new main-frame navigation WHILE the DOM probe was running,
+        // wait for that destination document to commit + load and re-probe it instead of settling the old page!
+        if (
+          opts.navTracker &&
+          (opts.navTracker.hasPending() || opts.navTracker.navCount() > handledNavCount)
+        ) {
+          const navRes = await awaitTrackedNav();
+          if (navRes === "aborted" || navRes === "cap") {
+            return {
+              waitedMs: Date.now() - startedAt,
+              reason: navRes,
+              mutations: totalMutations,
+              busySeen: anyBusy,
+              urlChanged: true,
+            };
+          }
+          handledNavCount = opts.navTracker.navCount();
+          continue;
+        }
+
         return {
           waitedMs: Date.now() - startedAt,
           reason: outcome.reason,

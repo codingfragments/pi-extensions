@@ -197,7 +197,8 @@ function renderRow(events) {
   }
   if (ev.type === "render.progress" && String(ev.data?.label ?? "").startsWith("QA")) {
     const d = ev.data ?? {};
-    const frac = d.total > 0 ? Math.min(0.99, Math.max(0, (d.done ?? 0) / d.total)) : null;
+    const frac =
+      d.total > 0 && (d.done ?? 0) > 0 ? Math.min(0.99, Math.max(0, d.done / d.total)) : null;
     return {
       key: "render",
       title: "Quality check",

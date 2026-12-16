@@ -26,6 +26,11 @@ interface StepBase {
    */
   hold?: number;
   /**
+   * Post-step stability check override (Item 30, R3-23): `false` disables it for this step,
+   * or a duration in ms (0..15000) sets an explicit cap overriding scene/config defaults.
+   */
+  settle?: false | number;
+  /**
    * The director's intent for this moment, free text (S5 part 6, D32), e.g.
    * "the EMEA outlier is the story". Annotations are chosen later, in the
    * Annotations stage; this is only a hint for the annotation designer.
@@ -82,6 +87,11 @@ export interface Scene {
   /** The director's intent for the whole scene (D32), e.g. "show that search is name-only". */
   emphasis?: string;
   deep_link?: string;
+  /**
+   * Post-navigation stability check override for steps in this scene (Item 30, R3-23):
+   * `false` disables it, or a duration in ms (0..15000) overrides `recording.settleMaxMs`.
+   */
+  settle?: false | number;
   /**
    * How long this scene should be in the take, ms (item 22): the Director plans the scenes' times to the length budget, weighted by importance. When the steps end early
    * the recorder holds (at the steps with `hold`, else at the end) until the time is met, within the hold caps; a scene that runs longer is never cut.

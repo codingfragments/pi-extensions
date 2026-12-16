@@ -323,6 +323,7 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             stepDeadlineMinMs: cfg.recording.stepDeadlineMinSec * 1000,
             maxStalls: cfg.recording.maxStalls,
             maxInFlightFixes: cfg.recording.maxInFlightFixes,
+            settleMaxMs: cfg.recording.settleMaxMs,
             policy,
             ...(modelFixer ? { modelFixer } : {}),
             browserMemoryMb: cfg.recording.browserMemoryMb,

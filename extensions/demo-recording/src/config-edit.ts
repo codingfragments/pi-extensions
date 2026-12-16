@@ -71,6 +71,8 @@ export const CONFIG_DOCS: Record<string, string> = {
     "How many obvious minor target or navigation mismatches a take may repair in-flight (0 to 10, default 3; 0 = off). Past this cap the take fails normally and recommends discovery. Every in-flight fix writes a new unapproved bugfix storyboard draft and warns at the end.",
   "recording.workers":
     "Opt-in parallel browser workers for recording independent scenes (1 to 4, default 1 = serial; S6b). Independent read-only deep_link scenes record concurrently and stitch into one continuous take; state-changing scenes run as serial barriers. Headed takes always run with 1 worker.",
+  "recording.settleMaxMs":
+    "Adaptive post-navigation stability cap in milliseconds (0 to 15000, default 2500; 0 = off; R3-23). Waits for DOM mutations and visible busy spinners to clear after navigation/state-changing steps; quiet pages exit early. Override per scene or step with `settle: false` or `settle: 3s`.",
   "recording.browserMemoryMb":
     "Cap for one page's JavaScript heap in the recording browser, in megabytes (0 to 65536, 0 = Chromium's own limit).",
   "recording.keepFrames": "Keep raw JPEG frames after encoding (raw.mp4 is the master).",

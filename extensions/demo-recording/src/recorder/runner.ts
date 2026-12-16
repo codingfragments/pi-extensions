@@ -64,6 +64,7 @@ import {
   estimateStepMs,
 } from "./progress.ts";
 import { replayHazards } from "./replay-guard.ts";
+import { DEFAULT_SETTLE_MAX_MS, resolveSettleMs, waitForStability } from "./settle.ts";
 import { describeTarget, locate, resolveBox } from "./targets.ts";
 
 export interface FaultInjection {
@@ -169,6 +170,8 @@ export interface RecordOptions {
   maxStalls?: number;
   /** Minor target/nav mismatches repaired in-flight per take (default 3; 0 = off). */
   maxInFlightFixes?: number;
+  /** Adaptive post-navigation stability cap in ms (default 2500; 0 = off; Item 30, R3-23). */
+  settleMaxMs?: number;
   /** App safety policy for gating in-flight target replacements (same-or-safer level, never blocked). */
   policy?: Policy;
   /** Optional fast 1-step model fallback for in-flight target repair when deterministic ARIA matching finds nothing. */
@@ -263,7 +266,8 @@ class StepStalledError extends Error {
 export function stepDeadlineMs(step: Step, minMs: number, slackMs = 30_000): number {
   if (!(minMs > 0)) return 0;
   const own = step.do === "wait" && step.timeout ? step.timeout + 15_000 : 0;
-  return Math.max(minMs, estimateStepMs(step) * 3 + slackMs, own);
+  const settleMargin = typeof step.settle === "number" ? step.settle : 0;
+  return Math.max(minMs, estimateStepMs(step) * 3 + slackMs + settleMargin, own);
 }
 
 function boxOf(
@@ -432,16 +436,36 @@ class StepRunner {
     return box;
   }
 
-  async run(c: RunCtx, step: Step, scene: string, index: number): Promise<void> {
+  async run(
+    c: RunCtx,
+    step: Step,
+    scene: string,
+    index: number,
+    sceneSettle?: false | number,
+  ): Promise<void> {
     const at = { scene, step: index };
     const mark = step.mark ? { mark: step.mark } : {};
+    const urlBefore = c.page.url();
     // For the settled-box check after the step (steps that act on a target).
     let target: Target | undefined;
     let actedBox: TakeEvent["box"] | undefined;
+    const settleMs = resolveSettleMs(
+      step.settle,
+      sceneSettle,
+      this.opts.settleMaxMs ?? DEFAULT_SETTLE_MAX_MS,
+    );
     switch (step.do) {
       case "goto": {
         await c.page.goto(new URL(step.url, this.opts.baseUrl).toString(), { waitUntil: "load" });
-        if (!c.fast) await waitForDomQuiet(c.page, 300, 3000);
+        if (!c.fast && settleMs > 0) {
+          const res = await waitForStability(c.page, {
+            maxMs: settleMs,
+            urlBefore,
+            forceCheck: true,
+            ...(this.opts.signal ? { signal: this.opts.signal } : {}),
+          });
+          this.emit(c, "settled", { ...at, data: { ...res } });
+        }
         this.emit(c, "navigate", { ...at, ...mark, data: { url: c.page.url() } });
         break;
       }
@@ -550,6 +574,19 @@ class StepRunner {
         this.emit(c, "scroll-end", { ...at });
         break;
       }
+    }
+    // Adaptive post-step stability check (Item 30, R3-23) for navigation-capable steps or explicit step `settle:`.
+    const mayNavigate =
+      step.do === "click" || step.do === "press" || step.do === "type" || step.do === "improvise";
+    const explicitStepSettle = typeof step.settle === "number" && step.settle > 0;
+    if (!c.fast && step.do !== "goto" && settleMs > 0 && (mayNavigate || explicitStepSettle)) {
+      const res = await waitForStability(c.page, {
+        maxMs: settleMs,
+        urlBefore,
+        forceCheck: explicitStepSettle,
+        ...(this.opts.signal ? { signal: this.opts.signal } : {}),
+      });
+      this.emit(c, "settled", { ...at, data: { ...res } });
     }
     this.afterStep(c, scene, index, target, actedBox, step.mark);
     await this.dwell(c, step.dwell ?? DEFAULT_DWELL[step.do]);
@@ -1051,7 +1088,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
               await withDeadline(
                 `scene ${scene.id} step ${i + 1} (${step.do})`,
                 allowedMs,
-                () => runner.run(c, step, scene.id, i),
+                () => runner.run(c, step, scene.id, i, scene.settle),
                 opts.signal,
               );
             } catch (err) {
@@ -1124,6 +1161,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
                           { do: "click", target: proposed.prepClick as Target },
                           scene.id,
                           i,
+                          scene.settle,
                         ),
                       opts.signal,
                     );
@@ -1132,7 +1170,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
                   await withDeadline(
                     `scene ${scene.id} step ${i + 1} (${step.do})`,
                     allowedMs,
-                    () => runner.run(c, repairedStep, scene.id, i),
+                    () => runner.run(c, repairedStep, scene.id, i, scene.settle),
                     opts.signal,
                   );
                 } else {

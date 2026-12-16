@@ -1,15 +1,17 @@
 /**
  * Adaptive stability check after navigation / state-changing steps (Item 30, R3-23).
  *
- * Waits for the DOM to go quiet and visible busy indicators (spinners, progressbars,
- * aria-busy regions) to clear within a tight cap — without blocking forever on apps
- * that poll over the network, and with an adaptive fast-exit when nothing changed.
+ * Waits for the DOM to go quiet (including text-only characterData mutations and SPA
+ * route changes) and visible in-viewport busy indicators to clear within a single strict
+ * host-enforced cap — without blocking forever on polling apps, leaking abort listeners,
+ * or misclassifying pending full-page navigations as "unchanged".
  *
- * Precedence for the time cap: `step.settle` → `scene.settle` → `recording.settleMaxMs`.
+ * Precedence: `step.settle` → `scene.settle` → `recording.settleMaxMs`.
  * Setting `settle: false` (or `0`) disables the check for that step, scene, or project.
  */
 
-import type { Page } from "playwright";
+import type { Page, Request } from "playwright";
+import type { Step } from "../storyboard/types.ts";
 
 export const DEFAULT_SETTLE_MAX_MS = 2500;
 export const MAX_SETTLE_MS = 15_000;
@@ -26,7 +28,7 @@ export interface SettleResult {
   urlChanged: boolean;
 }
 
-/** Resolve the effective stability cap (ms) from step → scene → config default. */
+/** Resolve the configured cap (ms) from step → scene → config default. */
 export function resolveSettleMs(
   stepSettle: false | number | undefined,
   sceneSettle: false | number | undefined,
@@ -37,6 +39,110 @@ export function resolveSettleMs(
   const raw = chosen !== undefined ? chosen : configMaxMs;
   if (!Number.isFinite(raw) || raw <= 0) return 0;
   return Math.min(MAX_SETTLE_MS, Math.round(raw));
+}
+
+/** True when a step kind can trigger navigation or async UI hydration by default. */
+export function isNavigationCapableStep(step: Step): boolean {
+  return (
+    step.do === "goto" ||
+    step.do === "click" ||
+    step.do === "press" ||
+    step.do === "type" ||
+    step.do === "improvise"
+  );
+}
+
+/**
+ * Single source of truth for the effective stability budget of a step (used by BOTH
+ * execution in `StepRunner` AND watchdog allowance in `stepDeadlineMs`).
+ * Non-navigation steps (`move`, `hover`, `pause`, `wait`, `scroll`) only settle when
+ * given an explicit positive `step.settle`.
+ */
+export function effectiveStepSettleMs(
+  step: Step,
+  sceneSettle: false | number | undefined,
+  configMaxMs = DEFAULT_SETTLE_MAX_MS,
+): number {
+  const eligible =
+    isNavigationCapableStep(step) || (typeof step.settle === "number" && step.settle > 0);
+  if (!eligible) return 0;
+  return resolveSettleMs(step.settle, sceneSettle, configMaxMs);
+}
+
+export interface MainFrameNavTracker {
+  /** Resolves once all currently tracked main-frame document navigations have finished/committed. */
+  waitForPending: () => Promise<boolean>;
+  /** True if at least one main-frame document navigation was started while tracking. */
+  sawNavigation: () => boolean;
+  /** Detach all listeners cleanly. */
+  dispose: () => void;
+}
+
+/**
+ * Track main-frame document navigation requests initiated during a step (e.g. clicking a link
+ * whose server takes 800 ms to send response headers), so `waitForStability()` never
+ * exits early with `"unchanged"` on the outgoing document while the destination is in flight.
+ */
+export function trackMainFrameNav(page: Page): MainFrameNavTracker {
+  let pending = 0;
+  let saw = false;
+  let waiters: (() => void)[] = [];
+
+  const notifyIfClear = () => {
+    if (pending > 0) return;
+    const list = waiters;
+    waiters = [];
+    for (const fn of list) fn();
+  };
+
+  const onRequest = (req: Request) => {
+    try {
+      if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
+        saw = true;
+        pending += 1;
+      }
+    } catch {
+      // frame may already be detached
+    }
+  };
+  const onDone = (req: Request) => {
+    try {
+      if (req.isNavigationRequest() && req.frame() === page.mainFrame() && pending > 0) {
+        pending -= 1;
+        notifyIfClear();
+      }
+    } catch {
+      if (pending > 0) {
+        pending = 0;
+        notifyIfClear();
+      }
+    }
+  };
+
+  if (typeof page.on === "function") {
+    page.on("request", onRequest);
+    page.on("requestfinished", onDone);
+    page.on("requestfailed", onDone);
+  }
+
+  return {
+    sawNavigation: () => saw,
+    waitForPending: () => {
+      if (pending <= 0) return Promise.resolve(saw);
+      return new Promise<boolean>((resolve) => {
+        waiters.push(() => resolve(true));
+      });
+    },
+    dispose: () => {
+      if (typeof page.off === "function") {
+        page.off("request", onRequest);
+        page.off("requestfinished", onDone);
+        page.off("requestfailed", onDone);
+      }
+      pending = 0;
+      notifyIfClear();
+    },
+  };
 }
 
 function isContextDestroyed(err: unknown): boolean {
@@ -54,16 +160,15 @@ interface ProbeOut {
 }
 
 /**
- * Wait adaptively for DOM quietness + visible busy indicators to clear within `maxMs`.
+ * Wait adaptively for DOM quietness + visible in-viewport busy indicators to clear within `maxMs`.
  *
- * - If `maxMs <= 0`, returns immediately (`reason: "skipped"`).
- * - If `!forceCheck` and the URL did not change, observes for `detectMs` (default 150 ms):
- *   when zero DOM mutations occur and no visible busy indicator is active, exits early
- *   (`reason: "unchanged"`) so quiet interactions pay minimal cost.
- * - Otherwise waits until the DOM has been mutation-free for `quietMs` (default 250 ms)
- *   AND no visible busy indicator is present, strictly capped at `maxMs` (`reason: "cap"`).
- * - Survives mid-flight full-page navigations that destroy the JS context by waiting for
- *   `"load"` within the remaining budget and continuing the settle pass.
+ * Guarantees:
+ * - Single absolute host-side deadline (`startedAt + maxMs`) enforced across pending-nav waits,
+ *   DOM evaluation, and context-destroyed load recovery.
+ * - Single abort subscription cleaned up unconditionally in `finally` (zero listener leaks).
+ * - Watches childList, characterData (text-only updates), selected attributes, and SPA `location.href`
+ *   changes (resetting the quiet window on route change).
+ * - Checks ancestor opacity + viewport intersection so hidden or offscreen spinners never stall.
  */
 export async function waitForStability(
   page: Page,
@@ -73,6 +178,7 @@ export async function waitForStability(
     detectMs?: number;
     urlBefore?: string;
     forceCheck?: boolean;
+    navTracker?: MainFrameNavTracker;
     signal?: AbortSignal;
   },
 ): Promise<SettleResult> {
@@ -85,206 +191,71 @@ export async function waitForStability(
   }
 
   const startedAt = Date.now();
+  const deadline = startedAt + maxMs;
   const quietMs = Math.max(50, Math.min(opts.quietMs ?? SETTLE_QUIET_MS, maxMs));
   const detectMs = Math.max(50, Math.min(opts.detectMs ?? SETTLE_DETECT_MS, maxMs));
   let urlChanged = opts.urlBefore !== undefined && page.url() !== opts.urlBefore;
   let totalMutations = 0;
   let anyBusy = false;
 
-  for (let pass = 0; pass < 3; pass++) {
-    if (opts.signal?.aborted) {
-      return {
-        waitedMs: Date.now() - startedAt,
-        reason: "aborted",
-        mutations: totalMutations,
-        busySeen: anyBusy,
-        urlChanged,
-      };
-    }
-    const remaining = maxMs - (Date.now() - startedAt);
-    if (remaining <= 20) {
-      return {
-        waitedMs: Date.now() - startedAt,
-        reason: "cap",
-        mutations: totalMutations,
-        busySeen: anyBusy,
-        urlChanged,
-      };
-    }
+  // Single abort subscription + single host-side absolute deadline timer for the whole call.
+  let resolveAbort: (() => void) | undefined;
+  const onAbort = () => resolveAbort?.();
+  const abortPromise = opts.signal
+    ? new Promise<"aborted">((resolve) => {
+        resolveAbort = () => resolve("aborted");
+        if (opts.signal?.aborted) resolve("aborted");
+        else opts.signal?.addEventListener("abort", onAbort, { once: true });
+      })
+    : undefined;
 
-    const forceThisPass = Boolean(opts.forceCheck || urlChanged || pass > 0);
-    const abortPromise = opts.signal
-      ? new Promise<"aborted">((resolve) => {
-          if (opts.signal?.aborted) return resolve("aborted");
-          opts.signal?.addEventListener("abort", () => resolve("aborted"), { once: true });
-        })
-      : undefined;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const deadlinePromise = new Promise<"cap">((resolve) => {
+    deadlineTimer = setTimeout(() => resolve("cap"), maxMs);
+  });
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const capFallback = new Promise<"cap-fallback">((resolve) => {
-      timer = setTimeout(() => resolve("cap-fallback"), remaining + 250);
-    });
+  const raceGuards = <T>(work: Promise<T>): Promise<T | "cap" | "aborted"> => {
+    const racers: Promise<T | "cap" | "aborted">[] = [work, deadlinePromise];
+    if (abortPromise) racers.push(abortPromise);
+    return Promise.race(racers);
+  };
 
-    try {
-      const evalPromise = page.evaluate(
-        ({ budgetMs, qMs, dMs, force }) =>
-          new Promise<ProbeOut>((resolve) => {
-            // Browser globals (project tsconfig targets Node without lib.dom)
-            const g = globalThis as unknown as {
-              location: { href: string };
-              document: {
-                documentElement: unknown;
-                body: unknown;
-                querySelectorAll: (sel: string) => Iterable<{
-                  getBoundingClientRect: () => { width: number; height: number };
-                }>;
-              };
-              getComputedStyle: (el: unknown) => {
-                display: string;
-                visibility: string;
-                opacity: string;
-              };
-              MutationObserver: new (
-                cb: (records: { length: number }) => void,
-              ) => {
-                observe: (target: unknown, opts: Record<string, unknown>) => void;
-                disconnect: () => void;
-              };
-            };
-            const t0 = performance.now();
-            const startHref = g.location.href;
-            let mutations = 0;
-            let lastActivity = t0;
-            let busySeen = false;
-            let done = false;
-
-            const BUSY_SELECTOR =
-              '[aria-busy="true"], [role="progressbar"], [data-loading="true"], .spinner, .loading-spinner';
-
-            const hasVisibleBusy = () => {
-              const nodes = g.document.querySelectorAll(BUSY_SELECTOR);
-              for (const el of nodes) {
-                const r = el.getBoundingClientRect();
-                if (r.width <= 0 || r.height <= 0) continue;
-                const cs = g.getComputedStyle(el);
-                if (cs.display === "none" || cs.visibility === "hidden") continue;
-                if (Number.parseFloat(cs.opacity || "1") <= 0.05) continue;
-                return true;
-              }
-              return false;
-            };
-
-            if (hasVisibleBusy()) {
-              busySeen = true;
-              lastActivity = performance.now();
-            }
-
-            const obs = new g.MutationObserver((records) => {
-              mutations += records.length;
-              lastActivity = performance.now();
-            });
-            const root = g.document.documentElement || g.document.body;
-            if (root) {
-              obs.observe(root, {
-                childList: true,
-                subtree: true,
-                attributes: true,
-                attributeFilter: ["aria-busy", "class", "hidden", "style", "data-loading"],
-              });
-            }
-
-            const finish = (reason: ProbeOut["reason"]) => {
-              if (done) return;
-              done = true;
-              clearInterval(poll);
-              clearTimeout(hardCap);
-              obs.disconnect();
-              resolve({
-                reason,
-                mutations,
-                busySeen,
-                hrefChanged: g.location.href !== startHref,
-              });
-            };
-
-            const hardCap = setTimeout(() => finish("cap"), budgetMs);
-
-            const poll = setInterval(() => {
-              const now = performance.now();
-              const hrefChanged = g.location.href !== startHref;
-              const busy = hasVisibleBusy();
-              if (busy) {
-                busySeen = true;
-                lastActivity = now;
-              }
-              const elapsed = now - t0;
-              if (
-                !force &&
-                !hrefChanged &&
-                !busy &&
-                !busySeen &&
-                mutations === 0 &&
-                elapsed >= dMs
-              ) {
-                finish("unchanged");
-                return;
-              }
-              if (!busy && now - lastActivity >= qMs) {
-                finish("quiet");
-                return;
-              }
-              if (elapsed >= budgetMs) {
-                finish("cap");
-              }
-            }, 35);
-          }),
-        {
-          budgetMs: remaining,
-          qMs: Math.min(quietMs, remaining),
-          dMs: Math.min(detectMs, remaining),
-          force: forceThisPass,
-        },
-      );
-
-      const racers: Promise<ProbeOut | "cap-fallback" | "aborted">[] = [evalPromise, capFallback];
-      if (abortPromise) racers.push(abortPromise);
-      const outcome = await Promise.race(racers);
-      if (timer) clearTimeout(timer);
-
-      if (outcome === "aborted") {
+  try {
+    // If a main-frame document navigation was initiated by the step (e.g. slow response headers),
+    // wait for it to commit + load within our absolute deadline before probing the destination!
+    if (opts.navTracker) {
+      const pendingOutcome = await raceGuards(opts.navTracker.waitForPending());
+      if (pendingOutcome === "aborted" || pendingOutcome === "cap") {
         return {
           waitedMs: Date.now() - startedAt,
-          reason: "aborted",
+          reason: pendingOutcome,
           mutations: totalMutations,
           busySeen: anyBusy,
-          urlChanged,
+          urlChanged: urlChanged || opts.navTracker.sawNavigation(),
         };
       }
-      if (outcome === "cap-fallback") {
-        return {
-          waitedMs: Date.now() - startedAt,
-          reason: "cap",
-          mutations: totalMutations,
-          busySeen: anyBusy,
-          urlChanged,
-        };
+      if (pendingOutcome === true || opts.navTracker.sawNavigation()) {
+        urlChanged = true;
+        const left = Math.max(1, deadline - Date.now());
+        const loadOutcome = await raceGuards(
+          page
+            .waitForLoadState("load", { timeout: left })
+            .then(() => "loaded" as const)
+            .catch(() => "loaded" as const),
+        );
+        if (loadOutcome === "aborted" || loadOutcome === "cap") {
+          return {
+            waitedMs: Date.now() - startedAt,
+            reason: loadOutcome,
+            mutations: totalMutations,
+            busySeen: anyBusy,
+            urlChanged,
+          };
+        }
       }
+    }
 
-      totalMutations += outcome.mutations;
-      anyBusy = anyBusy || outcome.busySeen;
-      urlChanged =
-        urlChanged ||
-        outcome.hrefChanged ||
-        (opts.urlBefore !== undefined && page.url() !== opts.urlBefore);
-      return {
-        waitedMs: Date.now() - startedAt,
-        reason: outcome.reason,
-        mutations: totalMutations,
-        busySeen: anyBusy,
-        urlChanged,
-      };
-    } catch (err) {
-      if (timer) clearTimeout(timer);
+    for (let pass = 0; pass < 3; pass++) {
       if (opts.signal?.aborted) {
         return {
           waitedMs: Date.now() - startedAt,
@@ -294,13 +265,259 @@ export async function waitForStability(
           urlChanged,
         };
       }
-      if (isContextDestroyed(err)) {
-        // Full-page navigation destroyed the context mid-probe: wait briefly for load within budget and re-check.
-        urlChanged = true;
-        const left = maxMs - (Date.now() - startedAt);
-        if (left > 50) {
-          await page.waitForLoadState("load", { timeout: left }).catch(() => {});
-          continue;
+      const remaining = deadline - Date.now();
+      if (remaining <= 15) {
+        return {
+          waitedMs: Date.now() - startedAt,
+          reason: "cap",
+          mutations: totalMutations,
+          busySeen: anyBusy,
+          urlChanged,
+        };
+      }
+
+      const forceThisPass = Boolean(opts.forceCheck || urlChanged || pass > 0);
+      // Reserve small delivery headroom inside the requested cap so browser-side timeout stays within `maxMs`.
+      const innerBudget = Math.max(10, remaining - 20);
+
+      try {
+        const evalPromise = page.evaluate(
+          ({ budgetMs, qMs, dMs, force }) =>
+            new Promise<ProbeOut>((resolve) => {
+              // Browser globals (project tsconfig targets Node without lib.dom)
+              const g = globalThis as unknown as {
+                innerWidth: number;
+                innerHeight: number;
+                location: { href: string };
+                document: {
+                  documentElement: unknown;
+                  body: unknown;
+                  querySelectorAll: (sel: string) => Iterable<{
+                    parentElement: unknown;
+                    getBoundingClientRect: () => {
+                      width: number;
+                      height: number;
+                      top: number;
+                      bottom: number;
+                      left: number;
+                      right: number;
+                    };
+                    checkVisibility?: (opts?: {
+                      checkOpacity?: boolean;
+                      checkVisibilityCSS?: boolean;
+                    }) => boolean;
+                  }>;
+                };
+                getComputedStyle: (el: unknown) => {
+                  display: string;
+                  visibility: string;
+                  opacity: string;
+                };
+                MutationObserver: new (
+                  cb: (records: { length: number }) => void,
+                ) => {
+                  observe: (target: unknown, opts: Record<string, unknown>) => void;
+                  disconnect: () => void;
+                };
+              };
+              const t0 = performance.now();
+              const startHref = g.location.href;
+              let lastHref = startHref;
+              let hrefChanged = false;
+              let mutations = 0;
+              let lastActivity = t0;
+              let busySeen = false;
+              let done = false;
+
+              const BUSY_SELECTOR =
+                '[aria-busy="true"], [role="progressbar"], [data-loading="true"], .spinner, .loading-spinner';
+
+              const isActuallyVisible = (el: {
+                parentElement: unknown;
+                getBoundingClientRect: () => {
+                  width: number;
+                  height: number;
+                  top: number;
+                  bottom: number;
+                  left: number;
+                  right: number;
+                };
+                checkVisibility?: (opts?: {
+                  checkOpacity?: boolean;
+                  checkVisibilityCSS?: boolean;
+                }) => boolean;
+              }) => {
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                // Must intersect the visible viewport (offscreen spinners never stall recording).
+                if (
+                  r.bottom <= 0 ||
+                  r.right <= 0 ||
+                  r.top >= g.innerHeight ||
+                  r.left >= g.innerWidth
+                ) {
+                  return false;
+                }
+                if (typeof el.checkVisibility === "function") {
+                  if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+                    return false;
+                  }
+                }
+                // Walk ancestors to catch low-opacity containers (<= 0.05) even where checkVisibility only catches exact 0.
+                let cur: unknown = el;
+                while (cur) {
+                  const cs = g.getComputedStyle(cur);
+                  if (cs.display === "none" || cs.visibility === "hidden") return false;
+                  if (Number.parseFloat(cs.opacity || "1") <= 0.05) return false;
+                  cur = (cur as { parentElement?: unknown }).parentElement ?? null;
+                }
+                return true;
+              };
+
+              const hasVisibleBusy = () => {
+                const nodes = g.document.querySelectorAll(BUSY_SELECTOR);
+                for (const el of nodes) {
+                  if (isActuallyVisible(el)) return true;
+                }
+                return false;
+              };
+
+              if (hasVisibleBusy()) {
+                busySeen = true;
+                lastActivity = performance.now();
+              }
+
+              const obs = new g.MutationObserver((records) => {
+                mutations += records.length;
+                lastActivity = performance.now();
+              });
+              const root = g.document.documentElement || g.document.body;
+              if (root) {
+                obs.observe(root, {
+                  childList: true,
+                  subtree: true,
+                  characterData: true,
+                  attributes: true,
+                  attributeFilter: ["aria-busy", "class", "hidden", "style", "data-loading"],
+                });
+              }
+
+              const finish = (reason: ProbeOut["reason"]) => {
+                if (done) return;
+                done = true;
+                clearInterval(poll);
+                clearTimeout(hardCap);
+                obs.disconnect();
+                resolve({ reason, mutations, busySeen, hrefChanged });
+              };
+
+              const hardCap = setTimeout(() => finish("cap"), budgetMs);
+
+              const poll = setInterval(() => {
+                const now = performance.now();
+                const curHref = g.location.href;
+                if (curHref !== lastHref) {
+                  hrefChanged = true;
+                  lastHref = curHref;
+                  lastActivity = now;
+                }
+                const busy = hasVisibleBusy();
+                if (busy) {
+                  busySeen = true;
+                  lastActivity = now;
+                }
+                const elapsed = now - t0;
+                if (
+                  !force &&
+                  !hrefChanged &&
+                  !busy &&
+                  !busySeen &&
+                  mutations === 0 &&
+                  elapsed >= dMs
+                ) {
+                  finish("unchanged");
+                  return;
+                }
+                if (!busy && now - lastActivity >= qMs) {
+                  finish("quiet");
+                  return;
+                }
+                if (elapsed >= budgetMs) {
+                  finish("cap");
+                }
+              }, 30);
+            }),
+          {
+            budgetMs: innerBudget,
+            qMs: Math.min(quietMs, innerBudget),
+            dMs: Math.min(detectMs, innerBudget),
+            force: forceThisPass,
+          },
+        );
+        // Prevent unhandled rejection if deadline/abort wins before a context-destroyed evaluate rejects.
+        evalPromise.catch(() => {});
+
+        const outcome = await raceGuards(evalPromise);
+        if (outcome === "aborted" || outcome === "cap") {
+          return {
+            waitedMs: Date.now() - startedAt,
+            reason: outcome,
+            mutations: totalMutations,
+            busySeen: anyBusy,
+            urlChanged,
+          };
+        }
+
+        totalMutations += outcome.mutations;
+        anyBusy = anyBusy || outcome.busySeen;
+        urlChanged =
+          urlChanged ||
+          outcome.hrefChanged ||
+          (opts.urlBefore !== undefined && page.url() !== opts.urlBefore);
+        return {
+          waitedMs: Date.now() - startedAt,
+          reason: outcome.reason,
+          mutations: totalMutations,
+          busySeen: anyBusy,
+          urlChanged,
+        };
+      } catch (err) {
+        if (opts.signal?.aborted) {
+          return {
+            waitedMs: Date.now() - startedAt,
+            reason: "aborted",
+            mutations: totalMutations,
+            busySeen: anyBusy,
+            urlChanged,
+          };
+        }
+        if (isContextDestroyed(err)) {
+          urlChanged = true;
+          const left = deadline - Date.now();
+          if (left > 30) {
+            const loadPromise = page
+              .waitForLoadState("load", { timeout: left })
+              .then(() => "loaded" as const)
+              .catch(() => "loaded" as const);
+            const loadOutcome = await raceGuards(loadPromise);
+            if (loadOutcome === "aborted" || loadOutcome === "cap") {
+              return {
+                waitedMs: Date.now() - startedAt,
+                reason: loadOutcome,
+                mutations: totalMutations,
+                busySeen: anyBusy,
+                urlChanged,
+              };
+            }
+            continue;
+          }
+          return {
+            waitedMs: Date.now() - startedAt,
+            reason: "cap",
+            mutations: totalMutations,
+            busySeen: anyBusy,
+            urlChanged,
+          };
         }
         return {
           waitedMs: Date.now() - startedAt,
@@ -310,22 +527,17 @@ export async function waitForStability(
           urlChanged,
         };
       }
-      // Page closed or detached unexpectedly: stop waiting without masking caller errors.
-      return {
-        waitedMs: Date.now() - startedAt,
-        reason: "cap",
-        mutations: totalMutations,
-        busySeen: anyBusy,
-        urlChanged,
-      };
     }
-  }
 
-  return {
-    waitedMs: Date.now() - startedAt,
-    reason: "cap",
-    mutations: totalMutations,
-    busySeen: anyBusy,
-    urlChanged,
-  };
+    return {
+      waitedMs: Date.now() - startedAt,
+      reason: "cap",
+      mutations: totalMutations,
+      busySeen: anyBusy,
+      urlChanged,
+    };
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+    opts.signal?.removeEventListener("abort", onAbort);
+  }
 }

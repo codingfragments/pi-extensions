@@ -165,6 +165,7 @@ test("S2 tools: registered; storyboard tool cannot approve; record refuses witho
   assert.deepEqual([...tools.keys()].sort(), [
     "demo_rec_annotations",
     "demo_rec_ask",
+    "demo_rec_autopilot",
     "demo_rec_brand",
     "demo_rec_browser",
     "demo_rec_compare",
@@ -172,6 +173,7 @@ test("S2 tools: registered; storyboard tool cannot approve; record refuses witho
     "demo_rec_discovery",
     "demo_rec_edit",
     "demo_rec_feedback",
+    "demo_rec_onboard",
     "demo_rec_project",
     "demo_rec_qa",
     "demo_rec_record",

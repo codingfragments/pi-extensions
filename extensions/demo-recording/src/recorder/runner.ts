@@ -31,7 +31,7 @@ import { typeHuman } from "../browser/cursor/typing.ts";
 import { installObservers } from "../browser/observers.ts";
 import { killMarker, newMarker } from "../browser/processes.ts";
 import { waitForDomQuiet } from "../browser/quiet.ts";
-import { EMPTY_POLICY, type Policy } from "../browser/safety.ts";
+import { EMPTY_POLICY, type Policy, classify } from "../browser/safety.ts";
 import { type BrowserSession, openSession } from "../browser/session.ts";
 import { holdAt, holdPoints } from "../budget/holds.ts";
 import { CallStalledError, withDeadline } from "../discovery/watchdog.ts";
@@ -178,8 +178,10 @@ export interface RecordOptions {
   maxInFlightFixes?: number;
   /** Adaptive post-navigation stability cap in ms (default 2500; 0 = off; Item 30, R3-23). */
   settleMaxMs?: number;
-  /** App safety policy for gating in-flight target replacements (same-or-safer level, never blocked). */
+  /** App safety policy for gating in-flight target replacements (and original steps when `enforceSafety` is true). */
   policy?: Policy;
+  /** Enforce destructive-action & origin safety checks on original storyboard steps before dispatch (enabled under Autopilot). */
+  enforceSafety?: boolean;
   /** Optional fast 1-step model fallback for in-flight target repair when deterministic ARIA matching finds nothing. */
   modelFixer?: ModelFixer;
   /** Cap for one page's JavaScript heap in MB (0 or unset = Chromium's own). */
@@ -247,6 +249,46 @@ export interface TakeResult {
 }
 
 class CancelledError extends Error {}
+
+/** Enforce same-origin + policy checks on ANY navigation URL (start_url, deep_link, or goto) when `enforceSafety` is enabled. */
+function checkNavUrlSafety(
+  url: string,
+  baseUrl: string,
+  policy: Policy,
+  scene: string,
+  stepIndex: number,
+): void {
+  const baseOrigin = new URL(baseUrl).origin;
+  const allowedOrigins = new Set<string>([baseOrigin]);
+  for (const o of policy.allowOrigins) {
+    try {
+      allowedOrigins.add(new URL(o).origin);
+    } catch {
+      // ignore invalid origin
+    }
+  }
+  const dest = new URL(url, baseUrl);
+  const sameOrigin = allowedOrigins.has(dest.origin);
+  const v = classify({ action: "goto", name: dest.toString(), sameOrigin }, policy);
+  if (v.level === "blocked") throw new SafetyBlockedError(scene, stepIndex, v.reason);
+  // Also reject destructive paths even on same-origin navigations (e.g. deep_link: "/delete-account")
+  const clickV = classify(
+    { action: "click", name: `${dest.pathname}${dest.search}`, sameOrigin },
+    policy,
+  );
+  if (clickV.level === "blocked") throw new SafetyBlockedError(scene, stepIndex, clickV.reason);
+}
+export class SafetyBlockedError extends Error {
+  readonly scene: string;
+  readonly step: number;
+  readonly reason: string;
+  constructor(scene: string, step: number, reason: string) {
+    super(`safety blocked scene ${scene} step ${step + 1}: ${reason}`);
+    this.scene = scene;
+    this.step = step;
+    this.reason = reason;
+  }
+}
 
 /** An in-flight minor target fix succeeded and the scene is safe to re-shot cleanly (does not consume a retry). */
 class InFlightReshotError extends Error {
@@ -442,6 +484,123 @@ class StepRunner {
     return box;
   }
 
+  private async checkStepSafety(
+    c: RunCtx,
+    step: Step,
+    scene: string,
+    index: number,
+  ): Promise<void> {
+    if (!this.opts.enforceSafety) return;
+    const policy = this.opts.policy ?? EMPTY_POLICY;
+    const baseOrigin = new URL(this.opts.baseUrl).origin;
+    const allowedOrigins = new Set<string>([baseOrigin]);
+    for (const o of policy.allowOrigins) {
+      try {
+        allowedOrigins.add(new URL(o).origin);
+      } catch {
+        // ignore invalid origin
+      }
+    }
+
+    if (step.do === "goto") {
+      checkNavUrlSafety(step.url, this.opts.baseUrl, policy, scene, index);
+      return;
+    }
+
+    if (step.do === "click" || step.do === "type" || step.do === "improvise") {
+      const tgt = step.target;
+      const role = tgt && "role" in tgt ? tgt.role : undefined;
+      const descName = tgt
+        ? "name" in tgt && tgt.name
+          ? tgt.name
+          : "text" in tgt && tgt.text
+            ? tgt.text
+            : "label" in tgt && tgt.label
+              ? tgt.label
+              : describeTarget(tgt)
+        : "";
+      // Also inspect the resolved live DOM element's accessible label/text when available
+      let liveName = descName;
+      if (tgt) {
+        try {
+          const loc = locate(c.page, tgt);
+          const extra = await loc
+            .first()
+            .evaluate((el) => {
+              const e = el as unknown as {
+                tagName?: string;
+                type?: string;
+                value?: string;
+                id?: string;
+                getAttribute?: (k: string) => string | null;
+                textContent?: string | null;
+                labels?: Iterable<{ textContent?: string | null }>;
+              };
+              const parts: string[] = [];
+              const aria = e.getAttribute?.("aria-label");
+              if (aria) parts.push(aria);
+              const title = e.getAttribute?.("title");
+              if (title) parts.push(title);
+              const labelledBy = e.getAttribute?.("aria-labelledby");
+              if (labelledBy) {
+                const doc = (
+                  globalThis as unknown as {
+                    document?: {
+                      getElementById: (id: string) => { textContent?: string | null } | null;
+                    };
+                  }
+                ).document;
+                for (const id of labelledBy.split(/\s+/)) {
+                  const t = doc?.getElementById(id)?.textContent?.trim();
+                  if (t) parts.push(t);
+                }
+              }
+              if (e.labels) {
+                for (const lb of e.labels) {
+                  if (lb.textContent?.trim()) parts.push(lb.textContent.trim());
+                }
+              }
+              const tag = (e.tagName || "").toUpperCase();
+              if (tag === "INPUT" && typeof e.value === "string" && e.value.trim()) {
+                parts.push(e.value.trim());
+              }
+              if (e.textContent?.trim()) parts.push(e.textContent.trim());
+              return parts.join(" ").trim();
+            })
+            .catch(() => "");
+          if (extra) liveName = `${descName} ${extra}`.trim();
+        } catch {
+          // ignore if locator cannot be read yet; descName still checked
+        }
+      }
+      // Every physical click — including focus clicks before `type` and `improvise` — must pass click denylist!
+      if (tgt) {
+        const clickVerdict = classify(
+          { action: "click", ...(role ? { role } : {}), name: liveName },
+          policy,
+        );
+        if (clickVerdict.level === "blocked") {
+          throw new SafetyBlockedError(scene, index, clickVerdict.reason);
+        }
+      }
+      if (step.do !== "click") {
+        const submit = step.do === "improvise" ? step.submit : undefined;
+        const typeVerdict = classify(
+          {
+            action: "type",
+            ...(role ? { role } : {}),
+            name: liveName,
+            ...(submit !== undefined ? { submit } : {}),
+          },
+          policy,
+        );
+        if (typeVerdict.level === "blocked") {
+          throw new SafetyBlockedError(scene, index, typeVerdict.reason);
+        }
+      }
+    }
+  }
+
   async run(
     c: RunCtx,
     step: Step,
@@ -449,6 +608,7 @@ class StepRunner {
     index: number,
     sceneSettle?: false | number,
   ): Promise<void> {
+    await this.checkStepSafety(c, step, scene, index);
     const at = { scene, step: index };
     const mark = step.mark ? { mark: step.mark } : {};
     const urlBefore = c.page.url();
@@ -985,9 +1145,15 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
     cursor = new Cursor(page, rng, pos);
     const c: RunCtx = { page, cursor, rng, log, fast: true };
     if (scene.deep_link) {
+      if (opts.enforceSafety) {
+        checkNavUrlSafety(scene.deep_link, opts.baseUrl, policy, scene.id, -1);
+      }
       await page.goto(new URL(scene.deep_link, opts.baseUrl).toString(), { waitUntil: "load" });
       await settle(page);
     } else {
+      if (opts.enforceSafety) {
+        checkNavUrlSafety(workingStoryboard.start_url, opts.baseUrl, policy, scene.id, -1);
+      }
       await page.goto(new URL(workingStoryboard.start_url, opts.baseUrl).toString(), {
         waitUntil: "load",
       });
@@ -1014,6 +1180,9 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
   const clearedUrls = new Set<string>();
   let failure: Error | undefined;
   try {
+    if (opts.enforceSafety) {
+      checkNavUrlSafety(opts.storyboard.start_url, opts.baseUrl, policy, "(start_url)", -1);
+    }
     session = await openBrowser();
     await session.page.goto(new URL(opts.storyboard.start_url, opts.baseUrl).toString(), {
       waitUntil: "load",
@@ -1125,6 +1294,14 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
                 opts.signal,
               );
             } catch (err) {
+              if (err instanceof SafetyBlockedError) {
+                log.log("safety-blocked", {
+                  scene: scene.id,
+                  step: i,
+                  data: { reason: err.reason },
+                });
+                throw err;
+              }
               if (err instanceof CallStalledError) {
                 if (err.aborted) {
                   // interrupted while a step ran: write down where it was, then stop as a cancel
@@ -1276,7 +1453,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
           report();
           break;
         } catch (err) {
-          if (err instanceof CancelledError) throw err;
+          if (err instanceof CancelledError || err instanceof SafetyBlockedError) throw err;
           const scene = workingStoryboard.scenes[k] as Scene;
           const message = (err as Error).message;
           const stalled = err instanceof StepStalledError;

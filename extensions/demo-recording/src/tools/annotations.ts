@@ -39,6 +39,7 @@ import {
 } from "../annotations/types.ts";
 import { budgetOf, formatBudget } from "../annotations/weights.ts";
 import { zoomLimitsOf } from "../annotations/zoom-limits.ts";
+import { autoAdvanceStage } from "../autopilot/lease.ts";
 import { prepareBrand } from "../edit/pipeline.ts";
 import type { Timeline } from "../edit/timeline.ts";
 import { pendingBlock, pendingReminder } from "../qa/apply.ts";
@@ -227,6 +228,20 @@ export function runSuggest(
     zoomLimits: zoomLimitsOf(rt.getConfig()),
   });
   publishSuggested(rt, p.slug, r, o, "agent");
+  const auto = autoAdvanceStage(p.dir, p.slug, "annotations", r.version);
+  if (auto.advanced && auto.lease) {
+    rt.bus.publish(
+      "autopilot.step",
+      {
+        lease: auto.lease.id,
+        stage: "annotations",
+        version: r.version,
+        message: `autopilot: auto-approved annotations v${r.version}`,
+      },
+      p.slug,
+    );
+    return `${formatDesignReport(r)}\nAutopilot lease ${auto.lease.id}: auto-approved annotations v${r.version} (tagged autopilot draft). Proceed directly to final render.`;
+  }
   return formatDesignReport(r);
 }
 
@@ -294,8 +309,11 @@ export function registerAnnotationsTool(pi: ExtensionAPI, rt: Runtime): void {
             ...(params.base !== undefined ? { base: params.base } : {}),
             ...(params.instructions ? { instructions: params.instructions } : {}),
           });
+          const autoApproved = text.includes("Autopilot lease ");
           return result(
-            `${text}\nThe user reviews them in the panel's Annotations tab (toggles, text, nudges) and accepts there.${pendingReminder(p.dir, "annotations", Math.max(0, ...annotationVersions(p.dir)))}`,
+            autoApproved
+              ? `${text}${pendingReminder(p.dir, "annotations", Math.max(0, ...annotationVersions(p.dir)))}`
+              : `${text}\nThe user reviews them in the panel's Annotations tab (toggles, text, nudges) and accepts there.${pendingReminder(p.dir, "annotations", Math.max(0, ...annotationVersions(p.dir)))}`,
           );
         }
         case "get": {

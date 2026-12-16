@@ -10,6 +10,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { type TakeAnalysis, readAnalysis } from "../analysis/take.ts";
+import { autoAdvanceStage } from "../autopilot/lease.ts";
 import { projectBudget, titleCardMs } from "../budget/project.ts";
 import { voLength } from "../budget/vo.ts";
 import { measuredWordsPerSecond } from "../budget/voice-rate.ts";
@@ -201,7 +202,11 @@ export function registerVoTool(pi: ExtensionAPI, rt: Runtime): void {
             ...(rateNow ? { wordsPerSecond: rateNow.wordsPerSecond } : {}),
           })
         : undefined;
-      if (vLen?.verdict === "long" && budget)
+      const auto =
+        stored.validated.script.take === acceptedTakeId(readState(p.dir) ?? state)
+          ? autoAdvanceStage(p.dir, p.slug, "vo", stored.version)
+          : { advanced: false as const };
+      if (!auto.advanced && vLen?.verdict === "long" && budget)
         askAboutVoLength(rt, stored.version, vLen, budget.ceilingSec);
       const conf = voConfidence(p.dir, stored.version);
       rt.bus.publish(
@@ -216,6 +221,18 @@ export function registerVoTool(pi: ExtensionAPI, rt: Runtime): void {
         },
         p.slug,
       );
+      if (auto.advanced && auto.lease) {
+        rt.bus.publish(
+          "autopilot.step",
+          {
+            lease: auto.lease.id,
+            stage: "vo",
+            version: stored.version,
+            message: `autopilot: auto-approved voice-over v${stored.version}`,
+          },
+          p.slug,
+        );
+      }
       const panel = await rt.ensurePanel();
       return result(
         [
@@ -223,7 +240,7 @@ export function registerVoTool(pi: ExtensionAPI, rt: Runtime): void {
           formatIssues(stored.validated) || "No issues.",
           ...(vLen
             ? [
-                `Length: ${vLen.words}.${vLen.verdict === "long" ? " Past the ceiling: the user is asked (raise the ceiling, or cut). Do not rewrite it until they answer." : ""}`,
+                `Length: ${vLen.words}.${!auto.advanced && vLen.verdict === "long" ? " Past the ceiling: the user is asked (raise the ceiling, or cut). Do not rewrite it until they answer." : ""}`,
               ]
             : []),
           ...(meta?.base !== undefined
@@ -237,9 +254,11 @@ export function registerVoTool(pi: ExtensionAPI, rt: Runtime): void {
                 `⚠ ${stored.validated.script.take} is not the accepted recording (${acceptedTakeId(readState(p.dir) ?? state) ?? "none accepted"}): this voice-over can only be approved after the user approves recording ${stored.validated.script.take} in the panel (the stage chain: storyboard → recording → voice-over).`,
               ]
             : []),
-          `The user reviews it in the panel (Voice tab): ${panel.url}. Wait for their [demo-panel] feedback; voice synthesis needs their approval.`,
+          auto.advanced && auto.lease
+            ? `Autopilot lease ${auto.lease.id}: auto-approved voice-over v${stored.version} (tagged autopilot draft). Proceed directly to TTS synthesis.`
+            : `The user reviews it in the panel (Voice tab): ${panel.url}. Wait for their [demo-panel] feedback; voice synthesis needs their approval.`,
         ].join("\n") + pendingReminder(p.dir, "vo", stored.version),
-        { version: stored.version },
+        { version: stored.version, autopilotApproved: auto.advanced },
       );
     },
   });

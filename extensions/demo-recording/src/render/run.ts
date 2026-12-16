@@ -67,6 +67,8 @@ export interface RenderRequest {
   /** Skip the automatic QA of a final (tests). */
   skipQa?: boolean;
   by: RenderRecord["by"];
+  /** Optional Autopilot lease ID that authorized this agent render (never set on manual/panel renders). */
+  autopilotLeaseId?: string;
 }
 
 export interface RenderPlan {

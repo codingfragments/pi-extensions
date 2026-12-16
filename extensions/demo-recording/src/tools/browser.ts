@@ -10,6 +10,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { checkBeforeStart } from "../auth/session.ts";
+import { activeAutopilotLease } from "../autopilot/lease.ts";
 import { projectBudget } from "../budget/project.ts";
 import { priceAreas } from "../budget/scope.ts";
 import { type FanoutLaneSpec, runDiscoveryFanout } from "../discovery/lanes.ts";
@@ -184,13 +185,19 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
       switch (params.action) {
         case "open": {
           const p = rt.requireProject();
+          // Capture the active Autopilot lease BEFORE any async cleanup so a newly granted lease
+          // arriving during browser shutdown can never be hijacked or revoked by this call!
+          const openLease = activeAutopilotLease(p.dir, p.slug);
+          const openLeaseId = openLease?.id;
           await rt.closeDiscovery();
           await rt.closeKeptWindows(); // a window kept open from the last session goes now: one at a time
           const cfg = rt.getConfig();
           const statePath = path.join(appDir(cfg.root, p.app.slug), "auth", "state.json");
-          // a saved login that has expired stops the start, with what to do (S7)
           const login = await checkBeforeStart({ root: cfg.root, app: p.app });
           if (!login.ok) {
+            if (openLeaseId) {
+              rt.blockAutopilot(p.dir, p.slug, `login expired: ${login.message}`, openLeaseId);
+            }
             rt.bus.publish("auth.expired", { app: p.app.slug, message: login.message }, p.slug);
             throw new Error(login.message);
           }
@@ -297,14 +304,31 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
             `${r.urlChanged ? ` → navigated to ${r.url}` : ""}${r.note ? ` — ${r.note}` : ""}` +
             `${r.verifiedTarget ? `\nverified storyboard target: ${JSON.stringify(r.verifiedTarget)}` : ""}`;
           const lookOpts = params.full_digest ? { fullDigest: true } : {};
+          const pAct = rt.activeProject();
+          const actLease = pAct ? activeAutopilotLease(pAct.dir, pAct.slug) : undefined;
+          const actLeaseId = actLease?.id;
+          const actSignal =
+            actLease && pAct
+              ? signal
+                ? AbortSignal.any([signal, rt.autopilotSignal(actLease, pAct.dir)])
+                : rt.autopilotSignal(actLease, pAct.dir)
+              : signal;
+          const onActError = (err: unknown) => {
+            if (!actLeaseId || !pAct) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/^blocked\b|safety blocked|blocked by/i.test(msg)) {
+              rt.blockAutopilot(pAct.dir, pAct.slug, `discovery safety block: ${msg}`, actLeaseId);
+            }
+          };
           if (params.steps?.length) {
             // a route walk in one call: stops at the first step that fails and says which; one look of where it ended
             const lines: string[] = [];
             let failed = false;
             for (const [i, x] of params.steps.slice(0, 8).entries()) {
               try {
-                lines.push(`${i + 1}. ${say(await d.act(one(x), signal))}`);
+                lines.push(`${i + 1}. ${say(await d.act(one(x), actSignal))}`);
               } catch (err) {
+                onActError(err);
                 lines.push(`${i + 1}. ${x.step} FAILED: ${(err as Error).message}`);
                 failed = true;
                 break;
@@ -313,11 +337,17 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
             const head = `${lines.length} of ${Math.min(params.steps.length, 8)} steps${failed ? " (stopped at the first failure)" : ""}:\n${lines.join("\n")}`;
             if (params.look === false || d.isClosed) return result(head);
             return result(
-              [text(head), ...lookContent(await d.look(lookOpts, signal), progressLine(rt))],
+              [text(head), ...lookContent(await d.look(lookOpts, actSignal), progressLine(rt))],
               {},
             );
           }
-          const r = await d.act(one(params), signal);
+          let r: Awaited<ReturnType<typeof d.act>>;
+          try {
+            r = await d.act(one(params), actSignal);
+          } catch (err) {
+            onActError(err);
+            throw err;
+          }
           const summary = say(r);
           if (params.look === false) return result(summary, { verdict: r.verdict });
           return result(

@@ -124,6 +124,15 @@ export interface DemoRecConfig {
     browserMemoryMb: number;
     settleMaxMs: number;
   };
+  /** Detailed onboarding pass settings (Item 38): hard recon wall-time cap and optional public web search. */
+  onboarding: { reconMaxMin: number; webSearch: boolean };
+  /** Autopilot ("One Clean Run") default caps for user-granted leases (Item 38). */
+  autopilot: {
+    defaultWallMin: number;
+    maxAutoHeals: number;
+    maxQaFixPasses: number;
+    maxTtsChars: number;
+  };
   /** Where the resolved config came from, for `/demo status` and doctor. */
   sources: string[];
 }
@@ -254,6 +263,13 @@ export function defaultConfig(home: string): DemoRecConfig {
       browserLog: false,
       browserMemoryMb: 2048,
       settleMaxMs: 2500,
+    },
+    onboarding: { reconMaxMin: 5, webSearch: true },
+    autopilot: {
+      defaultWallMin: 30,
+      maxAutoHeals: 3,
+      maxQaFixPasses: 2,
+      maxTtsChars: 25_000,
     },
     sources: ["defaults"],
   };
@@ -594,6 +610,39 @@ function applyFile(cfg: DemoRecConfig, raw: Record<string, unknown>, home: strin
       if (typeof dc.browserLog !== "boolean")
         throw new Error('demo-recording config: "discovery.browserLog" must be true or false');
       cfg.discovery.browserLog = dc.browserLog;
+    }
+  }
+  const ob = raw.onboarding as Record<string, unknown> | undefined;
+  if (ob !== undefined) {
+    if (ob.reconMaxMin !== undefined) {
+      const v = ob.reconMaxMin;
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 15)
+        throw new Error(
+          'demo-recording config: "onboarding.reconMaxMin" must be a whole number of minutes from 1 to 15',
+        );
+      cfg.onboarding.reconMaxMin = v;
+    }
+    if (ob.webSearch !== undefined) {
+      if (typeof ob.webSearch !== "boolean")
+        throw new Error('demo-recording config: "onboarding.webSearch" must be true or false');
+      cfg.onboarding.webSearch = ob.webSearch;
+    }
+  }
+  const ap = raw.autopilot as Record<string, unknown> | undefined;
+  if (ap !== undefined) {
+    for (const [key, min, max, unit] of [
+      ["defaultWallMin", 5, 120, "minutes"],
+      ["maxAutoHeals", 0, 5, ""],
+      ["maxQaFixPasses", 0, 5, ""],
+      ["maxTtsChars", 0, 200_000, "characters"],
+    ] as const) {
+      const v = ap[key];
+      if (v === undefined) continue;
+      if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max)
+        throw new Error(
+          `demo-recording config: "autopilot.${key}" must be a whole number${unit ? ` of ${unit}` : ""} from ${min} to ${max}`,
+        );
+      cfg.autopilot[key] = v;
     }
   }
 }

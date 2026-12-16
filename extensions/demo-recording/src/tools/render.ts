@@ -12,9 +12,14 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { ANNOTATION_TYPES } from "../annotations/types.ts";
+import {
+  activeAutopilotLease,
+  consumeAutopilotQaFix,
+  stopAutopilotLease,
+} from "../autopilot/lease.ts";
 import { INTERACTIVE_MODES, type InteractiveMode } from "../config.ts";
 import type { Job } from "../jobs.ts";
-import { formatQa, readQa, renderEvent, runQaSafe } from "../qa/run.ts";
+import { formatQa, qaBlocker, readQa, renderEvent, runQaSafe } from "../qa/run.ts";
 import { buildInteractiveForRender } from "../render/interactive.ts";
 import {
   type RenderRequest,
@@ -45,23 +50,35 @@ export function startRender(rt: Runtime, request: RenderRequest): Job<RenderReco
   if (rt.jobs.running("render"))
     throw new Error("a render is already running — wait for it or cancel it");
   planRender(p.dir, cfg, request); // validate (gate, inputs, brands) before starting
+  let apLease: ReturnType<typeof activeAutopilotLease>;
+  if (request.by === "agent" && request.autopilotLeaseId) {
+    apLease = activeAutopilotLease(p.dir, p.slug, undefined, request.autopilotLeaseId);
+    if (!apLease) {
+      throw new Error(
+        `Autopilot lease "${request.autopilotLeaseId}" is no longer active — render refused`,
+      );
+    }
+  }
+  const leaseSig = apLease ? rt.autopilotSignal(apLease, p.dir) : undefined;
   return rt.jobs.start<RenderRecord>(
     "render",
     p.slug,
-    (signal) =>
-      runRender({
+    (signal) => {
+      const linked = leaseSig ? AbortSignal.any([signal, leaseSig]) : signal;
+      return runRender({
         projectDir: p.dir,
         appDir: appDir(cfg.root, p.app.slug),
         config: cfg,
         request,
-        signal,
+        signal: linked,
         onProgress: (pr) =>
           rt.bus.publish(
             "render.progress",
             { ...pr, message: `🎞 ${request.kind} ${pr.label}` },
             p.slug,
           ),
-      }),
+      });
+    },
     (j: Job<RenderRecord>) => {
       const rec = j.result;
       rt.bus.publish(
@@ -80,8 +97,72 @@ export function startRender(rt: Runtime, request: RenderRequest): Job<RenderReco
       );
       rt.setStatus(undefined, true);
       const q = rec?.qa ? readQa(p.dir, rec.version) : undefined;
+      let autopilotLine = "";
+      // Only handle Autopilot transitions for agent renders explicitly bound to an active matching lease!
+      if (request.by === "agent" && request.autopilotLeaseId && request.kind === "final") {
+        const ap = activeAutopilotLease(p.dir, p.slug, undefined, request.autopilotLeaseId);
+        if (ap) {
+          const blocker = rec ? qaBlocker(rec) : "final render did not complete";
+          if (j.status !== "done" || !rec || blocker) {
+            rt.blockAutopilot(
+              p.dir,
+              p.slug,
+              blocker ?? `final render ${j.status}`,
+              request.autopilotLeaseId,
+            );
+            autopilotLine = `\nAutopilot lease ${ap.id} STOPPED (blocked): ${blocker ?? `final render ${j.status}`}. Hand back to the user.`;
+          } else if ((rec.qa?.high ?? 0) > 0) {
+            const slot = consumeAutopilotQaFix(p.dir, p.slug, {
+              expectedLeaseId: request.autopilotLeaseId,
+            });
+            if (slot.ok) {
+              rt.bus.publish(
+                "autopilot.step",
+                {
+                  lease: ap.id,
+                  stage: "render",
+                  version: rec.version,
+                  message: `autopilot: QA has ${rec.qa?.high} high warning(s) — starting QA fix pass ${slot.lease.counters.qaFixPasses}/${slot.lease.maxQaFixPasses}`,
+                },
+                p.slug,
+              );
+              autopilotLine = `\nAutopilot lease ${ap.id}: ${rec.qa?.high} high-priority QA warning(s) found — QA fix pass ${slot.lease.counters.qaFixPasses}/${slot.lease.maxQaFixPasses} allocated. Fix the root cause and re-render a final.`;
+            } else {
+              rt.abortAutopilot(ap.id);
+              rt.bus.publish(
+                "autopilot.stopped",
+                {
+                  lease: ap.id,
+                  status: "blocked",
+                  version: rec.version,
+                  message: `autopilot paused on final v${rec.version}: ${slot.reason}`,
+                },
+                p.slug,
+              );
+              autopilotLine = `\nAutopilot lease ${ap.id} STOPPED (${slot.reason}): present final render v${rec.version} and remaining QA notes to the user.`;
+            }
+          } else {
+            const done = stopAutopilotLease(p.dir, {
+              status: "completed",
+              expectedLeaseId: request.autopilotLeaseId,
+              reason: `Autopilot first cut ready (final render v${rec.version})`,
+            });
+            rt.abortAutopilot(ap.id);
+            rt.bus.publish(
+              "autopilot.completed",
+              {
+                lease: done?.id ?? ap.id,
+                version: rec.version,
+                message: `autopilot first cut ready: final render v${rec.version} (unapproved — review in Render tab)`,
+              },
+              p.slug,
+            );
+            autopilotLine = `\nAutopilot lease ${ap.id} COMPLETED: final render v${rec.version} is ready as an unapproved first cut for user review.`;
+          }
+        }
+      }
       const text = rec
-        ? `${rec?.qa ? reportAs("QA reviewer") : reportAs("Cutter")} ${formatRender(rec)}${q && rec.qa ? `\n${formatQa(q, rec.qa)}` : ""}${request.kind === "final" ? `\n${rec.qa?.status === "blocked" ? "QA blocks accepting it: the user fixes (Apply fixes) or confirms each blocking item in the Render tab." : "The user can accept it as the deliverable in the Render tab."}` : ""}`
+        ? `${rec?.qa ? reportAs("QA reviewer") : reportAs("Cutter")} ${formatRender(rec)}${q && rec.qa ? `\n${formatQa(q, rec.qa)}` : ""}${request.kind === "final" ? `\n${rec.qa?.status === "blocked" ? "QA blocks accepting it: the user fixes (Apply fixes) or confirms each blocking item in the Render tab." : "The user can accept it as the deliverable in the Render tab."}` : ""}${autopilotLine}`
         : `${reportAs("Cutter")} Render ${j.status}: ${j.error ?? "unknown error"}`;
       // The agent asked → it gets the report as a turn; the panel asked → a quiet note (D63). A cancel is always quiet: the user stopped it (item 24).
       if (request.by === "agent" && j.status !== "cancelled") rt.reportToAgent(text);
@@ -360,6 +441,12 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
           );
         }
         case "start": {
+          const apLease = activeAutopilotLease(p.dir, p.slug);
+          if (apLease && params.confirmUnredacted) {
+            throw new Error(
+              "Autopilot cannot bypass enabled privacy redactions (confirmUnredacted requires explicit human action outside Autopilot)",
+            );
+          }
           const job = startRender(rt, {
             kind: params.kind ?? "draft",
             ...(params.annotations === "none"
@@ -377,6 +464,7 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
               ...(params.interactive !== undefined ? { interactive: params.interactive } : {}),
             },
             ...(params.confirmUnredacted ? { confirmUnredacted: true } : {}),
+            ...(apLease ? { autopilotLeaseId: apLease.id } : {}),
             by: "agent",
           });
           return result(

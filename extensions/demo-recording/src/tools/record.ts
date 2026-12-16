@@ -12,8 +12,15 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { sessionGuardFor } from "../auth/guard.ts";
 import { checkBeforeStart } from "../auth/session.ts";
+import {
+  activeAutopilotLease,
+  autoAdvanceStage,
+  consumeAutopilotHeal,
+  consumeAutopilotTake,
+} from "../autopilot/lease.ts";
 import { loadPolicy } from "../browser/safety.ts";
 import { type TakeLength, measureTake } from "../budget/take.ts";
+import { requestHeal } from "../discovery/heal.ts";
 import type { Job } from "../jobs.ts";
 import { askAboutLength, askAfterFailedTake, askAfterInFlightFixes } from "../question-flow.ts";
 import { readFailedTake } from "../recorder/failure.ts";
@@ -123,6 +130,7 @@ export function finalizeInFlightFixes(
   p: ProjectHandle,
   baseVersion: number,
   take: Pick<TakeResult, "takeId" | "takeDir" | "inFlightFixes" | "patchedStoryboard">,
+  opts: { askUser?: boolean } = {},
 ): { bugfixVersion: number; summary: string } | undefined {
   const fixes = take.inFlightFixes;
   if (!fixes?.length || !take.patchedStoryboard) return undefined;
@@ -173,7 +181,9 @@ export function finalizeInFlightFixes(
     },
     p.slug,
   );
-  askAfterInFlightFixes(rt, take.takeId, baseVersion, written.version, fixes);
+  if (opts.askUser !== false) {
+    askAfterInFlightFixes(rt, take.takeId, baseVersion, written.version, fixes);
+  }
   return {
     bugfixVersion: written.version,
     summary: `⚠ In-flight bugfixes (${fixes.length}): created unapproved bugfix storyboard v${written.version} from v${baseVersion}:\n- ${lines.join("\n- ")}`,
@@ -243,7 +253,11 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       checkWorkers(initialReq?.workers);
       if (rt.jobs.running("record")) throw new Error("a recording is already running");
       const target = spendTarget("take", version);
-      if (!rt.grants.has("take", p.slug, target)) {
+      const startLease = rt.grants.has("take", p.slug, target)
+        ? undefined
+        : activeAutopilotLease(p.dir, p.slug);
+      const autopilotLeaseId = startLease?.id;
+      if (!rt.grants.has("take", p.slug, target) && !startLease) {
         const improvise = sb.storyboard.scenes.reduce(
           (n, s) => n + s.steps.filter((st) => st.do === "improvise").length,
           0,
@@ -257,9 +271,13 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       }
       await rt.closeDiscovery(); // discovery and recording never share a browser
       const statePath = path.join(appDir(cfg.root, p.app.slug), "auth", "state.json");
-      // a saved login that has expired stops the start, with what to do (S7)
+      // a saved login that has expired stops the start, with what to do (S7) — unconditional even under Autopilot!
       const login = await checkBeforeStart({ root: cfg.root, app: p.app });
       if (!login.ok) {
+        // ONLY revoke the Autopilot lease when THIS recording was authorized by that exact lease (never on manual takes!).
+        if (autopilotLeaseId) {
+          rt.blockAutopilot(p.dir, p.slug, `login expired: ${login.message}`, autopilotLeaseId);
+        }
         rt.bus.publish("auth.expired", { app: p.app.slug, message: login.message }, p.slug);
         throw new Error(login.message);
       }
@@ -298,15 +316,24 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       if (["brief", "discovery", "storyboard-review"].includes(state.phase))
         setPhase(p.dir, "recording");
 
-      if (!rt.grants.consume("take", p.slug, target)) throw notAllowed("take", target);
+      if (autopilotLeaseId) {
+        const consumed = consumeAutopilotTake(p.dir, p.slug, {
+          expectedLeaseId: autopilotLeaseId,
+        });
+        if (!consumed.ok) throw notAllowed("take", target);
+      } else if (!rt.grants.consume("take", p.slug, target)) {
+        throw notAllowed("take", target);
+      }
       // the Recording tab's "show the browser window" & "workers" reach the take even when the Director does not pass them on
       const headed = params.headed ?? latestReq?.headed ?? false;
       clearTakeRequest(p.dir);
+      const leaseSig = startLease ? rt.autopilotSignal(startLease, p.dir) : undefined;
       const job = rt.jobs.start<TakeResult>(
         "record",
         p.slug,
-        (signal, j) =>
-          recordTake({
+        (signal, j) => {
+          const linked = leaseSig ? AbortSignal.any([signal, leaseSig]) : signal;
+          return recordTake({
             projectDir: p.dir,
             storyboard: sb.storyboard,
             storyboardVersion: version,
@@ -314,7 +341,7 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             viewport: cfg.viewport,
             fps: cfg.fps,
             capture: cfg.capture,
-            signal,
+            signal: linked,
             workers: requestedWorkers,
             onNotice: (message) => {
               rt.bus.publish("take.progress", { job: j.id, message }, p.slug);
@@ -325,6 +352,7 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             maxInFlightFixes: cfg.recording.maxInFlightFixes,
             settleMaxMs: cfg.recording.settleMaxMs,
             policy,
+            enforceSafety: Boolean(autopilotLeaseId),
             ...(modelFixer ? { modelFixer } : {}),
             browserMemoryMb: cfg.recording.browserMemoryMb,
             onDiagnosis: (d) => {
@@ -347,7 +375,12 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             ...(headed ? { headed: true } : {}),
             ...(params.seed !== undefined ? { seed: params.seed } : {}),
             ...(fs.existsSync(statePath)
-              ? { storageState: statePath, sessionGuard: sessionGuardFor(rt, p, signal) }
+              ? {
+                  storageState: statePath,
+                  sessionGuard: sessionGuardFor(rt, p, linked, {
+                    ...(autopilotLeaseId ? { autopilotLeaseId } : {}),
+                  }),
+                }
               : {}),
             onEvent: (e) =>
               rt.bus.publish(
@@ -372,7 +405,8 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
                 p.slug,
               );
             },
-          }),
+          });
+        },
         (j: Job<TakeResult>) => {
           rt.bus.publish(
             "take.finished",
@@ -401,10 +435,14 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             p.slug,
           );
           if (j.result) {
-            // In-flight minor storyboard bugfixes (item 29, R4-8): persist unapproved bugfix draft v(N+1), warn & ask
-            const bugfix = finalizeInFlightFixes(rt, p, version, j.result);
+            // Only apply Autopilot auto-approval if THIS job was authorized by that exact still-active lease!
+            const matchingLease = autopilotLeaseId
+              ? activeAutopilotLease(p.dir, p.slug, undefined, autopilotLeaseId)
+              : undefined;
+            const bugfix = finalizeInFlightFixes(rt, p, version, j.result, {
+              askUser: !matchingLease,
+            });
             const effectiveVersion = bugfix?.bugfixVersion ?? version;
-            // the take against the length budget (item 22): flagged before it is offered, and the user is asked what to do about a miss
             let length: TakeLength | undefined;
             try {
               length = measureTake(p.dir, rt.getConfig(), j.result);
@@ -412,12 +450,108 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
               length = undefined;
             }
             const miss = length?.verdict === "short" || length?.verdict === "long";
-            const msg = `${reportAs("Operator")} ${takeSummary(j.result, effectiveVersion)}${length ? `\n${lengthLine(length)}` : ""}${bugfix ? `\n${bugfix.summary}\nThe user is asked whether to review & approve bugfix storyboard v${bugfix.bugfixVersion} or re-run discovery for a deeper fix. Do NOT propose this take, write its voice-over, or start discovery until they answer.` : ""}${miss ? "\nThe take MISSES the length budget: the user is asked (accept it, extend the storyboard, or record again). Do not propose this take or write its voice-over until they answer." : ""}`;
-            // When in-flight fixes happened, tell the Director quietly so it waits for the user's decision
-            if (bugfix) rt.tellAgent(msg);
+            let apNote = "";
+            if (matchingLease) {
+              if (bugfix) {
+                autoAdvanceStage(p.dir, p.slug, "storyboard", bugfix.bugfixVersion, {
+                  expectedLeaseId: matchingLease.id,
+                });
+              }
+              const takeNum = Number(j.result.takeId.replace(/^take-/, ""));
+              if (Number.isInteger(takeNum) && takeNum >= 1) {
+                const adv = autoAdvanceStage(p.dir, p.slug, "recording", takeNum, {
+                  expectedLeaseId: matchingLease.id,
+                });
+                if (adv.advanced) {
+                  rt.bus.publish(
+                    "autopilot.step",
+                    {
+                      lease: matchingLease.id,
+                      stage: "recording",
+                      version: takeNum,
+                      message: `autopilot: auto-approved ${j.result.takeId}${bugfix ? ` (+ bugfix storyboard v${bugfix.bugfixVersion})` : ""}`,
+                    },
+                    p.slug,
+                  );
+                  apNote = `\nAutopilot lease ${matchingLease.id}: auto-approved ${j.result.takeId}${bugfix ? ` (and bugfix storyboard v${bugfix.bugfixVersion})` : ""}. Proceed directly to take analysis and voice-over.`;
+                }
+              }
+            }
+            const msg = `${reportAs("Operator")} ${takeSummary(j.result, effectiveVersion)}${length ? `\n${lengthLine(length)}` : ""}${apNote || `${bugfix ? `\n${bugfix.summary}\nThe user is asked whether to review & approve bugfix storyboard v${bugfix.bugfixVersion} or re-run discovery for a deeper fix. Do NOT propose this take, write its voice-over, or start discovery until they answer.` : ""}${miss ? "\nThe take MISSES the length budget: the user is asked (accept it, extend the storyboard, or record again). Do not propose this take or write its voice-over until they answer." : ""}`}`;
+            if (apNote) rt.reportToAgent(msg);
+            else if (bugfix) rt.tellAgent(msg);
             else rt.reportToAgent(msg);
-            if (miss && length && !bugfix) askAboutLength(rt, j.result.takeId, length);
-          } else takeEnded(rt, p, version, j.status, j.error);
+            if (!apNote && miss && length && !bugfix) askAboutLength(rt, j.result.takeId, length);
+          } else {
+            const matchingLease = autopilotLeaseId
+              ? activeAutopilotLease(p.dir, p.slug, undefined, autopilotLeaseId)
+              : undefined;
+            const errStr = String(j.error ?? "");
+            const isSafetyOrAuth = /safety blocked|login|session expired|logged out/i.test(errStr);
+            if (matchingLease && isSafetyOrAuth) {
+              rt.blockAutopilot(p.dir, p.slug, firstLine(errStr), matchingLease.id);
+              takeEnded(rt, p, version, j.status, j.error);
+            } else if (matchingLease && j.status === "failed") {
+              const latestTake = listTakes(p.dir).at(-1);
+              const failedRec = latestTake ? readFailedTake(p.dir, latestTake.id) : undefined;
+              const repairable =
+                failedRec !== undefined &&
+                (failedRec.failure.kind === "retries" ||
+                  failedRec.failure.kind === "stalls" ||
+                  failedRec.failure.kind === "no-resume");
+              const heal = repairable
+                ? consumeAutopilotHeal(p.dir, p.slug, { expectedLeaseId: matchingLease.id })
+                : undefined;
+              if (heal?.ok && latestTake) {
+                rt.bus.publish(
+                  "autopilot.step",
+                  {
+                    lease: matchingLease.id,
+                    stage: "recording",
+                    message: `autopilot: starting bounded heal ${heal.lease.counters.autoHeals}/${heal.lease.maxAutoHeals} for ${latestTake.id}`,
+                  },
+                  p.slug,
+                );
+                try {
+                  requestHeal(rt, {
+                    take: latestTake.id,
+                    text: `Autopilot bounded repair (${heal.lease.counters.autoHeals}/${heal.lease.maxAutoHeals}) — fix the failing step and resume recording.`,
+                    by: "chat",
+                    autopilot: {
+                      leaseId: matchingLease.id,
+                      attempt: heal.lease.counters.autoHeals,
+                      maxAttempts: heal.lease.maxAutoHeals,
+                    },
+                  });
+                } catch {
+                  takeEnded(rt, p, version, j.status, j.error);
+                }
+              } else {
+                if (!repairable) {
+                  rt.blockAutopilot(
+                    p.dir,
+                    p.slug,
+                    `non-repairable recording failure: ${firstLine(errStr)}`,
+                    matchingLease.id,
+                  );
+                } else if (heal && !heal.ok) {
+                  rt.abortAutopilot(matchingLease.id);
+                  rt.bus.publish(
+                    "autopilot.stopped",
+                    {
+                      lease: matchingLease.id,
+                      status: "blocked",
+                      message: `autopilot paused: ${heal.reason}`,
+                    },
+                    p.slug,
+                  );
+                }
+                takeEnded(rt, p, version, j.status, j.error);
+              }
+            } else {
+              takeEnded(rt, p, version, j.status, j.error);
+            }
+          }
         },
       );
       rt.bus.publish(

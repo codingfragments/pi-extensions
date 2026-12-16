@@ -133,7 +133,19 @@ export const CONFIG_DOCS: Record<string, string> = {
   "discovery.settleMaxMs":
     "The longest a discovery action waits for the page to settle (network idle, then the DOM quiet), in milliseconds (500 to 15000). Apps that never go idle (polling, live data) cost this on every step.",
   "discovery.heartbeatSec":
-    "While a discovery session is open and quiet, say that it is still alive every this many seconds (0 to 300, 0 = never): the time since the last step, what it was, and what the Director is doing. The panel calls a session stalled after 60 s without a step.",
+    "While a discovery session is open and quiet, say that it is still alive every this many seconds (0 to 300, default 30, 0 = never): the time since the last step, what it was, and what the Director is doing. The panel calls a session stalled after 60 s without a step.",
+  "onboarding.reconMaxMin":
+    "Hard wall-time limit in minutes for the initial onboarding recon pass (1 to 15, default 5). Covers access check + fast read-only nav crawl.",
+  "onboarding.webSearch":
+    "Allow bounded public web search for product positioning context during onboarding recon (default true; never sends secrets or private URLs).",
+  "autopilot.defaultWallMin":
+    "Default overall wall-time cap in minutes for a user-granted Autopilot first-cut run (5 to 120, default 30).",
+  "autopilot.maxAutoHeals":
+    "Maximum recording auto-heals allowed inside one Autopilot lease before pausing for you (0 to 5, default 3).",
+  "autopilot.maxQaFixPasses":
+    "Maximum QA auto-fix passes allowed inside one Autopilot lease before pausing for you (0 to 5, default 2).",
+  "autopilot.maxTtsChars":
+    "Default TTS character spend cap for one Autopilot lease (0 to 200000, default 25000). Exceeding it stops Autopilot cleanly.",
 };
 
 /** Env vars that override keys (highest layer). */

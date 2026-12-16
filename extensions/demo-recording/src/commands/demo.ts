@@ -18,6 +18,12 @@ import {
   probeSession,
   readMeta,
 } from "../auth/session.ts";
+import {
+  formatAutopilotStatus,
+  readAutopilotLease,
+  startAutopilotLease,
+  stopAutopilotLease,
+} from "../autopilot/lease.ts";
 import { listBrands, resolveBrand } from "../brand/brand.ts";
 import {
   type Scope,
@@ -53,6 +59,8 @@ export const SUBCOMMANDS = [
   "new",
   "open",
   "archive",
+  "onboard",
+  "autopilot",
   "login",
   "logout",
   "session",
@@ -75,6 +83,8 @@ const USAGE = [
   "/demo new [<project> <app-url> [app name…]]   create a demo project",
   "/demo open [<project>]                          set the active project",
   "/demo archive [<project>] [--delete] [--no-drafts]  zip a project into <root>/archive; --delete then removes it (name required)",
+  "/demo onboard [max-min] [--sources-only]        5-min recon pass + opinionated onboarding grill (works standalone or before Autopilot)",
+  "/demo autopilot start [min] [max-tts-chars] | status | stop  grant, inspect, or stop a time-bounded Autopilot first-cut run",
   "/demo login                                     log in by hand in a browser window; the session is saved for the app and reused (S7)",
   "/demo logout                                    forget the saved login of the app",
   "/demo session [check]                           the state of the saved login (check: look again now)",
@@ -815,6 +825,141 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
               );
             }
             return report(ctx, res.text, res.level ?? "info");
+          }
+          case "onboard": {
+            const p = rt.requireProject();
+            const cfg = rt.getConfig();
+            let sourcesOnly = false;
+            let maxMin = cfg.onboarding.reconMaxMin;
+            let sawMin = false;
+            const noteParts: string[] = [];
+            for (const tok of rest) {
+              if (tok === "--sources-only") {
+                sourcesOnly = true;
+              } else if (tok.startsWith("--")) {
+                throw new Error(
+                  `unknown flag "${tok}" (usage: /demo onboard [1..15] [--sources-only] [notes…])`,
+                );
+              } else if (!sawMin && noteParts.length === 0 && /^-?\d+(?:\.\d+)?$/.test(tok)) {
+                const n = Number(tok);
+                if (!Number.isInteger(n) || n < 1 || n > 15) {
+                  throw new Error(
+                    `onboarding recon cap must be a whole number 1..15 minutes (got "${tok}")`,
+                  );
+                }
+                maxMin = n;
+                sawMin = true;
+              } else {
+                noteParts.push(tok);
+              }
+            }
+            const note = noteParts.join(" ").trim();
+            pi.sendUserMessage(
+              [
+                `Run detailed onboarding for active project "${p.slug}" (${p.app.name} at ${p.app.baseUrl}) using the demo-onboard skill.`,
+                `Start with demo_rec_onboard(action="recon", maxMin=${maxMin}${sourcesOnly ? ", sourcesOnly=true" : ""}) — strict ${maxMin}-minute cap.`,
+                cfg.onboarding.webSearch
+                  ? "Public web search is enabled (zero secrets/private URLs)."
+                  : "Public web search is DISABLED in config (onboarding.webSearch=false) — do NOT run web_search.",
+                "Then grill me with concrete opinions via ask_user_question on focus areas, audience, stance, tone/voice, length, brand, output format, and whether to proceed in standard mode or Autopilot.",
+                ...(note ? [`User notes: ${note}`] : []),
+              ].join(" "),
+              { deliverAs: "followUp" },
+            );
+            return report(
+              ctx,
+              `Detailed onboarding started for "${p.slug}" (hard recon cap: ${maxMin} min${sourcesOnly ? ", sources-only" : ""}).`,
+              "info",
+            );
+          }
+          case "autopilot": {
+            const p = rt.requireProject();
+            const cfg = rt.getConfig();
+            const act = (rest[0] ?? "status").toLowerCase();
+            if (act === "status") {
+              if (rest.length > 1) {
+                throw new Error("usage: /demo autopilot status (takes no extra arguments)");
+              }
+              return report(ctx, formatAutopilotStatus(readAutopilotLease(p.dir)), "info");
+            }
+            if (act === "stop") {
+              if (rest.length > 1) {
+                throw new Error("usage: /demo autopilot stop (takes no extra arguments)");
+              }
+              const stopped = stopAutopilotLease(p.dir, {
+                status: "stopped",
+                reason: "stopped by user via /demo autopilot stop",
+              });
+              if (!stopped) return report(ctx, "No Autopilot lease to stop.", "info");
+              rt.abortAutopilot(stopped.id);
+              rt.bus.publish(
+                "autopilot.stopped",
+                {
+                  lease: stopped.id,
+                  status: stopped.status,
+                  by: "cli",
+                  message: `autopilot stopped (${stopped.id})`,
+                },
+                p.slug,
+              );
+              return report(ctx, formatAutopilotStatus(stopped), "info");
+            }
+            if (act === "start") {
+              if (rest.length > 3) {
+                throw new Error("usage: /demo autopilot start [wall-min] [max-tts-chars]");
+              }
+              const parseStrictInt = (raw: string, name: string) => {
+                if (!/^\d+$/.test(raw))
+                  throw new Error(`${name} must be a whole number (got "${raw}")`);
+                return Number(raw);
+              };
+              const wallMin =
+                rest[1] !== undefined
+                  ? parseStrictInt(rest[1], "wall-min")
+                  : cfg.autopilot.defaultWallMin;
+              const maxTtsChars =
+                rest[2] !== undefined
+                  ? parseStrictInt(rest[2], "max-tts-chars")
+                  : cfg.autopilot.maxTtsChars;
+              // Validate ranges BEFORE touching any active lease!
+              if (wallMin < 5 || wallMin > 120) {
+                throw new Error(`wall-min must be between 5 and 120 minutes (got ${wallMin})`);
+              }
+              if (maxTtsChars < 0 || maxTtsChars > 200_000) {
+                throw new Error(`max-tts-chars must be between 0 and 200000 (got ${maxTtsChars})`);
+              }
+              // Only after validation passes, create the replacement lease and abort the superseded one.
+              const prev = readAutopilotLease(p.dir);
+              const lease = startAutopilotLease(p.dir, p.slug, {
+                grantedBy: "cli",
+                maxWallMin: wallMin,
+                maxTtsChars,
+                maxAutoHeals: cfg.autopilot.maxAutoHeals,
+                maxQaFixPasses: cfg.autopilot.maxQaFixPasses,
+              });
+              if (prev?.status === "active" && prev.id !== lease.id) rt.abortAutopilot(prev.id);
+              rt.bus.publish(
+                "autopilot.started",
+                {
+                  lease: lease.id,
+                  maxWallMin: lease.maxWallMin,
+                  maxTtsChars: lease.maxTtsChars,
+                  maxAutoHeals: lease.maxAutoHeals,
+                  maxQaFixPasses: lease.maxQaFixPasses,
+                  by: "cli",
+                  message: `autopilot granted (${lease.maxWallMin} min cap, max ${lease.maxTtsChars} TTS chars)`,
+                },
+                p.slug,
+              );
+              pi.sendUserMessage(
+                `[demo-autopilot] The user GRANTED Autopilot lease ${lease.id} for "${p.slug}" (${lease.maxWallMin} min cap, max ${lease.maxTtsChars} TTS chars, max ${lease.maxAutoHeals} auto-heals, max ${lease.maxQaFixPasses} QA fix passes). Run a clean end-to-end first-cut demo through final render (leaving final render unapproved for review). Stop immediately on login expiry, destructive safety blocks, QA hard stops, or cap exhaustion.`,
+                { deliverAs: "followUp" },
+              );
+              return report(ctx, formatAutopilotStatus(lease), "info");
+            }
+            throw new Error(
+              `unknown autopilot action "${act}" (usage: /demo autopilot start [wall-min] [max-tts-chars] | status | stop)`,
+            );
           }
           case "doctor": {
             const results = await runDoctor(rt.getConfig(true), {

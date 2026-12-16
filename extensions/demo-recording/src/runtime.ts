@@ -11,6 +11,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  type AutopilotLease,
+  activeAutopilotLease,
+  stopAutopilotLease,
+} from "./autopilot/lease.ts";
 import { closePool } from "./browser/pool.ts";
 import { EventBus } from "./bus.ts";
 import { layerFiles } from "./config-edit.ts";
@@ -134,6 +139,109 @@ export class Runtime {
   private panel: PanelHandle | undefined;
   private panelStarting: Promise<PanelHandle> | undefined;
   private readonly panelToken = crypto.randomBytes(32).toString("hex");
+  private readonly leaseControllers = new Map<
+    string,
+    {
+      ac: AbortController;
+      timer?: ReturnType<typeof setTimeout>;
+      watcher?: ReturnType<typeof setInterval>;
+    }
+  >();
+
+  /**
+   * Obtain an AbortSignal bound to a specific Autopilot lease ID that aborts on Stop, wall-time
+   * expiry, OR cross-process revocation/replacement of `<project>/autopilot.json`.
+   */
+  autopilotSignal(lease: AutopilotLease, projectDir?: string): AbortSignal {
+    let entry = this.leaseControllers.get(lease.id);
+    if (!entry) {
+      const ac = new AbortController();
+      const leftMs = Math.max(0, Date.parse(lease.expiresAt) - Date.now());
+      const cleanup = () => {
+        const cur = this.leaseControllers.get(lease.id);
+        if (!cur) return;
+        if (cur.timer) clearTimeout(cur.timer);
+        if (cur.watcher) clearInterval(cur.watcher);
+        this.leaseControllers.delete(lease.id);
+      };
+      const timer = setTimeout(() => {
+        ac.abort();
+        cleanup();
+      }, leftMs);
+      timer.unref?.();
+      let watcher: ReturnType<typeof setInterval> | undefined;
+      if (projectDir) {
+        watcher = setInterval(() => {
+          try {
+            if (!activeAutopilotLease(projectDir, lease.project, undefined, lease.id)) {
+              ac.abort();
+              cleanup();
+            }
+          } catch {
+            // Fail closed on lock/filesystem errors — never throw unhandled out of an interval timer.
+            ac.abort();
+            cleanup();
+          }
+        }, 1000);
+        watcher.unref?.();
+      }
+      entry = { ac, timer, ...(watcher ? { watcher } : {}) };
+      this.leaseControllers.set(lease.id, entry);
+    }
+    return entry.ac.signal;
+  }
+
+  /** Abort all work bound to `leaseId` (called on `/demo autopilot stop`, hard stop, or shutdown). */
+  abortAutopilot(leaseId?: string): void {
+    if (leaseId) {
+      const entry = this.leaseControllers.get(leaseId);
+      if (entry) {
+        if (entry.timer) clearTimeout(entry.timer);
+        if (entry.watcher) clearInterval(entry.watcher);
+        entry.ac.abort();
+        this.leaseControllers.delete(leaseId);
+      }
+      return;
+    }
+    for (const [id, entry] of this.leaseControllers.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      if (entry.watcher) clearInterval(entry.watcher);
+      entry.ac.abort();
+      this.leaseControllers.delete(id);
+    }
+  }
+
+  /**
+   * Unconditional hard-stop revocation for Autopilot (login expiry, destructive safety block,
+   * broken file / leaking redaction, cap exhaustion). Strictly requires an explicit `expectedLeaseId`
+   * so manual operations or stale callbacks can NEVER revoke an unrelated Autopilot lease!
+   */
+  blockAutopilot(
+    projectDir: string,
+    projectSlug: string,
+    reason: string,
+    expectedLeaseId: string,
+  ): AutopilotLease | undefined {
+    if (!expectedLeaseId) return undefined;
+    const active = activeAutopilotLease(projectDir, projectSlug, undefined, expectedLeaseId);
+    if (!active) return undefined;
+    const stopped = stopAutopilotLease(projectDir, {
+      status: "blocked",
+      reason,
+      expectedLeaseId: active.id,
+    });
+    this.abortAutopilot(active.id);
+    this.bus.publish(
+      "autopilot.stopped",
+      {
+        lease: active.id,
+        status: "blocked",
+        message: `autopilot paused: ${reason}`,
+      },
+      projectSlug,
+    );
+    return stopped;
+  }
 
   /** Scoped 128-bit capability token for `/interactive/<cap>/<slug>/...` previews (never the panel bearer token). */
   interactiveCap(slug: string): string {
@@ -735,6 +843,7 @@ export class Runtime {
   }
 
   async shutdown(): Promise<void> {
+    this.abortAutopilot();
     await this.jobs.cancelAll().catch(() => {});
     this.setStatus(undefined, true);
     await this.closeDiscovery().catch(() => {});

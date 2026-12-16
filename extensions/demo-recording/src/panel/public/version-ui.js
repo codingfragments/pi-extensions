@@ -82,7 +82,7 @@ export function RowBadges({ row, viewing, compact = false }) {
       row.blocked
         ? html`<span class="ds-badge" data-tone="err" title=${row.blocked}><span class="ds-badge-ico" aria-hidden="true">!</span>Blocked by dependency</span>`
         : row.approved && row.acceptedBy === "autopilot"
-          ? html`<span class="ds-badge" data-tone="warn" data-autopilot-draft title="Auto-approved under an Autopilot first-cut lease — review and explicitly approve when ready"><span class="ds-badge-ico" aria-hidden="true">⚡</span>Autopilot draft</span>`
+          ? html`<span class="ds-badge" data-tone="warn" data-autopilot-draft title="Auto-approved under an Autopilot first-cut lease — review it or withdraw approval to replace it"><span class="ds-badge-ico" aria-hidden="true">⚡</span>Autopilot draft</span>`
           : row.approved
             ? html`<span class="ds-badge" data-tone="ok"><span class="ds-badge-ico" aria-hidden="true">✓</span>Approved</span>`
             : html`<span class="ds-badge" data-tone="neutral"><span class="ds-badge-ico" aria-hidden="true">✎</span>Draft version</span>`

@@ -490,45 +490,84 @@ const GROUPS = [
 ];
 
 /**
- * Guided Onboarding (5-min recon + opinionated grill) and user-granted Autopilot first-cut runs (Item 38).
- * Lives inside its own Project sub-group so the closed Project overview keeps its tight control budget.
+ * Guided Onboarding (bounded recon + opinionated grill) and user-granted Autopilot first-cut runs (Item 35b).
+ * Resets cleanly on project switch, snapshots modal target project, and keeps countdown live.
  */
 function AutopilotPanel({ events }) {
   const { data, error, reload } = useApi(
     "/api/autopilot",
     events,
-    /^(onboarding|autopilot|project|config)\./,
+    /^(onboarding|autopilot|project|config|tts)\./,
   );
   const [maxMin, setMaxMin] = useState(null);
   const [sourcesOnly, setSourcesOnly] = useState(false);
   const [notes, setNotes] = useState("");
   const [onboardBusy, setOnboardBusy] = useState(false);
-  const [modalOpen, setModalOpen] = useState(false);
-  const [wallMin, setWallMin] = useState(null);
-  const [ttsCap, setTtsCap] = useState(null);
-  const [heals, setHeals] = useState(null);
-  const [qaFixes, setQaFixes] = useState(null);
+  const [modalSnap, setModalSnap] = useState(null); // { project, wallMin, ttsCap, heals, qaFixes } | null
   const [apBusy, setApBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const projectSlug = data?.project ?? null;
+  const lease = data?.lease ?? null;
+  const expiresMs = lease?.status === "active" ? Date.parse(lease.expiresAt) : 0;
+  const remainingMs =
+    lease?.status === "active" && Number.isFinite(expiresMs) ? Math.max(0, expiresMs - nowMs) : 0;
+  const active = lease?.status === "active" && remainingMs > 0;
+
+  // Reset all form & modal state immediately when the active project changes (never leak Project A notes/grant to B!).
+  useEffect(() => {
+    setMaxMin(null);
+    setSourcesOnly(false);
+    setNotes("");
+    setModalSnap(null);
+  }, [projectSlug]);
+
+  // Close open confirmation modal if an active lease appears (e.g. granted from CLI or another tab)
+  useEffect(() => {
+    if (active && modalSnap) setModalSnap(null);
+  }, [active]);
+
+  // Live expiry countdown & periodic reconciliation while active
+  useEffect(() => {
+    if (lease?.status !== "active") return undefined;
+    let ticks = 0;
+    const id = setInterval(() => {
+      const t = Date.now();
+      setNowMs(t);
+      ticks += 1;
+      if (t >= expiresMs || ticks % 3 === 0) reload();
+    }, 5000);
+    return () => clearInterval(id);
+  }, [lease?.id, lease?.status, expiresMs, projectSlug]);
 
   if (error) return html`<section class="card error">${error}</section>`;
   if (!data) return html`<section class="card muted">loading…</section>`;
   if (!data.project) return html`<section class="card muted">No active project.</section>`;
 
   const def = data.defaults;
-  const lease = data.lease;
-  const active = lease?.status === "active";
   const recon = data.recon;
   const effMaxMin = maxMin ?? def.reconMaxMin;
-  const effWallMin = wallMin ?? def.defaultWallMin;
-  const effTtsCap = ttsCap ?? def.maxTtsChars;
-  const effHeals = heals ?? def.maxAutoHeals;
-  const effQaFixes = qaFixes ?? def.maxQaFixPasses;
+  const wallOptions = [...new Set([15, 30, 45, 60, def.defaultWallMin])]
+    .filter((m) => Number.isInteger(m) && m >= 5 && m <= 120)
+    .sort((a, b) => a - b);
+
+  const openModal = () => {
+    if (active) return;
+    setModalSnap({
+      project: data.project,
+      wallMin: def.defaultWallMin,
+      ttsCap: def.maxTtsChars,
+      heals: def.maxAutoHeals,
+      qaFixes: def.maxQaFixPasses,
+    });
+  };
 
   const startOnboard = async () => {
+    const snapProject = data.project;
     setOnboardBusy(true);
     try {
       await post("/api/onboard-start", {
-        project: data.project,
+        project: snapProject,
         maxMin: Number(effMaxMin),
         sourcesOnly,
         notes,
@@ -544,17 +583,24 @@ function AutopilotPanel({ events }) {
   };
 
   const grantAutopilot = async () => {
+    if (!modalSnap || modalSnap.project !== data.project) {
+      setModalSnap(null);
+      toast("Active project changed — modal closed. Confirm again for the current project.", {
+        kind: "error",
+      });
+      return;
+    }
     setApBusy(true);
     try {
       await post("/api/autopilot-start", {
-        project: data.project,
-        maxWallMin: Number(effWallMin),
-        maxTtsChars: Number(effTtsCap),
-        maxAutoHeals: Number(effHeals),
-        maxQaFixPasses: Number(effQaFixes),
+        project: modalSnap.project,
+        maxWallMin: Number(modalSnap.wallMin),
+        maxTtsChars: Number(modalSnap.ttsCap),
+        maxAutoHeals: Number(modalSnap.heals),
+        maxQaFixPasses: Number(modalSnap.qaFixes),
       });
-      setModalOpen(false);
-      toast(`Autopilot granted (${effWallMin} min cap)`, { kind: "ok" });
+      setModalSnap(null);
+      toast(`Autopilot granted (${modalSnap.wallMin} min cap)`, { kind: "ok" });
       reload();
     } catch (e) {
       errorToast(e, "autopilot");
@@ -564,10 +610,20 @@ function AutopilotPanel({ events }) {
   };
 
   const stopAutopilot = async () => {
+    if (!lease?.id) return;
     setApBusy(true);
     try {
-      await post("/api/autopilot-stop", { project: data.project, leaseId: lease?.id });
-      toast("Autopilot stopped", { kind: "info" });
+      const res = await post("/api/autopilot-stop", { project: data.project, leaseId: lease.id });
+      if (res?.stopped) {
+        toast("Autopilot stopped", { kind: "info" });
+      } else if (res?.lease?.status === "active") {
+        toast(
+          `Displayed lease changed — active lease ${res.lease.id} is still running (refreshed).`,
+          { kind: "error" },
+        );
+      } else {
+        toast("Autopilot lease was already inactive.", { kind: "info" });
+      }
       reload();
     } catch (e) {
       errorToast(e, "autopilot");
@@ -582,14 +638,14 @@ function AutopilotPanel({ events }) {
         <h3>Detailed onboarding</h3>
         <span class="ds-badge" data-tone="info">standalone or before Autopilot</span>
       </div>
-      <p class="ds-small ds-muted">Runs a strictly time-bounded read-only recon pass (access/login check, attached context, optional public web research, fast nav crawl), then grills you on focus areas, audience, tone/voice, length &amp; settings.</p>
+      <p class="ds-small ds-muted">Runs a strictly time-bounded read-only recon pass (access/login check, attached context${def.webSearch ? ", optional public web research" : ""}, fast nav crawl), then grills you on focus areas, audience, tone/voice, length & settings.</p>
       <div class="ds-row-flex">
         <label class="ds-small">Recon cap (min)
           <input class="ds-input ds-input--sm" type="number" min="1" max="15" data-field="recon-min" value=${effMaxMin} onInput=${(e) => setMaxMin(Number(e.target.value))} />
         </label>
         <label class="ds-check ds-small">
           <input type="checkbox" data-field="recon-sources-only" checked=${sourcesOnly} onChange=${(e) => setSourcesOnly(e.target.checked)} />
-          Sources &amp; web only (skip app crawl)
+          ${def.webSearch ? "Sources & web only (skip app crawl)" : "Sources only (skip app crawl; web search disabled)"}
         </label>
       </div>
       <textarea class="ds-textarea ds-textarea--compact" rows="2" maxlength="1000" data-field="onboard-notes" placeholder="Optional kickoff notes (audience, focus areas, angles to try)…" value=${notes} onInput=${(e) => setNotes(e.target.value)}></textarea>
@@ -598,14 +654,14 @@ function AutopilotPanel({ events }) {
         <${CostHint} />
       </div>
       ${
-        recon
+        recon?.access && recon?.crawl
           ? html`<div class="ds-notice ds-stack" data-tone=${recon.access.state === "ok" || recon.mode === "sources-only" ? "info" : "warn"} data-recon-summary>
               <div class="ds-row-flex">
                 <strong>Last recon</strong>
                 <span class="ds-badge" data-tone=${recon.access.state === "ok" ? "ok" : recon.access.state === "skipped" ? "neutral" : "warn"}>${recon.access.state}</span>
                 <span class="ds-small ds-muted">${recon.crawl.pagesVisited} page(s) · ${(recon.elapsedMs / 1000).toFixed(1)}s${recon.timedOut ? " (capped)" : ""}</span>
               </div>
-              ${recon.recommendations.suggestedFocusAreas.length ? html`<p class="ds-small">Candidate focus areas: ${recon.recommendations.suggestedFocusAreas.join(" · ")}</p>` : null}
+              ${recon.recommendations?.suggestedFocusAreas?.length ? html`<p class="ds-small">Candidate focus areas: ${recon.recommendations.suggestedFocusAreas.join(" · ")}</p>` : null}
             </div>`
           : null
       }
@@ -614,7 +670,7 @@ function AutopilotPanel({ events }) {
     <section class="card ds-stack" aria-label="Autopilot first cut">
       <div class="ds-row-flex">
         <h3>Autopilot (“One Clean Run”)</h3>
-        <span class="ds-badge" data-tone=${active ? "accent" : lease?.status === "completed" ? "ok" : lease?.status === "blocked" ? "err" : "neutral"} data-lease-status=${lease?.status ?? "off"}>${active ? `Active · ${Math.ceil((data.remainingMs ?? 0) / 60000)}m left` : (lease?.status ?? "off")}</span>
+        <span class="ds-badge" data-tone=${active ? "accent" : lease?.status === "completed" ? "ok" : lease?.status === "blocked" ? "err" : "neutral"} data-lease-status=${active ? "active" : (lease?.status ?? "off")}>${active ? `Active · ${Math.ceil(remainingMs / 60000)}m left` : (lease?.status ?? "off")}</span>
       </div>
       <p class="ds-small ds-muted">Grants a time-bounded, spend-capped run lease that auto-approves intermediate stages (tagged <strong>Autopilot draft</strong>) and repairs recoverable recording/QA issues up to your caps. Final render always waits for your review, and login expiry, destructive actions, or leaking redactions stop immediately.</p>
       ${
@@ -626,36 +682,37 @@ function AutopilotPanel({ events }) {
         ${
           active
             ? html`<button class="ds-btn ds-btn--danger" type="button" data-act="stop-autopilot" disabled=${apBusy} onClick=${stopAutopilot}>Stop Autopilot</button>`
-            : html`<button class="ds-btn ds-btn--primary" type="button" data-act="open-autopilot-modal" disabled=${apBusy} onClick=${() => setModalOpen(true)}>Start Autopilot first cut…</button>`
+            : html`<button class="ds-btn ds-btn--primary" type="button" data-act="open-autopilot-modal" disabled=${apBusy} onClick=${openModal}>Start Autopilot first cut…</button>`
         }
       </div>
     </section>
 
     ${
-      modalOpen
-        ? html`<${Modal} title="Grant Autopilot run lease" onClose=${() => setModalOpen(false)}>
+      modalSnap && modalSnap.project === data.project && !active
+        ? html`<${Modal} title="Grant Autopilot run lease" onClose=${() => setModalSnap(null)}>
             <div class="ds-stack" data-autopilot-modal>
-              <p class="ds-small">You are granting an explicit, time-bounded Autopilot lease for <strong>${data.project}</strong>. Intermediate stages (storyboard, recording, voice-over, annotations) auto-advance as <strong>Autopilot draft</strong>. Final render remains unapproved for your review.</p>
+              <p class="ds-small">You are granting an explicit, time-bounded Autopilot lease for <strong>${modalSnap.project}</strong>. Intermediate stages (storyboard, recording, voice-over, annotations) auto-advance as <strong>Autopilot draft</strong>. Final render remains unapproved for your review.</p>
               <label class="ds-field"><span class="ds-label">Overall wall-time limit</span>
-                <select class="ds-select" data-field="ap-wall-min" value=${String(effWallMin)} onChange=${(e) => setWallMin(Number(e.target.value))}>
-                  ${[15, 30, 45, 60].map((m) => html`<option key=${m} value=${String(m)}>${m} minutes</option>`)}
+                <select class="ds-select" data-field="ap-wall-min" value=${String(modalSnap.wallMin)} onChange=${(e) => setModalSnap((s) => (s ? { ...s, wallMin: Number(e.target.value) } : s))}>
+                  ${wallOptions.map((m) => html`<option key=${m} value=${String(m)}>${m} minutes</option>`)}
                 </select>
               </label>
               <div class="ds-row-flex">
                 <label class="ds-field"><span class="ds-label">Max TTS chars</span>
-                  <input class="ds-input ds-input--sm" type="number" min="0" max="200000" data-field="ap-tts-cap" value=${effTtsCap} onInput=${(e) => setTtsCap(Number(e.target.value))} />
+                  <input class="ds-input ds-input--sm" type="number" min="0" max="200000" data-field="ap-tts-cap" value=${modalSnap.ttsCap} onInput=${(e) => setModalSnap((s) => (s ? { ...s, ttsCap: Number(e.target.value) } : s))} />
                 </label>
                 <label class="ds-field"><span class="ds-label">Max auto-heals</span>
-                  <input class="ds-input ds-input--sm" type="number" min="0" max="5" data-field="ap-heals" value=${effHeals} onInput=${(e) => setHeals(Number(e.target.value))} />
+                  <input class="ds-input ds-input--sm" type="number" min="0" max="5" data-field="ap-heals" value=${modalSnap.heals} onInput=${(e) => setModalSnap((s) => (s ? { ...s, heals: Number(e.target.value) } : s))} />
                 </label>
                 <label class="ds-field"><span class="ds-label">Max QA fix passes</span>
-                  <input class="ds-input ds-input--sm" type="number" min="0" max="5" data-field="ap-qa-fixes" value=${effQaFixes} onInput=${(e) => setQaFixes(Number(e.target.value))} />
+                  <input class="ds-input ds-input--sm" type="number" min="0" max="5" data-field="ap-qa-fixes" value=${modalSnap.qaFixes} onInput=${(e) => setModalSnap((s) => (s ? { ...s, qaFixes: Number(e.target.value) } : s))} />
                 </label>
               </div>
-              <p class="ds-small ds-muted">Always stops immediately on: expired login, destructive/cross-origin safety block, broken video/audio or leaking privacy redaction, or cap/time exhaustion.</p>
+              <p class="ds-small ds-muted">TTS char cap covers voice synthesis only (Director model tokens are separate). Always stops immediately on: expired login, destructive/cross-origin safety block, broken video/audio or leaking privacy redaction, or cap/time exhaustion.</p>
               <div class="ds-row-flex">
+                <${CostHint} />
                 <span class="ds-grow"></span>
-                <button class="ds-btn" type="button" onClick=${() => setModalOpen(false)}>Cancel</button>
+                <button class="ds-btn" type="button" onClick=${() => setModalSnap(null)}>Cancel</button>
                 <button class="ds-btn ds-btn--primary" type="button" data-act="confirm-autopilot" disabled=${apBusy} onClick=${grantAutopilot}>${apBusy ? "Granting…" : "Grant lease & start run"}</button>
               </div>
             </div>
@@ -762,7 +819,7 @@ export function Project({ events }) {
     )}</div>
     ${group === "brief" ? html`<${Facts} events=${events} focus=${field} />` : null}
     ${group === "discovery" ? html`<${Discovery} events=${events} />` : null}
-    ${group === "autopilot" ? html`<${AutopilotPanel} events=${events} />` : null}
+    ${group === "autopilot" ? html`<${AutopilotPanel} key=${data?.project ?? "none"} events=${events} />` : null}
     ${group === "sources" ? html`<${Memory} events=${events} part="sources" />` : null}
     ${group === "findings" ? html`<${Findings} events=${events} />` : null}
     ${group === "history" ? html`<${Memory} events=${events} part="history" />` : null}

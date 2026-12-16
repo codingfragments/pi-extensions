@@ -82,8 +82,26 @@ export function readRecon(projectDir: string): ReconReport | undefined {
   const file = reconPath(projectDir);
   if (!fs.existsSync(file)) return undefined;
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as ReconReport;
-    return parsed?.schema === 1 ? parsed : undefined;
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.schema !== 1) {
+      return undefined;
+    }
+    const access = parsed.access as Record<string, unknown> | undefined;
+    const crawl = parsed.crawl as Record<string, unknown> | undefined;
+    const recs = parsed.recommendations as Record<string, unknown> | undefined;
+    if (
+      !access ||
+      typeof access.state !== "string" ||
+      !crawl ||
+      typeof crawl.pagesVisited !== "number" ||
+      !Array.isArray(crawl.pages) ||
+      !recs ||
+      !Array.isArray(recs.suggestedFocusAreas) ||
+      typeof parsed.elapsedMs !== "number"
+    ) {
+      return undefined;
+    }
+    return parsed as unknown as ReconReport;
   } catch {
     return undefined;
   }

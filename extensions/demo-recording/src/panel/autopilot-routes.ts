@@ -1,7 +1,7 @@
 /**
- * Panel routes for Detailed Onboarding & Autopilot ("One Clean Run", Item 38 PR 2):
- *   GET  /api/autopilot         — current lease, remaining ms, defaults & latest onboarding recon
- *   POST /api/onboard-start     — trigger 5-min recon + opinionated onboarding grill (Director turn)
+ * Panel routes for Detailed Onboarding & Autopilot ("One Clean Run", Item 35b):
+ *   GET  /api/autopilot         — current project-matched lease, remaining ms, defaults & latest recon
+ *   POST /api/onboard-start     — trigger bounded recon + opinionated onboarding grill (Director turn)
  *   POST /api/autopilot-start   — user-confirmed Autopilot lease grant (panel confirmation modal)
  *   POST /api/autopilot-stop    — stop active Autopilot lease & abort lease-bound jobs
  */
@@ -10,7 +10,7 @@ import {
   readAutopilotLease,
   remainingAutopilotMs,
   startAutopilotLease,
-  stopAutopilotLease,
+  stopAutopilotLeaseWithTransition,
 } from "../autopilot/lease.ts";
 import { readRecon } from "../onboarding/recon.ts";
 import type { Runtime } from "../runtime.ts";
@@ -29,6 +29,17 @@ function strictIntInRange(
     throw new Error(`"${name}" must be a whole number from ${min} to ${max}`);
   }
   return raw;
+}
+
+function requireMatchingProject(body: Record<string, unknown>, activeSlug: string): void {
+  if (typeof body.project !== "string" || !body.project.trim()) {
+    throw new Error('"project" confirmation slug is required');
+  }
+  if (body.project.trim() !== activeSlug) {
+    throw new Error(
+      `active project changed from "${body.project}" to "${activeSlug}" — refresh and confirm again`,
+    );
+  }
 }
 
 export function autopilotRoutes(rt: Runtime): {
@@ -50,7 +61,9 @@ export function autopilotRoutes(rt: Runtime): {
           maxTtsChars: cfg.autopilot.maxTtsChars,
         };
         if (!p) return { project: null, defaults, lease: null, remainingMs: 0, recon: null };
-        const lease = readAutopilotLease(p.dir) ?? null;
+        const rawLease = readAutopilotLease(p.dir);
+        // Never surface a lease belonging to a different project slug!
+        const lease = rawLease && rawLease.project === p.slug ? rawLease : null;
         const recon = readRecon(p.dir) ?? null;
         return {
           project: p.slug,
@@ -64,15 +77,11 @@ export function autopilotRoutes(rt: Runtime): {
       },
     },
     post: {
-      /** Start detailed onboarding (5-min recon + opinionated grill) via a Director turn. */
+      /** Start detailed onboarding (bounded recon + opinionated grill) via a Director turn. */
       "onboard-start": (body) => {
         const p = requireProject();
         const cfg = rt.getConfig();
-        if (typeof body.project === "string" && body.project.trim() && body.project !== p.slug) {
-          throw new Error(
-            `active project changed from "${body.project}" to "${p.slug}" — refresh and try again`,
-          );
-        }
+        requireMatchingProject(body, p.slug);
         const maxMin = strictIntInRange(body.maxMin, cfg.onboarding.reconMaxMin, 1, 15, "maxMin");
         if (body.sourcesOnly !== undefined && typeof body.sourcesOnly !== "boolean") {
           throw new Error('"sourcesOnly" must be true or false');
@@ -89,11 +98,12 @@ export function autopilotRoutes(rt: Runtime): {
           kind: "direction",
           text: `started detailed onboarding (${sourcesOnly ? "sources-only" : `max ${maxMin} min recon`})${notes ? `: ${notes}` : ""}`,
         });
+        // Emit quiet `onboarding.requested` (not `onboarding.progress`) so Activity stays idle until recon actually starts.
         rt.bus.publish(
-          "onboarding.progress",
+          "onboarding.requested",
           {
-            done: 0,
-            total: 1,
+            maxMin,
+            sourcesOnly,
             message: `onboarding requested from panel (${sourcesOnly ? "sources-only" : `max ${maxMin} min`})`,
           },
           p.slug,
@@ -112,18 +122,11 @@ export function autopilotRoutes(rt: Runtime): {
         return { started: true, project: p.slug, maxMin, sourcesOnly };
       },
 
-      /** Grant a user-confirmed Autopilot lease from the panel confirmation modal. */
+      /** Grant a user-confirmed Autopilot lease from the panel confirmation modal (rejects if already active). */
       "autopilot-start": (body) => {
         const p = requireProject();
         const cfg = rt.getConfig();
-        if (typeof body.project !== "string" || !body.project.trim()) {
-          throw new Error('"project" confirmation slug is required');
-        }
-        if (body.project.trim() !== p.slug) {
-          throw new Error(
-            `active project changed from "${body.project}" to "${p.slug}" — refresh and confirm again`,
-          );
-        }
+        requireMatchingProject(body, p.slug);
         const maxWallMin = strictIntInRange(
           body.maxWallMin,
           cfg.autopilot.defaultWallMin,
@@ -152,21 +155,32 @@ export function autopilotRoutes(rt: Runtime): {
           5,
           "maxQaFixPasses",
         );
-        const prev = readAutopilotLease(p.dir);
         const lease = startAutopilotLease(p.dir, p.slug, {
           grantedBy: "panel",
           maxWallMin,
           maxTtsChars,
           maxAutoHeals,
           maxQaFixPasses,
+          rejectIfActive: true,
         });
-        if (prev?.status === "active" && prev.id !== lease.id) rt.abortAutopilot(prev.id);
-        recordInput(p.dir, {
-          stage: "project",
-          source: "panel",
-          kind: "direction",
-          text: `granted Autopilot lease ${lease.id} (${lease.maxWallMin} min, max ${lease.maxTtsChars} TTS chars, ${lease.maxAutoHeals} heals, ${lease.maxQaFixPasses} QA fixes)`,
-        });
+        // Roll back the newly granted lease if post-grant persistence fails so an error response never leaves an active lease behind!
+        try {
+          recordInput(p.dir, {
+            stage: "project",
+            source: "panel",
+            kind: "direction",
+            text: `granted Autopilot lease ${lease.id} (${lease.maxWallMin} min, max ${lease.maxTtsChars} TTS chars, ${lease.maxAutoHeals} heals, ${lease.maxQaFixPasses} QA fixes)`,
+          });
+        } catch (err) {
+          stopAutopilotLeaseWithTransition(p.dir, {
+            status: "stopped",
+            reason: "rolled back after post-grant input log error",
+            expectedLeaseId: lease.id,
+            projectSlug: p.slug,
+          });
+          rt.abortAutopilot(lease.id);
+          throw err;
+        }
         rt.bus.publish(
           "autopilot.started",
           {
@@ -186,34 +200,35 @@ export function autopilotRoutes(rt: Runtime): {
         return { lease, remainingMs: remainingAutopilotMs(lease) };
       },
 
-      /** Stop the active Autopilot lease & abort lease-bound work. */
+      /** Stop a specific active Autopilot lease & abort lease-bound work (strictly requires project + leaseId). */
       "autopilot-stop": (body) => {
         const p = requireProject();
-        if (typeof body.project === "string" && body.project.trim() && body.project !== p.slug) {
-          throw new Error(
-            `active project changed from "${body.project}" to "${p.slug}" — refresh and try again`,
-          );
+        requireMatchingProject(body, p.slug);
+        if (typeof body.leaseId !== "string" || !/^ap-[0-9a-f]{8,}$/.test(body.leaseId.trim())) {
+          throw new Error('"leaseId" must be a valid lease id (e.g. "ap-...")');
         }
-        const expectedLeaseId =
-          typeof body.leaseId === "string" && body.leaseId.trim() ? body.leaseId.trim() : undefined;
-        const stopped = stopAutopilotLease(p.dir, {
+        const expectedLeaseId = body.leaseId.trim();
+        const { changed, lease } = stopAutopilotLeaseWithTransition(p.dir, {
           status: "stopped",
           reason: "stopped by user in the panel",
-          ...(expectedLeaseId ? { expectedLeaseId } : {}),
+          expectedLeaseId,
+          projectSlug: p.slug,
         });
-        if (!stopped) return { stopped: false, lease: readAutopilotLease(p.dir) ?? null };
-        rt.abortAutopilot(stopped.id);
+        if (!changed || !lease) {
+          return { stopped: false, lease: lease ?? null };
+        }
+        rt.abortAutopilot(lease.id);
         rt.bus.publish(
           "autopilot.stopped",
           {
-            lease: stopped.id,
-            status: stopped.status,
+            lease: lease.id,
+            status: lease.status,
             by: "panel",
-            message: `autopilot stopped (${stopped.id})`,
+            message: `autopilot stopped (${lease.id})`,
           },
           p.slug,
         );
-        return { stopped: true, lease: stopped };
+        return { stopped: true, lease };
       },
     },
   };

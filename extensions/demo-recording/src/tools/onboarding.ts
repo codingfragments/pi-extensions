@@ -63,23 +63,35 @@ export function registerOnboardingTools(pi: ExtensionAPI, rt: Runtime): void {
         },
         p.slug,
       );
-      const report = await runOnboardingRecon({
-        root: cfg.root,
-        projectDir: p.dir,
-        projectSlug: p.slug,
-        app: p.app,
-        maxMin,
-        sourcesOnly: params.sourcesOnly === true,
-        webSearchAllowed: cfg.onboarding.webSearch,
-        ...(signal ? { signal } : {}),
-        onProgress: (msg, done, total) => {
-          rt.bus.publish(
-            "onboarding.progress",
-            { done, total, message: `onboarding recon: ${msg}` },
-            p.slug,
-          );
-        },
-      });
+      let report: Awaited<ReturnType<typeof runOnboardingRecon>>;
+      try {
+        report = await runOnboardingRecon({
+          root: cfg.root,
+          projectDir: p.dir,
+          projectSlug: p.slug,
+          app: p.app,
+          maxMin,
+          sourcesOnly: params.sourcesOnly === true,
+          webSearchAllowed: cfg.onboarding.webSearch,
+          ...(signal ? { signal } : {}),
+          onProgress: (msg, done, total) => {
+            rt.bus.publish(
+              "onboarding.progress",
+              { done, total, message: `onboarding recon: ${msg}` },
+              p.slug,
+            );
+          },
+        });
+      } catch (err) {
+        rt.bus.publish(
+          "onboarding.failed",
+          {
+            message: `onboarding recon failed: ${(err as Error).message}`,
+          },
+          p.slug,
+        );
+        throw err;
+      }
       rt.bus.publish(
         "onboarding.finished",
         {

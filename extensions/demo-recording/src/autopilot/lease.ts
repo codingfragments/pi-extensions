@@ -193,6 +193,8 @@ export function startAutopilotLease(
     maxTtsChars?: number;
     maxAutoHeals?: number;
     maxQaFixPasses?: number;
+    /** When true (panel confirmation modal), refuse to silently overwrite an already-active lease. */
+    rejectIfActive?: boolean;
     now?: Date;
   },
 ): AutopilotLease {
@@ -215,29 +217,39 @@ export function startAutopilotLease(
   if (!Number.isInteger(maxQaFixPasses) || maxQaFixPasses < 0 || maxQaFixPasses > 5) {
     throw new Error('"maxQaFixPasses" must be a whole number from 0 to 5');
   }
-  const now = opts.now ?? new Date();
-  const expires = new Date(now.getTime() + maxWallMin * 60_000);
-  const lease: AutopilotLease = {
-    schema: 1,
-    id: `ap-${crypto.randomBytes(6).toString("hex")}`,
-    project: projectSlug,
-    grantedBy: opts.grantedBy,
-    startedAt: now.toISOString(),
-    expiresAt: expires.toISOString(),
-    maxWallMin,
-    maxTtsChars,
-    maxAutoHeals,
-    maxQaFixPasses,
-    status: "active",
-    counters: {
-      takesStarted: 0,
-      ttsCharsSpent: 0,
-      autoHeals: 0,
-      qaFixPasses: 0,
-      autoApprovals: 0,
-    },
-  };
-  return withLeaseLock(projectDir, () => writeLeaseUnlocked(projectDir, lease));
+  return withLeaseLock(projectDir, () => {
+    const now = opts.now ?? new Date();
+    if (opts.rejectIfActive) {
+      const existing = matchActiveUnlocked(projectDir, projectSlug, now);
+      if (existing) {
+        throw new Error(
+          `Autopilot lease "${existing.id}" is already active — stop it first before starting another`,
+        );
+      }
+    }
+    const expires = new Date(now.getTime() + maxWallMin * 60_000);
+    const lease: AutopilotLease = {
+      schema: 1,
+      id: `ap-${crypto.randomBytes(6).toString("hex")}`,
+      project: projectSlug,
+      grantedBy: opts.grantedBy,
+      startedAt: now.toISOString(),
+      expiresAt: expires.toISOString(),
+      maxWallMin,
+      maxTtsChars,
+      maxAutoHeals,
+      maxQaFixPasses,
+      status: "active",
+      counters: {
+        takesStarted: 0,
+        ttsCharsSpent: 0,
+        autoHeals: 0,
+        qaFixPasses: 0,
+        autoApprovals: 0,
+      },
+    };
+    return writeLeaseUnlocked(projectDir, lease);
+  });
 }
 
 /**
@@ -268,6 +280,39 @@ export function remainingAutopilotMs(lease: AutopilotLease | undefined, now = ne
   return Math.max(0, Date.parse(lease.expiresAt) - now.getTime());
 }
 
+/**
+ * Stop, complete, or block the current lease under the exclusive lock, reporting explicitly
+ * whether an actual `active -> terminal` transition occurred (`changed: true`) vs a no-op/mismatch.
+ */
+export function stopAutopilotLeaseWithTransition(
+  projectDir: string,
+  opts: {
+    status?: Exclude<AutopilotStatus, "active">;
+    reason?: string;
+    expectedLeaseId?: string;
+    projectSlug?: string;
+    now?: Date;
+  } = {},
+): { changed: boolean; lease: AutopilotLease | undefined } {
+  if (!fs.existsSync(autopilotPath(projectDir))) return { changed: false, lease: undefined };
+  return withLeaseLock(projectDir, () => {
+    const now = opts.now ?? new Date();
+    const lease = readLeaseUnlocked(projectDir, now);
+    if (!lease) return { changed: false, lease: undefined };
+    if (opts.projectSlug !== undefined && lease.project !== opts.projectSlug) {
+      return { changed: false, lease: undefined };
+    }
+    if (opts.expectedLeaseId !== undefined && lease.id !== opts.expectedLeaseId) {
+      return { changed: false, lease };
+    }
+    if (lease.status !== "active") return { changed: false, lease };
+    lease.status = opts.status ?? "stopped";
+    lease.stoppedAt = now.toISOString();
+    if (opts.reason) lease.stopReason = opts.reason;
+    return { changed: true, lease: writeLeaseUnlocked(projectDir, lease) };
+  });
+}
+
 /** Stop, complete, or block the current lease idempotently (optionally requiring `expectedLeaseId`). */
 export function stopAutopilotLease(
   projectDir: string,
@@ -278,18 +323,11 @@ export function stopAutopilotLease(
     now?: Date;
   } = {},
 ): AutopilotLease | undefined {
-  if (!fs.existsSync(autopilotPath(projectDir))) return undefined;
-  return withLeaseLock(projectDir, () => {
-    const now = opts.now ?? new Date();
-    const lease = readLeaseUnlocked(projectDir, now);
-    if (!lease) return undefined;
-    if (opts.expectedLeaseId !== undefined && lease.id !== opts.expectedLeaseId) return undefined;
-    if (lease.status !== "active") return lease;
-    lease.status = opts.status ?? "stopped";
-    lease.stoppedAt = now.toISOString();
-    if (opts.reason) lease.stopReason = opts.reason;
-    return writeLeaseUnlocked(projectDir, lease);
-  });
+  const res = stopAutopilotLeaseWithTransition(projectDir, opts);
+  if (opts.expectedLeaseId !== undefined && res.lease && res.lease.id !== opts.expectedLeaseId) {
+    return undefined;
+  }
+  return res.lease;
 }
 
 /** Consume one recording start under an active lease (optionally bound to `expectedLeaseId`). */

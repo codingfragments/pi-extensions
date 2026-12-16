@@ -80,6 +80,8 @@ export const reconPath = (projectDir: string) => path.join(projectDir, "onboardi
 
 const isStrArray = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((x) => typeof x === "string");
+const isFinNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const isOptStr = (v: unknown): boolean => v === undefined || typeof v === "string";
 
 const VALID_RECON_MODES = new Set(["full", "sources-only"]);
 const VALID_ACCESS_STATES = new Set(["ok", "login-required", "unreachable", "skipped"]);
@@ -106,10 +108,8 @@ export function readRecon(projectDir: string): ReconReport | undefined {
       typeof parsed.webSearchAllowed !== "boolean" ||
       typeof parsed.startedAt !== "string" ||
       typeof parsed.finishedAt !== "string" ||
-      typeof parsed.elapsedMs !== "number" ||
-      !Number.isFinite(parsed.elapsedMs) ||
-      typeof parsed.maxMs !== "number" ||
-      !Number.isFinite(parsed.maxMs) ||
+      !isFinNum(parsed.elapsedMs) ||
+      !isFinNum(parsed.maxMs) ||
       typeof parsed.timedOut !== "boolean" ||
       !access ||
       typeof access.state !== "string" ||
@@ -120,14 +120,16 @@ export function readRecon(projectDir: string): ReconReport | undefined {
       !sources ||
       typeof sources.briefPresent !== "boolean" ||
       typeof sources.briefHasTodos !== "boolean" ||
+      !isOptStr(sources.briefDepth) ||
+      !isOptStr(sources.briefLength) ||
       !isStrArray(sources.files) ||
       !isStrArray(sources.urls) ||
       !isStrArray(sources.inputSources) ||
-      typeof sources.findingsCount !== "number" ||
+      !isFinNum(sources.findingsCount) ||
       !crawl ||
       typeof crawl.ran !== "boolean" ||
-      typeof crawl.pagesVisited !== "number" ||
-      typeof crawl.skippedUnsafeLinks !== "number" ||
+      !isFinNum(crawl.pagesVisited) ||
+      !isFinNum(crawl.skippedUnsafeLinks) ||
       typeof crawl.cappedByDeadline !== "boolean" ||
       !Array.isArray(crawl.pages) ||
       !crawl.pages.every(
@@ -137,7 +139,7 @@ export function readRecon(projectDir: string): ReconReport | undefined {
           typeof (pg as Record<string, unknown>).path === "string" &&
           typeof (pg as Record<string, unknown>).title === "string" &&
           isStrArray((pg as Record<string, unknown>).headings) &&
-          typeof (pg as Record<string, unknown>).navLinks === "number",
+          isFinNum((pg as Record<string, unknown>).navLinks),
       ) ||
       !recs ||
       !isStrArray(recs.suggestedFocusAreas) ||

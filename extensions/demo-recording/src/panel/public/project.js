@@ -511,8 +511,8 @@ function AutopilotForm({ data, reload, onModalProject }) {
   const active = lease?.status === "active" && remainingMs > 0;
 
   useEffect(() => {
-    onModalProject?.(modalSnap ? modalSnap.project : null);
-  }, [modalSnap?.project]);
+    onModalProject?.(data.project, Boolean(modalSnap));
+  }, [data.project, Boolean(modalSnap)]);
 
   // Close open confirmation modal if an active lease appears (e.g. granted from CLI or another tab)
   useEffect(() => {
@@ -724,15 +724,21 @@ function AutopilotPanel({ events, expectedProject }) {
   const openModalProject = useRef(null);
   const curProject = data?.project ?? null;
 
+  const effectiveProject = expectedProject ?? curProject;
+
   useEffect(() => {
-    if (openModalProject.current && curProject && openModalProject.current !== curProject) {
+    if (
+      openModalProject.current &&
+      effectiveProject &&
+      openModalProject.current !== effectiveProject
+    ) {
       toast(
-        `Active project changed from ${openModalProject.current} to ${curProject} — Autopilot confirmation closed.`,
+        `Active project changed from ${openModalProject.current} to ${effectiveProject} — Autopilot confirmation closed.`,
         { kind: "error" },
       );
       openModalProject.current = null;
     }
-  }, [curProject]);
+  }, [effectiveProject]);
 
   if (error) return html`<section class="card error">${error}</section>`;
   if (!data) return html`<section class="card muted">loading…</section>`;
@@ -741,9 +747,11 @@ function AutopilotPanel({ events, expectedProject }) {
     return html`<section class="card muted">switching project…</section>`;
   }
   return html`<${AutopilotForm} key=${data.project} data=${data} reload=${reload} onModalProject=${(
-    p,
+    projSlug,
+    isOpen,
   ) => {
-    openModalProject.current = p;
+    if (isOpen) openModalProject.current = projSlug;
+    else if (openModalProject.current === projSlug) openModalProject.current = null;
   }} />`;
 }
 const FIELD_OF = {

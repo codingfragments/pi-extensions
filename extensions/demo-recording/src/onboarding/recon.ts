@@ -81,6 +81,10 @@ export const reconPath = (projectDir: string) => path.join(projectDir, "onboardi
 const isStrArray = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((x) => typeof x === "string");
 
+const VALID_RECON_MODES = new Set(["full", "sources-only"]);
+const VALID_ACCESS_STATES = new Set(["ok", "login-required", "unreachable", "skipped"]);
+const VALID_NEXT_ACTIONS = new Set(["grill", "login-or-sources-only"]);
+
 export function readRecon(projectDir: string): ReconReport | undefined {
   const file = reconPath(projectDir);
   if (!fs.existsSync(file)) return undefined;
@@ -94,13 +98,25 @@ export function readRecon(projectDir: string): ReconReport | undefined {
     const crawl = parsed.crawl as Record<string, unknown> | undefined;
     const recs = parsed.recommendations as Record<string, unknown> | undefined;
     if (
-      typeof parsed.elapsedMs !== "number" ||
-      typeof parsed.maxMs !== "number" ||
+      typeof parsed.project !== "string" ||
+      typeof parsed.appName !== "string" ||
+      typeof parsed.baseUrl !== "string" ||
       typeof parsed.mode !== "string" ||
+      !VALID_RECON_MODES.has(parsed.mode) ||
+      typeof parsed.webSearchAllowed !== "boolean" ||
+      typeof parsed.startedAt !== "string" ||
+      typeof parsed.finishedAt !== "string" ||
+      typeof parsed.elapsedMs !== "number" ||
+      !Number.isFinite(parsed.elapsedMs) ||
+      typeof parsed.maxMs !== "number" ||
+      !Number.isFinite(parsed.maxMs) ||
+      typeof parsed.timedOut !== "boolean" ||
       !access ||
       typeof access.state !== "string" ||
+      !VALID_ACCESS_STATES.has(access.state) ||
       typeof access.url !== "string" ||
       typeof access.reason !== "string" ||
+      typeof access.hasSavedLogin !== "boolean" ||
       !sources ||
       typeof sources.briefPresent !== "boolean" ||
       typeof sources.briefHasTodos !== "boolean" ||
@@ -111,6 +127,8 @@ export function readRecon(projectDir: string): ReconReport | undefined {
       !crawl ||
       typeof crawl.ran !== "boolean" ||
       typeof crawl.pagesVisited !== "number" ||
+      typeof crawl.skippedUnsafeLinks !== "number" ||
+      typeof crawl.cappedByDeadline !== "boolean" ||
       !Array.isArray(crawl.pages) ||
       !crawl.pages.every(
         (pg) =>
@@ -124,7 +142,8 @@ export function readRecon(projectDir: string): ReconReport | undefined {
       !recs ||
       !isStrArray(recs.suggestedFocusAreas) ||
       !isStrArray(recs.warnings) ||
-      typeof recs.nextAction !== "string"
+      typeof recs.nextAction !== "string" ||
+      !VALID_NEXT_ACTIONS.has(recs.nextAction)
     ) {
       return undefined;
     }

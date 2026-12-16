@@ -47,20 +47,40 @@ test("Item 35b PR 2 API: strict identity validation, concurrent grant rejection,
     appName: "PulseA",
     appUrl: "http://127.0.0.1:9000",
   });
-  // Write partially valid schema-1 recon.json (missing `sources`) to prove strict shape validation returns recon: null
+  // Verify strict readRecon() validation: valid baseline passes, removing/corrupting individual fields fails closed!
+  const validRecon = {
+    schema: 1,
+    project: projA.slug,
+    appName: "PulseA",
+    baseUrl: "http://127.0.0.1:9000",
+    mode: "full",
+    webSearchAllowed: true,
+    startedAt: "2026-12-16T10:00:00Z",
+    finishedAt: "2026-12-16T10:00:01Z",
+    elapsedMs: 500,
+    maxMs: 60_000,
+    timedOut: false,
+    access: { state: "ok", url: "http://127.0.0.1:9000", reason: "ok", hasSavedLogin: false },
+    sources: {
+      briefPresent: true,
+      briefHasTodos: true,
+      files: [],
+      urls: [],
+      inputSources: [],
+      findingsCount: 0,
+    },
+    crawl: {
+      ran: true,
+      pagesVisited: 0,
+      pages: [],
+      skippedUnsafeLinks: 0,
+      cappedByDeadline: false,
+    },
+    recommendations: { suggestedFocusAreas: [], warnings: [], nextAction: "grill" },
+  };
   fs.mkdirSync(path.dirname(reconPath(projA.dir)), { recursive: true });
-  fs.writeFileSync(
-    reconPath(projA.dir),
-    JSON.stringify({
-      schema: 1,
-      elapsedMs: 500,
-      maxMs: 60_000,
-      mode: "full",
-      access: { state: "ok", url: "http://127.0.0.1:9000", reason: "ok" },
-      crawl: { ran: true, pagesVisited: 0, pages: [] },
-      recommendations: { suggestedFocusAreas: [], warnings: [], nextAction: "grill" },
-    }),
-  );
+  // Write corrupted baseline (`mode: "invalid"`) to prove GET /api/autopilot returns recon: null
+  fs.writeFileSync(reconPath(projA.dir), JSON.stringify({ ...validRecon, mode: "invalid" }));
 
   const notified: string[] = [];
   const busEvents: { type: string; data: Record<string, unknown> }[] = [];
@@ -292,8 +312,18 @@ test(
       await page.click('button[data-act="open-autopilot-modal"]');
       await page.waitForSelector("[data-autopilot-modal]");
       cfg.autopilot.defaultWallMin = 30;
+      const cfgReloaded = page.waitForResponse(async (resp) => {
+        if (!resp.url().includes("/api/autopilot") || resp.status() !== 200) return false;
+        const j = (await resp.json().catch(() => null)) as {
+          defaults?: { defaultWallMin?: number };
+        } | null;
+        return j?.defaults?.defaultWallMin === 30;
+      });
       rt.bus.publish("config.changed", { message: "config changed" }, projA.slug);
-      await page.waitForTimeout(150);
+      await cfgReloaded;
+      await page.waitForFunction(
+        'Array.from(document.querySelectorAll(\'select[data-field="ap-wall-min"] option\')).some((o) => o.value === "90")',
+      );
       assert.equal(
         await page.locator('select[data-field="ap-wall-min"]').inputValue(),
         "90",

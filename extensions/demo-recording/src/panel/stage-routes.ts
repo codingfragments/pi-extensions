@@ -663,19 +663,26 @@ export function stageRoutes(deps: StageRouteDeps): {
       /** Discard an unfinished take (interrupted / failed / cancelled) and free its disk space (Item 35, R3-16). */
       "take-discard": (body) => {
         const p = requireProject();
-        if (typeof body.project === "string" && body.project && body.project !== p.slug) {
+        if (typeof body.project !== "string" || !body.project.trim()) {
+          throw new Error('"project" confirmation slug is required');
+        }
+        if (body.project.trim() !== p.slug) {
           throw new Error(
             `active project changed from "${body.project}" to "${p.slug}" — refresh and confirm again`,
           );
+        }
+        if (!Object.prototype.hasOwnProperty.call(body, "startedAt")) {
+          throw new Error('"startedAt" confirmation identity is required (ISO string or null)');
+        }
+        if (body.startedAt !== null && typeof body.startedAt !== "string") {
+          throw new Error('"startedAt" must be a string or null');
         }
         const take = typeof body.take === "string" ? body.take.trim() : "";
         if (!take) throw new Error('"take" is required');
         const running = deps.recording?.() ?? false;
         const out = discardUnfinishedTake(p.dir, take, {
           recordingActive: running,
-          ...(body.startedAt !== undefined
-            ? { expectedStartedAt: body.startedAt === null ? null : String(body.startedAt) }
-            : {}),
+          expectedStartedAt: body.startedAt,
           confirmLoseNotes: body.confirmLoseNotes === true,
         });
         recordInput(p.dir, {

@@ -23,8 +23,8 @@ import { ffmpeg } from "../src/media/ffmpeg.ts";
 import { ROUTE_COST } from "../src/panel/cost.ts";
 import { discardUnfinishedTake, runState } from "../src/panel/stage-routes.ts";
 import { contentKey, sameFinding } from "../src/qa/identity.ts";
-import { addIgnore, listIgnores } from "../src/qa/ignores.ts";
-import { checkLength, readQa, runQa, runQaSafe } from "../src/qa/run.ts";
+import { addIgnore, listIgnores, removeIgnore } from "../src/qa/ignores.ts";
+import { checkLength, qaFile, readQa, runQa, runQaSafe } from "../src/qa/run.ts";
 import { formatProgress } from "../src/recorder/progress.ts";
 import { addNote } from "../src/recording/notes.ts";
 import { saveRecord, startRecord } from "../src/render/store.ts";
@@ -430,7 +430,10 @@ test(
       const lenItem = report?.items.find((it) => it.check === "length");
       assert.ok(lenItem);
 
-      // Default UI choice: scope "finding" works for sceneless length finding AND expires when brief Target length changes!
+      // Default UI choice: scope "finding" works for sceneless length finding under custom tolerances,
+      // survives removing an unrelated ignore, AND expires when brief Target length changes!
+      cfg.length.toleranceUnderPct = 5;
+      cfg.length.toleranceOverPct = 5;
       const ig = addIgnore(proj.dir, {
         version: rec.version,
         itemId: lenItem.id,
@@ -440,9 +443,20 @@ test(
         config: cfg,
       });
       assert.equal(ig.ignore.scope, "finding");
+      // Add & remove an unrelated project ignore using custom config: length ignore MUST stay active!
+      const otherIg = addIgnore(proj.dir, {
+        version: rec.version,
+        itemId: lenItem.id,
+        scope: "project",
+        reason: "Temp rule to remove",
+        by: "panel",
+        config: cfg,
+      });
+      removeIgnore(proj.dir, otherIg.ignore.id, rec.version, new Date(), cfg);
       assert.equal(
         readQa(proj.dir, rec.version)?.items.find((i) => i.check === "length")?.ignored?.id,
         ig.ignore.id,
+        "removing an unrelated ignore under custom tolerances does not prematurely expire length ignore",
       );
 
       // Changing target length in brief invalidates the finding-scope length ignore on next QA run!
@@ -461,13 +475,25 @@ test(
       await runQa({ projectDir: proj.dir, config: cfg, rec });
       assert.equal(readQa(proj.dir, rec.version)?.coverage?.length?.evaluated, false);
 
-      // Cancelling QA via AbortSignal throws cleanly instead of overwriting valid QA report with status "error"!
-      const ac = new AbortController();
-      ac.abort();
+      // Late cancellation at progress 5.2 (before integrity & write) rejects AND preserves previous qa.json byte-for-byte!
+      const beforeBytes = fs.readFileSync(qaFile(proj.dir, rec.version), "utf8");
+      const lateAc = new AbortController();
       await assert.rejects(() =>
-        runQaSafe({ projectDir: proj.dir, config: cfg, rec, signal: ac.signal }),
+        runQaSafe({
+          projectDir: proj.dir,
+          config: cfg,
+          rec,
+          signal: lateAc.signal,
+          onProgress: (p) => {
+            if (p.done >= 5.2) lateAc.abort();
+          },
+        }),
       );
-      assert.ok(readQa(proj.dir, rec.version), "prior QA report preserved after abort");
+      assert.equal(
+        fs.readFileSync(qaFile(proj.dir, rec.version), "utf8"),
+        beforeBytes,
+        "late QA cancellation preserves prior qa.json byte-for-byte",
+      );
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -535,13 +561,26 @@ test(
       const base = `http://127.0.0.1:${panel.port}`;
       const auth = { authorization: `Bearer ${panel.token}`, "content-type": "application/json" };
 
-      // Cross-project discard guard & missing-time storyboard guard
-      const wrongProj = await fetch(`${base}/api/take-discard`, {
-        method: "POST",
-        headers: auth,
-        body: JSON.stringify({ take: "take-002", project: "other-project" }),
-      });
-      assert.equal(wrongProj.status, 400);
+      // Fail-closed discard identity guards: omitted project, omitted startedAt, wrong project, wrong startedAt all 400!
+      for (const badBody of [
+        { take: "take-002" },
+        { take: "take-002", project: proj.slug },
+        { take: "take-002", startedAt: "2026-12-15T10:00:00Z" },
+        { take: "take-002", project: "other-project", startedAt: "2026-12-15T10:00:00Z" },
+        { take: "take-002", project: proj.slug, startedAt: 12345 },
+      ]) {
+        const res = await fetch(`${base}/api/take-discard`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify(badBody),
+        });
+        assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(badBody)}`);
+      }
+      assert.equal(
+        fs.existsSync(t2Dir),
+        true,
+        "none of the invalid discard calls deleted take-002",
+      );
       const missingTime = await fetch(`${base}/api/storyboard-scene-time`, {
         method: "POST",
         headers: auth,
@@ -571,6 +610,15 @@ test(
       );
       await page.click('button[data-act="edit-scene-time"]');
       assert.equal(await page.locator('input[data-field="scene-time"]').inputValue(), "2min");
+      // Type an abandoned draft value, hit Cancel, reopen -> MUST reset back to "2min"!
+      await page.fill('input[data-field="scene-time"]', "99s");
+      await page.click('button[data-act="cancel-scene-time"]');
+      await page.click('button[data-act="edit-scene-time"]');
+      assert.equal(
+        await page.locator('input[data-field="scene-time"]').inputValue(),
+        "2min",
+        "Cancel resets abandoned scene-time draft",
+      );
       await page.click('button[data-act="cancel-scene-time"]');
 
       // 2. Recording tab: completed take-001 has NO Discard button; interrupted take-002 DOES and removes on confirm!

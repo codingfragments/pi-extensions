@@ -212,6 +212,7 @@ export function removeIgnore(
   id: string,
   version?: number,
   now = new Date(),
+  config?: Pick<DemoRecConfig, "length">,
 ): { removed: QaIgnore; summary?: QaSummary } {
   const had = listIgnores(projectDir).find((i) => i.id === id);
   if (!had) throw new Error(`there is no ignore ${id}`);
@@ -226,7 +227,10 @@ export function removeIgnore(
   );
   const v = version ?? had.renderVersion;
   const refreshed = readRender(projectDir, v) && fs.existsSync(qaFile(projectDir, v));
-  return { removed: had, ...(refreshed ? { summary: refreshQa(projectDir, v, now).summary } : {}) };
+  return {
+    removed: had,
+    ...(refreshed ? { summary: refreshQa(projectDir, v, now, config).summary } : {}),
+  };
 }
 
 /** The ignores as text for the Director and the context. */

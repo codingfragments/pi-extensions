@@ -157,7 +157,10 @@ function SceneInspector({
       ${ms ? html`<span class="ds-badge" data-tone=${ms.shortMs ? "warn" : "neutral"} data-scene-time title="the scene's time in the take: what the storyboard asks for, and what the recorder will make of it with its holds">${ms.timeMs !== undefined ? `time ${dur(ms.timeMs)} · ` : ""}~${dur(ms.ms)}${ms.heldMs ? ` (${dur(ms.heldMs)} held)` : ""}${ms.shortMs ? ` · ${dur(ms.shortMs)} short` : ""}</span>` : null}
       ${
         !readOnly && !editingTime
-          ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="edit-scene-time" title="Edit this scene's target time (writes next storyboard version)" onClick=${() => setEditingTime(true)}>Edit time</button>`
+          ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="edit-scene-time" title="Edit this scene's target time (writes next storyboard version)" onClick=${() => {
+              setTimeInput(timeFieldValue(ms?.timeMs));
+              setEditingTime(true);
+            }}>Edit time</button>`
           : null
       }
       ${diffKind ? html`<span class="ds-badge" data-tone="info"><span class="ds-badge-ico" aria-hidden="true">${diffKind === "new" ? "+" : "~"}</span>${diffKind === "new" ? "New" : "Changed"}</span>` : null}
@@ -174,11 +177,15 @@ function SceneInspector({
                 e.preventDefault();
                 saveTime();
               } else if (e.key === "Escape") {
+                setTimeInput(timeFieldValue(ms?.timeMs));
                 setEditingTime(false);
               }
             }} />
             <button class="ds-btn ds-btn--primary ds-btn--sm" type="button" data-act="save-scene-time" disabled=${timeBusy} onClick=${saveTime}>${timeBusy ? "Saving…" : "Save"}</button>
-            <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="cancel-scene-time" disabled=${timeBusy} onClick=${() => setEditingTime(false)}>Cancel</button>
+            <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="cancel-scene-time" disabled=${timeBusy} onClick=${() => {
+              setTimeInput(timeFieldValue(ms?.timeMs));
+              setEditingTime(false);
+            }}>Cancel</button>
           </div>`
         : null
     }

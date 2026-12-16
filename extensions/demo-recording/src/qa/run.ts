@@ -779,15 +779,20 @@ export async function runQa(o: {
     const eta = etaSec !== undefined && etaSec >= 1 ? ` · ~${etaSec}s left` : "";
     emit(2 + 3 * frac, `scanning picture & audio · ${pct} %${eta}`);
   });
+  if (o.signal?.aborted) throw new Error("QA cancelled");
   emit(5.2, "checking file integrity & annotations…");
+  if (o.signal?.aborted) throw new Error("QA cancelled");
   const integrityItems = await checkIntegrity({
     projectDir: o.projectDir,
     rec: o.rec,
     full,
     expectedMs: t.totals.fullMs,
     expectsAudio: t.scenes.some((s) => s.audio.length > 0) || t.full.some((i) => i.type === "card"),
+    ...(o.signal ? { signal: o.signal } : {}),
   });
+  if (o.signal?.aborted) throw new Error("QA cancelled");
   const annItems = checkAnnotations(c);
+  if (o.signal?.aborted) throw new Error("QA cancelled");
   const items = [
     ...valueItems,
     ...footageItems,

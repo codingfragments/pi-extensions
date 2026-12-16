@@ -326,6 +326,8 @@ export function renderRoutes(rt: Runtime): {
           p.dir,
           String(body.ignore ?? ""),
           body.version === undefined ? undefined : Number(body.version),
+          new Date(),
+          rt.getConfig(),
         );
         rt.bus.publish(
           "render.qa",

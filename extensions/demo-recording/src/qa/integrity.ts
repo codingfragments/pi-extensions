@@ -37,6 +37,7 @@ export async function checkIntegrity(o: {
   expectedMs: number;
   /** Does the edit have narration at all? A silent edit is allowed to have silent audio. */
   expectsAudio: boolean;
+  signal?: AbortSignal;
 }): Promise<QaItem[]> {
   const hard = (message: string, extra: Partial<QaItem> = {}): QaItem => ({
     id: "",
@@ -89,18 +90,11 @@ export async function checkIntegrity(o: {
     if (!probe.streams.some((s) => s.codec_type === "audio")) {
       items.push(hard("the video has no audio track, but the edit has narration"));
     } else {
-      const r = await run("ffmpeg", [
-        "-hide_banner",
-        "-nostats",
-        "-i",
-        o.full,
-        "-vn",
-        "-af",
-        "volumedetect",
-        "-f",
-        "null",
-        "-",
-      ]);
+      const r = await run(
+        "ffmpeg",
+        ["-hide_banner", "-nostats", "-i", o.full, "-vn", "-af", "volumedetect", "-f", "null", "-"],
+        o.signal ? { signal: o.signal } : {},
+      );
       const mean = /mean_volume: (-?[\d.]+|-inf) dB/.exec(`${r.stdout}\n${r.stderr}`)?.[1];
       if (mean === "-inf" || (mean !== undefined && Number(mean) < SILENT_DB))
         items.push(

@@ -5,7 +5,7 @@ import { media, mmss, post, useApi, useHashRoute, useRouteVersion } from "./core
 // storyboard (a take of another storyboard can be looked at via History), approve several, put one in
 // the production line, and ask for a new take of that storyboard.
 import { CostHint, confirmCost } from "./cost.js";
-import { errorToast, toast } from "./dialog.js";
+import { confirmAsk, errorToast, toast } from "./dialog.js";
 import { clampSeek, findingStops, keyAction, stopFrom } from "./recording-keys-core.js";
 import { stageOf } from "./stages.js";
 import {
@@ -68,11 +68,14 @@ function InFlightFixBanner({ t }) {
   </section>`;
 }
 
+const canDiscard = (t) =>
+  t.state === "interrupted" || t.state === "failed" || t.state === "cancelled";
+
 /**
  * One take: what happened to it (the run state), where it stands (approved, in the production line: only for a complete take), and whether it is the one shown below.
- * A take that did not complete has no approve buttons (the server refuses it too) and says why instead.
+ * A take that did not complete has no approve buttons (the server refuses it too) and offers Discard instead (R3-16).
  */
-function TakeRow({ t, row, events, shown, onShow, reload }) {
+function TakeRow({ t, row, events, shown, onShow, onDiscard, reload }) {
   const done = finished(t);
   return html`<section id=${`take-${t.version}`} aria-current=${shown ? "true" : undefined} data-selected=${shown ? "true" : undefined} data-run-state=${t.state ?? "complete"} class=${`card take ${t.accepted ? "accepted" : ""} ${t.onLine ? "on-line" : ""} ${shown ? "shown" : ""}`}>
     <div class="row">
@@ -92,17 +95,21 @@ function TakeRow({ t, row, events, shown, onShow, reload }) {
           : html`<span class="muted small-text">${t.state === "recording" ? "its progress is in the Activity drawer" : "it cannot be approved: it did not complete"}</span>`
       }
       <button class="ds-btn ds-btn--ghost" type="button" data-act="review-take" aria-pressed=${shown} onClick=${onShow}>${shown ? "Shown below" : "Show"}</button>
+      ${canDiscard(t) ? html`<button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="discard-take" data-take=${t.id} onClick=${() => onDiscard(t)}>Discard…</button>` : null}
       ${done ? html`<${VersionActions} stage="recording" row=${row} events=${events} eager=${false} compact label=${t.id} onDone=${reload} />` : null}
     </div>
   </section>`;
 }
 
 /** A take that never finished and that nothing records any more (pi was closed, or the browser hung): it says so, and where its traces are. */
-function InterruptedTake({ t }) {
+function InterruptedTake({ t, onDiscard }) {
   return html`<section class="card ds-failed-take" data-interrupted-take=${t.id} aria-label=${`${t.id} was interrupted`}>
     <div class="ds-row-flex"><span class="ds-status" data-tone="warn" aria-hidden="true">!</span><h2>${t.id} was interrupted</h2></div>
     <p>It started${t.startedAt ? ` on ${new Date(t.startedAt).toLocaleString()}` : ""} and never finished: nothing records it any more (pi was closed, or the browser stopped answering). ${t.video ? "Its raw video is on disk, but it was not analyzed." : "No video was kept."} It cannot be approved.</p>
     <p class="ds-small ds-muted">What it left is in <code>takes/${t.id}/</code> (take.json, attempts.jsonl${t.diagnostics?.length ? `, ${t.diagnostics.at(-1)}/README.txt` : ""}). Request a new take below; your notes on this storyboard go with it.</p>
+    <div class="ds-row-flex">
+      <button class="ds-btn ds-btn--danger" type="button" data-act="discard-take-card" data-take=${t.id} onClick=${() => onDiscard(t)}>Discard ${t.id}…</button>
+    </div>
   </section>`;
 }
 
@@ -127,7 +134,7 @@ function ShownLine({ t, takes }) {
  * A take that did not finish: what failed, in words, the diagnosis, and a box for YOUR recommendation on the scene it failed in. Nothing starts by itself: the
  * recommendation is kept as a note for the next take, or sent to the Director now (it then proposes a storyboard fix as a new draft; it does not record).
  */
-function FailedTake({ t, reload }) {
+function FailedTake({ t, onDiscard, reload }) {
   const f = t.failure;
   const [text, setText] = useState(f.draft);
   const [busy, setBusy] = useState(null);
@@ -167,6 +174,8 @@ function FailedTake({ t, reload }) {
       <button class="ds-btn" type="button" data-act="recommend-save" disabled=${!!busy} onClick=${() => go("save")}>Save for the next take</button>
       <button class="ds-btn" type="button" data-act="heal" disabled=${!!busy} onClick=${() => go("heal")}>Heal it: let the Director look</button>
       <button class="ds-btn ds-btn--primary" type="button" data-act="recommend-send" disabled=${!!busy} onClick=${() => go("send")}>Send to the Director now</button><${CostHint} />
+      <span class="ds-grow"></span>
+      <button class="ds-btn ds-btn--danger" type="button" data-act="discard-take-card" data-take=${t.id} disabled=${!!busy} onClick=${() => onDiscard(t)}>Discard ${t.id}…</button>
     </div>
     <p class="ds-small ds-muted">Nothing starts by itself. Saved, it is a note on this scene that “Request a new take” carries${mine ? ` (${mine} open note${mine === 1 ? "" : "s"} now)` : ""}. Sent, the Director proposes a storyboard fix as a new draft: it does not record or approve anything.</p>
   </section>`;
@@ -473,6 +482,36 @@ export function Recording({ events, stages }) {
   // the take the workspace shows: the one in the address (Show puts it there, so the header, the row and the workspace name the same take), else the one in the
   // production line, else the newest
   const show = (t) => go({ screen: "recording", version: t.version }, { replace: true });
+  const discardTake = async (t) => {
+    const project = data.project;
+    const unsent = (t.notes ?? []).filter((n) => !n.sent).length;
+    const noteWarn = unsent
+      ? ` This will also delete ${unsent} saved unsent recommendation/note${unsent === 1 ? "" : "s"} on ${t.id}.`
+      : "";
+    if (
+      !(await confirmAsk({
+        title: `Discard unfinished ${t.id} in ${project}?`,
+        text: `${t.id} (${t.state}, project "${project}") will be removed from disk, including its partial logs and diagnostics.${noteWarn} Completed takes are untouched.`,
+        confirmLabel: "Discard take",
+        danger: true,
+      }))
+    )
+      return;
+    try {
+      const res = await post("/api/take-discard", {
+        take: t.id,
+        project,
+        startedAt: t.startedAt ?? null,
+        confirmLoseNotes: unsent > 0,
+      });
+      const freed = res?.freedBytes ? ` (${(res.freedBytes / 1e6).toFixed(1)} MB freed)` : "";
+      toast(`Discarded ${t.id}${freed}`, { kind: "ok" });
+      if (routeVersion === t.version) go({ screen: "recording" }, { replace: true });
+      reload();
+    } catch (e) {
+      errorToast(e, "discard");
+    }
+  };
   const reviewed =
     data.takes.find((t) => t.version === routeVersion) ??
     data.takes.find((t) => t.onLine) ??
@@ -486,8 +525,8 @@ export function Recording({ events, stages }) {
       data.takes.length
         ? html`${data.takes.map(
             (t) =>
-              html`<${TakeRow} key=${t.id} t=${t} row=${rows.find((r) => r.version === t.version)} events=${events} shown=${t.id === reviewed.id} onShow=${() => show(t)} reload=${reload} />`,
-          )}<${ShownLine} t=${reviewed} takes=${data.takes} /><${InFlightFixBanner} t=${reviewed} />${reviewed.failure ? html`<${FailedTake} key=${reviewed.id} t=${reviewed} reload=${reload} />` : reviewed.state === "interrupted" ? html`<${InterruptedTake} key=${reviewed.id} t=${reviewed} />` : reviewed.state === "recording" ? html`<section class="card muted" data-recording-now>${reviewed.id} is being recorded: its progress is in the Activity drawer, and it shows here when it is done.</section>` : html`<${TakeWorkspace} key=${reviewed.id} t=${reviewed} reload=${reload} />`}`
+              html`<${TakeRow} key=${t.id} t=${t} row=${rows.find((r) => r.version === t.version)} events=${events} shown=${t.id === reviewed.id} onShow=${() => show(t)} onDiscard=${discardTake} reload=${reload} />`,
+          )}<${ShownLine} t=${reviewed} takes=${data.takes} /><${InFlightFixBanner} t=${reviewed} />${reviewed.failure ? html`<${FailedTake} key=${reviewed.id} t=${reviewed} onDiscard=${discardTake} reload=${reload} />` : reviewed.state === "interrupted" ? html`<${InterruptedTake} key=${reviewed.id} t=${reviewed} onDiscard=${discardTake} />` : reviewed.state === "recording" ? html`<section class="card muted" data-recording-now>${reviewed.id} is being recorded: its progress is in the Activity drawer, and it shows here when it is done.</section>` : html`<${TakeWorkspace} key=${reviewed.id} t=${reviewed} reload=${reload} />`}`
         : html`<section class="card muted">${data.storyboard !== null ? `No takes of storyboard v${data.storyboard} yet — request one, the agent records it (its progress is in the Activity drawer).` : "Accept a storyboard first; its takes show up here."}</section>`
     }
     <section class="card review-foot ds-inflow" data-request-take>

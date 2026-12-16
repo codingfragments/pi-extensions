@@ -23,6 +23,7 @@ import {
   readNotes,
   restoreNote,
 } from "../recording/notes.ts";
+import { dirBytes } from "../render/store.ts";
 import { PANEL_PREFIX } from "../roles.ts";
 import { readStoryboard } from "../storyboard/store.ts";
 import { listTakes } from "../tools/take.ts";
@@ -48,6 +49,7 @@ import {
 } from "../workdir/stages.ts";
 import { readState, selectStage, unacceptStage } from "../workdir/state.ts";
 import { checkWorkers, clearTakeRequest, writeTakeRequest } from "../workdir/take-request.ts";
+import { recordHighWater } from "../workdir/versioning.ts";
 import type { GetRoute, PostRoute } from "./server.ts";
 
 export interface StageRouteDeps {
@@ -68,6 +70,8 @@ export interface StageRouteDeps {
  * What happened to a take, in one word: `complete`; `recording` while a recording job runs on it; `interrupted` when it never finished and nothing records it any more
  * (pi was closed or the browser hung: its take.json still says "recording" or "captured"); `failed`; `cancelled`.
  */
+const DISCARDABLE_STATUSES = new Set(["recording", "captured", "failed", "cancelled"]);
+
 export function runState(
   status: string | undefined,
   beingRecorded: boolean,
@@ -76,6 +80,92 @@ export function runState(
   if (status === "failed") return "failed";
   if (status === "cancelled") return "cancelled";
   return beingRecorded ? "recording" : "interrupted";
+}
+
+/**
+ * Permanently remove an unfinished take (`interrupted`, `failed`, or `cancelled`) from disk (Item 35, R3-16).
+ *
+ * Safety invariants (fail-closed):
+ * - Refuses while ANY recording job is active (`recordingActive` or `beingRecorded`).
+ * - Requires a valid `take.json` whose status is explicitly recognized as unfinished (`recording`, `captured`, `failed`, `cancelled`) and whose `take` field (if set) matches `takeId`.
+ * - Refuses completed, accepted, or production-line takes.
+ * - Verifies `expectedStartedAt` when provided so stale dialogs cannot delete a replaced take.
+ * - Refuses deleting unsent saved recommendations/notes unless `confirmLoseNotes: true`.
+ * - Records a monotonic high-water mark so the discarded take ID is never reused.
+ */
+export function discardUnfinishedTake(
+  projectDir: string,
+  takeId: string,
+  opts: {
+    beingRecorded?: boolean;
+    recordingActive?: boolean;
+    expectedStartedAt?: string | null;
+    confirmLoseNotes?: boolean;
+  } = {},
+): {
+  discarded: string;
+  state: "interrupted" | "failed" | "cancelled";
+  freedBytes: number;
+  discardedNotes: number;
+} {
+  if (!/^take-\d{3,}$/.test(takeId)) {
+    throw new Error(`invalid take id "${takeId}"`);
+  }
+  if (opts.recordingActive || opts.beingRecorded) {
+    throw new Error(`cannot discard ${takeId} while a recording is running — stop it first`);
+  }
+  const takesRoot = path.resolve(projectDir, "takes");
+  const takeDir = path.resolve(takesRoot, takeId);
+  if (!takeDir.startsWith(takesRoot + path.sep) || !fs.existsSync(takeDir)) {
+    throw new Error(`${takeId} does not exist`);
+  }
+  const metaFile = path.join(takeDir, "take.json");
+  if (!fs.existsSync(metaFile)) {
+    throw new Error(`${takeId} has no take.json metadata — inspect takes/${takeId}/ manually`);
+  }
+  let meta: { take?: string; status?: string; startedAt?: string };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("not an object");
+    }
+    meta = parsed as { take?: string; status?: string; startedAt?: string };
+  } catch {
+    throw new Error(`${takeId} has damaged take.json metadata — inspect takes/${takeId}/ manually`);
+  }
+  if (meta.take !== undefined && meta.take !== takeId) {
+    throw new Error(`${takeId} metadata mismatch (take.json says "${meta.take}")`);
+  }
+  if (opts.expectedStartedAt !== undefined) {
+    const actualStartedAt = meta.startedAt ?? null;
+    if (actualStartedAt !== opts.expectedStartedAt) {
+      throw new Error(`${takeId} changed since confirmation — refresh and try again`);
+    }
+  }
+  const version = Number(takeId.slice(5));
+  const pState = readState(projectDir);
+  if (pState?.accepted.recording?.[String(version)] || pState?.line.recording === version) {
+    throw new Error(`${takeId} is approved or in the production line and cannot be discarded`);
+  }
+  if (meta.status === "ok" || meta.status === undefined) {
+    throw new Error(`${takeId} is complete — only unfinished takes can be discarded`);
+  }
+  if (!DISCARDABLE_STATUSES.has(meta.status)) {
+    throw new Error(
+      `${takeId} has unrecognized status "${meta.status}" — inspect takes/${takeId}/ manually`,
+    );
+  }
+  const state = runState(meta.status, false) as "interrupted" | "failed" | "cancelled";
+  const openNotes = readNotes(projectDir, takeId).filter((n) => !n.sent).length;
+  if (openNotes > 0 && opts.confirmLoseNotes !== true) {
+    throw new Error(
+      `${takeId} has ${openNotes} unsent recommendation/note(s) — confirm losing them to discard`,
+    );
+  }
+  const freedBytes = dirBytes(takeDir);
+  recordHighWater(takesRoot, version);
+  fs.rmSync(takeDir, { recursive: true, force: true });
+  return { discarded: takeId, state, freedBytes, discardedNotes: openNotes };
 }
 
 /** Project-relative path for media URLs (`/media/project/<rel>`). */
@@ -568,6 +658,50 @@ export function stageRoutes(deps: StageRouteDeps): {
         const note = restoreNote(p.dir, take, body.note as never);
         deps.publish("take.noted", { take, message: `note restored on ${take}` }, p.slug);
         return { note };
+      },
+      /** Discard an unfinished take (interrupted / failed / cancelled) and free its disk space (Item 35, R3-16). */
+      "take-discard": (body) => {
+        const p = requireProject();
+        if (typeof body.project !== "string" || !body.project.trim()) {
+          throw new Error('"project" confirmation slug is required');
+        }
+        if (body.project.trim() !== p.slug) {
+          throw new Error(
+            `active project changed from "${body.project}" to "${p.slug}" — refresh and confirm again`,
+          );
+        }
+        if (!Object.prototype.hasOwnProperty.call(body, "startedAt")) {
+          throw new Error('"startedAt" confirmation identity is required (ISO string or null)');
+        }
+        if (body.startedAt !== null && typeof body.startedAt !== "string") {
+          throw new Error('"startedAt" must be a string or null');
+        }
+        const take = typeof body.take === "string" ? body.take.trim() : "";
+        if (!take) throw new Error('"take" is required');
+        const running = deps.recording?.() ?? false;
+        const out = discardUnfinishedTake(p.dir, take, {
+          recordingActive: running,
+          expectedStartedAt: body.startedAt,
+          confirmLoseNotes: body.confirmLoseNotes === true,
+        });
+        recordInput(p.dir, {
+          stage: "recording",
+          source: "panel",
+          kind: "review",
+          text: `discarded unfinished ${out.discarded} (${out.state}, ${(out.freedBytes / 1e6).toFixed(1)} MB freed${out.discardedNotes ? `, ${out.discardedNotes} unsent note(s) dropped` : ""})`,
+        });
+        deps.publish(
+          "take.discarded",
+          {
+            take: out.discarded,
+            state: out.state,
+            freedBytes: out.freedBytes,
+            by: "panel",
+            message: `discarded unfinished ${out.discarded} (${out.state})`,
+          },
+          p.slug,
+        );
+        return out;
       },
       /** Ask the agent for a new take of a storyboard (default: the working line's). Recording needs the improvise model, so it is an agent job. */
       rerecord: (body) => {

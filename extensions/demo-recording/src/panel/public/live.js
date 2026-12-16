@@ -104,6 +104,22 @@ function recordingRow(events) {
       at: ev.seq,
     };
   }
+  if (p.phase === "encoding") {
+    const ep = p.encode;
+    const frac =
+      ep && Number.isFinite(ep.fraction) ? Math.min(0.99, Math.max(0, ep.fraction)) : null;
+    const pct = frac !== null ? ` · ${Math.round(frac * 100)} %` : "";
+    const eta =
+      ep?.etaSec !== undefined && ep.etaSec >= 1 ? ` · ~${Math.round(ep.etaSec)}s left` : "";
+    return {
+      key: "take",
+      title: "Encoding take",
+      state: "running",
+      fraction: frac,
+      detail: `encoding raw.mp4${pct}${eta} · ${mmss(p.elapsedMs)} elapsed`,
+      at: ev.seq,
+    };
+  }
   const parallel = p.workers && p.workers.max > 1;
   const segments = p.scenes.map((s, i) => ({
     key: s.id,
@@ -164,24 +180,33 @@ function jobRow(events, key, title, progressType, finishedType) {
 function renderRow(events) {
   const ev = last(events, ["render.progress", "render.finished", "render.qa"]);
   if (!ev) return null;
-  if (ev.type === "render.qa")
+  if (ev.type === "render.qa") {
+    const jobBad =
+      ev.data?.status === "error" ||
+      ev.data?.status === "failed" ||
+      ev.data?.status === "cancelled" ||
+      ev.data?.qa?.status === "error";
     return {
       key: "render",
       title: "Quality check",
-      state: ev.data.status === "error" ? "failed" : "done",
+      state: jobBad ? "failed" : "done",
       fraction: 1,
       detail: ev.data.message,
       at: ev.seq,
     };
-  if (ev.type === "render.progress" && ev.data.label === "QA")
+  }
+  if (ev.type === "render.progress" && String(ev.data?.label ?? "").startsWith("QA")) {
+    const d = ev.data ?? {};
+    const frac = d.total > 0 ? Math.min(0.99, Math.max(0, (d.done ?? 0) / d.total)) : null;
     return {
       key: "render",
       title: "Quality check",
       state: "running",
-      fraction: null, // how long it takes is not known, and it is not a render
-      detail: ev.data.message,
+      fraction: frac,
+      detail: d.message ?? d.label,
       at: ev.seq,
     };
+  }
   return jobRow(events, "render", "Render", "render.progress", "render.finished");
 }
 

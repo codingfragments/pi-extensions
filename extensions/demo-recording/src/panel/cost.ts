@@ -79,6 +79,8 @@ export const ROUTE_COST: Record<string, CostClass[]> = {
   "feedback-update": ["none"],
   "finding-mark": ["none"],
   "take-note-add": ["none"],
+  "storyboard-scene-time": ["none"],
+  "take-discard": ["none"],
   "take-heal": ["turn"],
   "take-recommend-save": ["none"],
   "take-recommend-send": ["turn"],

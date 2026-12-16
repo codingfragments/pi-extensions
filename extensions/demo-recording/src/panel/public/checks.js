@@ -33,6 +33,7 @@ export function kindLabel(f) {
       values: "narrated-value warnings",
       drift: "narration-timing warnings",
       footage: "toast and console-error warnings",
+      length: "length-budget warnings",
     }[f.check] ?? `${f.check} findings`
   );
 }
@@ -43,7 +44,12 @@ function ScopePick({ item, choice }) {
     choice.scope = v;
     setScope(v);
   };
-  const again = item.check === "footage" ? "the take changes" : "the scene's narration changes";
+  const again =
+    item.check === "footage"
+      ? "the take changes"
+      : item.check === "length"
+        ? "the brief's target length changes"
+        : "the scene's narration changes";
   const opts = [
     ["finding", "Only this finding", `it comes back if ${again}`],
     ...(item.scene ? [["scene", `${kindLabel(item)} in ${item.scene}`, `until ${again}`]] : []),

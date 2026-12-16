@@ -26,8 +26,11 @@ export interface FindingsView {
   ranAt?: string;
   findings: Finding[];
   summary?: QaSummary;
-  /** N of M anchors measured (render only). */
-  coverage?: { anchors: { measured: number; total: number } };
+  /** N of M anchors measured and whether length budget was evaluated (render only). */
+  coverage?: {
+    anchors?: { measured: number; total: number };
+    length?: { evaluated: boolean; verdict?: "short" | "fits" | "long" };
+  };
   /** Whisper ran (render only): without it sync is not checked. */
   whisper?: boolean;
   /** What you decided to leave alone in this project (active first), with why and since when. */

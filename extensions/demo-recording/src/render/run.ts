@@ -480,12 +480,15 @@ export async function runRender(o: {
     saveRecord(o.projectDir, rec);
     // QA every final (D69): same job, right after the render.
     if (plan.kind === "final" && !o.request.skipQa) {
-      o.onProgress?.({ done: plan.brands.length, total: plan.brands.length, label: "QA" });
+      o.onProgress?.({ done: 0, total: 6, label: "QA" });
       const qa = await runQaSafe({
         projectDir: o.projectDir,
         config: o.config,
         rec,
         ...(o.signal ? { signal: o.signal } : {}),
+        onProgress: (qp) => {
+          o.onProgress?.({ done: qp.done, total: qp.total, label: `QA · ${qp.label}` });
+        },
       });
       const merged = await withRenderLock(o.projectDir, rec.version, () =>
         updateRenderRecord(o.projectDir, rec.version, (latest) => {

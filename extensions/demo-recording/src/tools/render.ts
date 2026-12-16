@@ -112,7 +112,24 @@ export function startQa(rt: Runtime, version: number, by: RenderRecord["by"]): J
         },
         p.slug,
       );
-      const qa = await runQaSafe({ projectDir: p.dir, config: cfg, rec, signal });
+      const qa = await runQaSafe({
+        projectDir: p.dir,
+        config: cfg,
+        rec,
+        signal,
+        onProgress: (qp) => {
+          rt.bus.publish(
+            "render.progress",
+            {
+              done: qp.done,
+              total: qp.total,
+              label: `QA · ${qp.label}`,
+              message: `🔎 Checking render v${version} (${Math.round((qp.done / qp.total) * 100)}%): ${qp.label}`,
+            },
+            p.slug,
+          );
+        },
+      });
       return await withRenderLock(p.dir, version, () =>
         updateRenderRecord(p.dir, version, (latest) => {
           latest.qa = qa;

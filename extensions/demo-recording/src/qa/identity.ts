@@ -9,9 +9,14 @@
  */
 
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { readVoText } from "../annotations/design.ts";
+import { projectBudget } from "../budget/project.ts";
+import type { DemoRecConfig } from "../config.ts";
 import type { RenderRecord } from "../render/store.ts";
 import { parseVo } from "../vo/script.ts";
+import { effectiveFacts } from "../workdir/brief.ts";
 import type { FindingIdentity, QaCheck, QaItem } from "./types.ts";
 
 /** How far a finding without an anchor may move inside its scene and still be the same finding (ms). */
@@ -74,6 +79,8 @@ export function sameFinding(
       return x.relMs === undefined || y.relMs === undefined
         ? true
         : Math.abs(x.relMs - y.relMs) <= SAME_SPOT_MS;
+    case "length":
+      return !!x.kind && x.kind === y.kind;
     default:
       return false;
   }
@@ -102,8 +109,22 @@ export function contentKey(
   rec: Pick<RenderRecord, "voVersion" | "take">,
   check: QaCheck,
   scene: string | undefined,
+  config?: Pick<DemoRecConfig, "length">,
 ): string {
   if (check === "footage") return `take:${rec.take}`;
+  if (check === "length") {
+    const budget = config
+      ? projectBudget(projectDir, config)
+      : (() => {
+          const briefPath = path.join(projectDir, "brief.md");
+          const briefText = fs.existsSync(briefPath) ? fs.readFileSync(briefPath, "utf8") : "";
+          return effectiveFacts(briefText).budget;
+        })();
+    const sig = budget
+      ? `${budget.targetSec}|${budget.floorSec}|${budget.ceilingSec}|${budget.conflict ?? ""}`
+      : "none";
+    return `length:${hash(sig)}`;
+  }
   const h = scene ? sceneNarrationHash(projectDir, rec.voVersion, scene) : undefined;
   return `narration:${scene ?? "-"}:${h ?? "-"}`;
 }

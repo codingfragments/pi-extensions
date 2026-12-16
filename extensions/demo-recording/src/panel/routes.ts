@@ -7,18 +7,27 @@
 import fs from "node:fs";
 import path from "node:path";
 import { readAnnotations } from "../annotations/file.ts";
-import { plannedFor, timingInputs } from "../budget/project.ts";
+import { plannedFor, savePlannedFor, timingInputs } from "../budget/project.ts";
 import type { EventBus } from "../bus.ts";
 import { type ConfidenceSummary, formatConfidence } from "../confidence/level.ts";
-import { storyboardConfidence } from "../confidence/storyboard.ts";
+import {
+  readStoryboardChecks,
+  storyboardConfidence,
+  writeStoryboardChecks,
+} from "../confidence/storyboard.ts";
 import { normText, voBase, voConfidence } from "../confidence/vo.ts";
 import type { DemoRecConfig } from "../config.ts";
 import { reportFor, reportVersions } from "../discovery/report.ts";
 import { qaBlocker } from "../qa/run.ts";
 import { readRender } from "../render/store.ts";
 import { diffStoryboards } from "../storyboard/diff.ts";
-import { readBugfixMeta, readStoryboard, storyboardVersions } from "../storyboard/store.ts";
-import { storyboardTiming } from "../storyboard/timing.ts";
+import {
+  readBugfixMeta,
+  readStoryboard,
+  storyboardVersions,
+  updateSceneTime,
+} from "../storyboard/store.ts";
+import { holdShare, storyboardTiming } from "../storyboard/timing.ts";
 import { listTakes } from "../tools/take.ts";
 import { capText } from "../util/events.ts";
 import { wordDiff } from "../util/worddiff.ts";
@@ -498,6 +507,59 @@ export function panelRoutes(deps: RouteDeps): {
           p.slug,
         );
         return { version: stored.version };
+      },
+      /** Edit a single scene's `time:` inline on the Storyboard tab, writing the next immutable version (Item 35, R3-25). */
+      "storyboard-scene-time": (body) => {
+        const p = requireProject(deps);
+        const version = intField(body, "version");
+        const scene = typeof body.scene === "string" ? body.scene.trim() : "";
+        if (!scene) throw new Error('"scene" is required');
+        if (!Object.prototype.hasOwnProperty.call(body, "time")) {
+          throw new Error('"time" is required (duration string or null to clear)');
+        }
+        if (body.time !== null && typeof body.time !== "string") {
+          throw new Error('"time" must be a duration string (e.g. "45s", "1:15") or null to clear');
+        }
+        const stored = updateSceneTime(p.dir, version, scene, body.time);
+        // Preserve timing projection metadata (`vN.length.json`) and discovery target checks (`vN.checks.json`)!
+        const cfgNow = deps.config?.();
+        if (cfgNow) {
+          const inputs = timingInputs(p.dir, cfgNow);
+          const timing = storyboardTiming(stored.storyboard, inputs);
+          if (inputs.budget) {
+            savePlannedFor(p.dir, stored.version, inputs.budget, {
+              finalMs: timing.final.ms,
+              verdict: timing.verdict,
+              ...(timing.words ? { words: timing.words } : {}),
+              holdShare: holdShare(timing),
+            });
+          }
+        }
+        const prevChecks = readStoryboardChecks(p.dir, version);
+        if (prevChecks) writeStoryboardChecks(p.dir, stored.version, prevChecks);
+
+        const updated = stored.storyboard.scenes.find((s) => s.id === scene);
+        recordInput(p.dir, {
+          stage: "storyboard",
+          version: stored.version,
+          source: "panel",
+          kind: "review",
+          text: `edited ${scene} time to ${updated?.time ? `${+(updated.time / 1000).toFixed(3)}s` : "auto"} (v${version} → v${stored.version})`,
+          refs: [`storyboard/v${stored.version}.yaml`],
+        });
+        deps.bus.publish(
+          "storyboard.written",
+          {
+            version: stored.version,
+            by: "user",
+            from: version,
+            scene,
+            timeMs: updated?.time ?? null,
+            message: `storyboard v${stored.version} (edited ${scene} time in the panel)`,
+          },
+          p.slug,
+        );
+        return { version: stored.version, scene, timeMs: updated?.time ?? null };
       },
       /** Accept a version (D44): several per stage; chain-checked; resets nothing. */
       approve: (body) => {

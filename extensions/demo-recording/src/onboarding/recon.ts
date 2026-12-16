@@ -78,12 +78,78 @@ export interface ReconReport {
 
 export const reconPath = (projectDir: string) => path.join(projectDir, "onboarding", "recon.json");
 
+const isStrArray = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.every((x) => typeof x === "string");
+const isFinNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const isOptStr = (v: unknown): boolean => v === undefined || typeof v === "string";
+
+const VALID_RECON_MODES = new Set(["full", "sources-only"]);
+const VALID_ACCESS_STATES = new Set(["ok", "login-required", "unreachable", "skipped"]);
+const VALID_NEXT_ACTIONS = new Set(["grill", "login-or-sources-only"]);
+
 export function readRecon(projectDir: string): ReconReport | undefined {
   const file = reconPath(projectDir);
   if (!fs.existsSync(file)) return undefined;
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as ReconReport;
-    return parsed?.schema === 1 ? parsed : undefined;
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.schema !== 1) {
+      return undefined;
+    }
+    const access = parsed.access as Record<string, unknown> | undefined;
+    const sources = parsed.sources as Record<string, unknown> | undefined;
+    const crawl = parsed.crawl as Record<string, unknown> | undefined;
+    const recs = parsed.recommendations as Record<string, unknown> | undefined;
+    if (
+      typeof parsed.project !== "string" ||
+      typeof parsed.appName !== "string" ||
+      typeof parsed.baseUrl !== "string" ||
+      typeof parsed.mode !== "string" ||
+      !VALID_RECON_MODES.has(parsed.mode) ||
+      typeof parsed.webSearchAllowed !== "boolean" ||
+      typeof parsed.startedAt !== "string" ||
+      typeof parsed.finishedAt !== "string" ||
+      !isFinNum(parsed.elapsedMs) ||
+      !isFinNum(parsed.maxMs) ||
+      typeof parsed.timedOut !== "boolean" ||
+      !access ||
+      typeof access.state !== "string" ||
+      !VALID_ACCESS_STATES.has(access.state) ||
+      typeof access.url !== "string" ||
+      typeof access.reason !== "string" ||
+      typeof access.hasSavedLogin !== "boolean" ||
+      !sources ||
+      typeof sources.briefPresent !== "boolean" ||
+      typeof sources.briefHasTodos !== "boolean" ||
+      !isOptStr(sources.briefDepth) ||
+      !isOptStr(sources.briefLength) ||
+      !isStrArray(sources.files) ||
+      !isStrArray(sources.urls) ||
+      !isStrArray(sources.inputSources) ||
+      !isFinNum(sources.findingsCount) ||
+      !crawl ||
+      typeof crawl.ran !== "boolean" ||
+      !isFinNum(crawl.pagesVisited) ||
+      !isFinNum(crawl.skippedUnsafeLinks) ||
+      typeof crawl.cappedByDeadline !== "boolean" ||
+      !Array.isArray(crawl.pages) ||
+      !crawl.pages.every(
+        (pg) =>
+          pg &&
+          typeof pg === "object" &&
+          typeof (pg as Record<string, unknown>).path === "string" &&
+          typeof (pg as Record<string, unknown>).title === "string" &&
+          isStrArray((pg as Record<string, unknown>).headings) &&
+          isFinNum((pg as Record<string, unknown>).navLinks),
+      ) ||
+      !recs ||
+      !isStrArray(recs.suggestedFocusAreas) ||
+      !isStrArray(recs.warnings) ||
+      typeof recs.nextAction !== "string" ||
+      !VALID_NEXT_ACTIONS.has(recs.nextAction)
+    ) {
+      return undefined;
+    }
+    return parsed as unknown as ReconReport;
   } catch {
     return undefined;
   }

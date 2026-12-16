@@ -1,19 +1,19 @@
-import { html, useEffect, useState } from "/vendor/preact-htm.module.js";
-import { media, post, useApi, useHashRoute } from "./core.js";
+import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
+import { Modal, media, post, useApi, useHashRoute } from "./core.js";
 import { CostHint } from "./cost.js";
 // demo-recording panel — Project tab (S5 part 5a, D48): the first step.
 // Facts (brief fields as a form, saved as a new brief version after a diff),
 // Findings (auto / use / ignore, with evidence) and Memory (brief history,
 // input log with mark outdated / restore, sources, working line).
 // Tool configuration — also project-scope overrides — lives in ⚙ Config.
-import { askText, confirmAsk, errorToast } from "./dialog.js";
+import { askText, confirmAsk, errorToast, toast } from "./dialog.js";
 import { KIND_ICON } from "./discovery-core.js";
 import { Discovery } from "./discovery.js";
 import { LoginCard } from "./login.js";
 import { VoiceInput } from "./voices.js";
 
 const PROJECT_EVENTS =
-  /^(brief|input|finding|project|stage|line|storyboard|take|vo|edit|discovery)\./;
+  /^(brief|input|finding|project|stage|line|storyboard|take|vo|edit|discovery|onboarding|autopilot)\./;
 
 // ---- facts editor building blocks ----
 
@@ -483,10 +483,277 @@ function Memory({ events, part }) {
 const GROUPS = [
   ["brief", "Brief"],
   ["discovery", "Discovery"],
+  ["autopilot", "Onboard & Autopilot"],
   ["sources", "Sources & context"],
   ["findings", "Findings"],
   ["history", "Project history"],
 ];
+
+/**
+ * State-owning form for Guided Onboarding & Autopilot, keyed strictly on `data.project` so a project switch
+ * NEVER renders Project B with Project A's notes or confirmation modal even for a single frame.
+ */
+function AutopilotForm({ data, reload, onModalProject }) {
+  const [maxMin, setMaxMin] = useState(null);
+  const [sourcesOnly, setSourcesOnly] = useState(false);
+  const [notes, setNotes] = useState("");
+  const [onboardBusy, setOnboardBusy] = useState(false);
+  const [modalSnap, setModalSnap] = useState(null); // { project, wallMin, ttsCap, heals, qaFixes } | null
+  const [apBusy, setApBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const lease = data.lease ?? null;
+  const expiresMs = lease?.status === "active" ? Date.parse(lease.expiresAt) : 0;
+  const remainingMs =
+    lease?.status === "active" && Number.isFinite(expiresMs)
+      ? Math.max(0, expiresMs - Math.max(nowMs, Date.now() - 5000))
+      : 0;
+  const active = lease?.status === "active" && remainingMs > 0;
+
+  useEffect(() => {
+    onModalProject?.(data.project, Boolean(modalSnap));
+  }, [data.project, Boolean(modalSnap)]);
+
+  // Close open confirmation modal if an active lease appears (e.g. granted from CLI or another tab)
+  useEffect(() => {
+    if (active && modalSnap) setModalSnap(null);
+  }, [active]);
+
+  // Live expiry countdown & periodic reconciliation while active (refresh clock immediately on lease arrival!)
+  useEffect(() => {
+    if (lease?.status !== "active") return undefined;
+    setNowMs(Date.now());
+    let ticks = 0;
+    const id = setInterval(() => {
+      const t = Date.now();
+      setNowMs(t);
+      ticks += 1;
+      if (t >= expiresMs || ticks % 3 === 0) reload();
+    }, 5000);
+    return () => clearInterval(id);
+  }, [lease?.id, lease?.status, expiresMs, data.project]);
+
+  const def = data.defaults;
+  const recon = data.recon;
+  const effMaxMin = maxMin ?? def.reconMaxMin;
+  // Always keep both configured default AND open modal's snapshotted wallMin in the select options!
+  const wallOptions = [
+    ...new Set([15, 30, 45, 60, def.defaultWallMin, ...(modalSnap ? [modalSnap.wallMin] : [])]),
+  ]
+    .filter((m) => Number.isInteger(m) && m >= 5 && m <= 120)
+    .sort((a, b) => a - b);
+
+  const openModal = () => {
+    if (active) return;
+    setModalSnap({
+      project: data.project,
+      wallMin: def.defaultWallMin,
+      ttsCap: def.maxTtsChars,
+      heals: def.maxAutoHeals,
+      qaFixes: def.maxQaFixPasses,
+    });
+  };
+
+  const startOnboard = async () => {
+    const snapProject = data.project;
+    setOnboardBusy(true);
+    try {
+      await post("/api/onboard-start", {
+        project: snapProject,
+        maxMin: Number(effMaxMin),
+        sourcesOnly,
+        notes,
+      });
+      toast(`Detailed onboarding started (max ${effMaxMin} min recon)`, { kind: "ok" });
+      setNotes("");
+      reload();
+    } catch (e) {
+      errorToast(e, "onboarding");
+    } finally {
+      setOnboardBusy(false);
+    }
+  };
+
+  const grantAutopilot = async () => {
+    if (!modalSnap || modalSnap.project !== data.project) {
+      setModalSnap(null);
+      return;
+    }
+    setApBusy(true);
+    try {
+      await post("/api/autopilot-start", {
+        project: modalSnap.project,
+        maxWallMin: Number(modalSnap.wallMin),
+        maxTtsChars: Number(modalSnap.ttsCap),
+        maxAutoHeals: Number(modalSnap.heals),
+        maxQaFixPasses: Number(modalSnap.qaFixes),
+      });
+      setModalSnap(null);
+      toast(`Autopilot granted (${modalSnap.wallMin} min cap)`, { kind: "ok" });
+      reload();
+    } catch (e) {
+      errorToast(e, "autopilot");
+    } finally {
+      setApBusy(false);
+    }
+  };
+
+  const stopAutopilot = async () => {
+    if (!lease?.id) return;
+    setApBusy(true);
+    try {
+      const res = await post("/api/autopilot-stop", { project: data.project, leaseId: lease.id });
+      if (res?.stopped) {
+        toast("Autopilot stopped", { kind: "info" });
+      } else if (res?.lease?.status === "active") {
+        toast(
+          `Displayed lease changed — active lease ${res.lease.id} is still running (refreshed).`,
+          { kind: "error" },
+        );
+      } else {
+        toast("Autopilot lease was already inactive.", { kind: "info" });
+      }
+      reload();
+    } catch (e) {
+      errorToast(e, "autopilot");
+    } finally {
+      setApBusy(false);
+    }
+  };
+
+  return html`<div class="ds-stack" data-autopilot-panel data-project=${data.project}>
+    <section class="card ds-stack" aria-label="Detailed onboarding">
+      <div class="ds-row-flex">
+        <h3>Detailed onboarding</h3>
+        <span class="ds-badge" data-tone="info">standalone or before Autopilot</span>
+      </div>
+      <p class="ds-small ds-muted">Runs a strictly time-bounded read-only recon pass (access/login check, attached context${def.webSearch ? ", optional public web research" : ""}, fast nav crawl), then grills you on focus areas, audience, tone/voice, length & settings.</p>
+      <div class="ds-row-flex">
+        <label class="ds-small">Recon cap (min)
+          <input class="ds-input ds-input--sm" type="number" min="1" max="15" data-field="recon-min" value=${effMaxMin} onInput=${(e) => setMaxMin(Number(e.target.value))} />
+        </label>
+        <label class="ds-check ds-small">
+          <input type="checkbox" data-field="recon-sources-only" checked=${sourcesOnly} onChange=${(e) => setSourcesOnly(e.target.checked)} />
+          ${def.webSearch ? "Sources & web only (skip app crawl)" : "Sources only (skip app crawl; web search disabled)"}
+        </label>
+      </div>
+      <textarea class="ds-textarea ds-textarea--compact" rows="2" maxlength="1000" data-field="onboard-notes" placeholder="Optional kickoff notes (audience, focus areas, angles to try)…" value=${notes} onInput=${(e) => setNotes(e.target.value)}></textarea>
+      <div class="ds-row-flex">
+        <button class="ds-btn ds-btn--primary" type="button" data-act="start-onboard" disabled=${onboardBusy} onClick=${startOnboard}>${onboardBusy ? "Starting onboarding…" : "Run guided onboarding"}</button>
+        <${CostHint} />
+      </div>
+      ${
+        recon?.access && recon?.crawl
+          ? html`<div class="ds-notice ds-stack" data-tone=${recon.access.state === "ok" || recon.mode === "sources-only" ? "info" : "warn"} data-recon-summary>
+              <div class="ds-row-flex">
+                <strong>Last recon</strong>
+                <span class="ds-badge" data-tone=${recon.access.state === "ok" ? "ok" : recon.access.state === "skipped" ? "neutral" : "warn"}>${recon.access.state}</span>
+                <span class="ds-small ds-muted">${recon.crawl.pagesVisited} page(s) · ${(recon.elapsedMs / 1000).toFixed(1)}s${recon.timedOut ? " (capped)" : ""}</span>
+              </div>
+              ${recon.recommendations?.suggestedFocusAreas?.length ? html`<p class="ds-small">Candidate focus areas: ${recon.recommendations.suggestedFocusAreas.join(" · ")}</p>` : null}
+            </div>`
+          : null
+      }
+    </section>
+
+    <section class="card ds-stack" aria-label="Autopilot first cut">
+      <div class="ds-row-flex">
+        <h3>Autopilot (“One Clean Run”)</h3>
+        <span class="ds-badge" data-tone=${active ? "accent" : lease?.status === "completed" ? "ok" : lease?.status === "blocked" ? "err" : "neutral"} data-lease-status=${active ? "active" : (lease?.status ?? "off")}>${active ? `Active · ${Math.ceil(remainingMs / 60000)}m left` : (lease?.status ?? "off")}</span>
+      </div>
+      <p class="ds-small ds-muted">Grants a time-bounded, spend-capped run lease that auto-approves intermediate stages (tagged <strong>Autopilot draft</strong>) and repairs recoverable recording/QA issues up to your caps. Final render always waits for your review, and login expiry, destructive actions, or leaking redactions stop immediately.</p>
+      ${
+        lease
+          ? html`<p class="ds-small ds-muted" data-lease-counters>Lease <code>${lease.id}</code> · ${lease.counters.autoApprovals} auto-approval(s) · ${lease.counters.takesStarted} take(s) · ${lease.counters.autoHeals}/${lease.maxAutoHeals} heals · ${lease.counters.qaFixPasses}/${lease.maxQaFixPasses} QA fix(es) · TTS ${lease.counters.ttsCharsSpent.toLocaleString()}/${lease.maxTtsChars.toLocaleString()} chars${lease.stopReason ? ` · ${lease.stopReason}` : ""}</p>`
+          : null
+      }
+      <div class="ds-row-flex">
+        ${
+          active
+            ? html`<button class="ds-btn ds-btn--danger" type="button" data-act="stop-autopilot" disabled=${apBusy} onClick=${stopAutopilot}>Stop Autopilot</button>`
+            : html`<button class="ds-btn ds-btn--primary" type="button" data-act="open-autopilot-modal" disabled=${apBusy} onClick=${openModal}>Start Autopilot first cut…</button>`
+        }
+      </div>
+    </section>
+
+    ${
+      modalSnap && modalSnap.project === data.project && !active
+        ? html`<${Modal} title="Grant Autopilot run lease" onClose=${() => setModalSnap(null)}>
+            <div class="ds-stack" data-autopilot-modal>
+              <p class="ds-small">You are granting an explicit, time-bounded Autopilot lease for <strong>${modalSnap.project}</strong>. Intermediate stages (storyboard, recording, voice-over, annotations) auto-advance as <strong>Autopilot draft</strong>. Final render remains unapproved for your review.</p>
+              <label class="ds-field"><span class="ds-label">Overall wall-time limit</span>
+                <select class="ds-select" data-field="ap-wall-min" value=${String(modalSnap.wallMin)} onChange=${(e) => setModalSnap((s) => (s ? { ...s, wallMin: Number(e.target.value) } : s))}>
+                  ${wallOptions.map((m) => html`<option key=${m} value=${String(m)}>${m} minutes</option>`)}
+                </select>
+              </label>
+              <div class="ds-row-flex">
+                <label class="ds-field"><span class="ds-label">Max TTS chars</span>
+                  <input class="ds-input ds-input--sm" type="number" min="0" max="200000" data-field="ap-tts-cap" value=${modalSnap.ttsCap} onInput=${(e) => setModalSnap((s) => (s ? { ...s, ttsCap: Number(e.target.value) } : s))} />
+                </label>
+                <label class="ds-field"><span class="ds-label">Max auto-heals</span>
+                  <input class="ds-input ds-input--sm" type="number" min="0" max="5" data-field="ap-heals" value=${modalSnap.heals} onInput=${(e) => setModalSnap((s) => (s ? { ...s, heals: Number(e.target.value) } : s))} />
+                </label>
+                <label class="ds-field"><span class="ds-label">Max QA fix passes</span>
+                  <input class="ds-input ds-input--sm" type="number" min="0" max="5" data-field="ap-qa-fixes" value=${modalSnap.qaFixes} onInput=${(e) => setModalSnap((s) => (s ? { ...s, qaFixes: Number(e.target.value) } : s))} />
+                </label>
+              </div>
+              <p class="ds-small ds-muted">TTS char cap covers voice synthesis only (Director model tokens are separate). Always stops immediately on: expired login, destructive/cross-origin safety block, broken video/audio or leaking privacy redaction, or cap/time exhaustion.</p>
+              <div class="ds-row-flex">
+                <${CostHint} />
+                <span class="ds-grow"></span>
+                <button class="ds-btn" type="button" onClick=${() => setModalSnap(null)}>Cancel</button>
+                <button class="ds-btn ds-btn--primary" type="button" data-act="confirm-autopilot" disabled=${apBusy} onClick=${grantAutopilot}>${apBusy ? "Granting…" : "Grant lease & start run"}</button>
+              </div>
+            </div>
+          </${Modal}>`
+        : null
+    }
+  </div>`;
+}
+
+/**
+ * Surviving outer wrapper for Onboard & Autopilot: suppresses the form during parent/child project
+ * identity skew and toasts an explicit notice whenever an open confirmation modal is invalidated by a project switch.
+ */
+function AutopilotPanel({ events, expectedProject }) {
+  const { data, error, reload } = useApi(
+    "/api/autopilot",
+    events,
+    /^(onboarding|autopilot|project|config|tts)\./,
+  );
+  const openModalProject = useRef(null);
+  const curProject = data?.project ?? null;
+
+  const effectiveProject = expectedProject ?? curProject;
+
+  useEffect(() => {
+    if (
+      openModalProject.current &&
+      effectiveProject &&
+      openModalProject.current !== effectiveProject
+    ) {
+      toast(
+        `Active project changed from ${openModalProject.current} to ${effectiveProject} — Autopilot confirmation closed.`,
+        { kind: "error" },
+      );
+      openModalProject.current = null;
+    }
+  }, [effectiveProject]);
+
+  if (error) return html`<section class="card error">${error}</section>`;
+  if (!data) return html`<section class="card muted">loading…</section>`;
+  if (!data.project) return html`<section class="card muted">No active project.</section>`;
+  if (expectedProject && data.project !== expectedProject) {
+    return html`<section class="card muted">switching project…</section>`;
+  }
+  return html`<${AutopilotForm} key=${data.project} data=${data} reload=${reload} onModalProject=${(
+    projSlug,
+    isOpen,
+  ) => {
+    if (isOpen) openModalProject.current = projSlug;
+    else if (openModalProject.current === projSlug) openModalProject.current = null;
+  }} />`;
+}
 const FIELD_OF = {
   persona: "persona",
   goal: "goal",
@@ -585,6 +852,7 @@ export function Project({ events }) {
     )}</div>
     ${group === "brief" ? html`<${Facts} events=${events} focus=${field} />` : null}
     ${group === "discovery" ? html`<${Discovery} events=${events} />` : null}
+    ${group === "autopilot" ? html`<${AutopilotPanel} events=${events} expectedProject=${data?.project ?? null} />` : null}
     ${group === "sources" ? html`<${Memory} events=${events} part="sources" />` : null}
     ${group === "findings" ? html`<${Findings} events=${events} />` : null}
     ${group === "history" ? html`<${Memory} events=${events} part="history" />` : null}

@@ -24,7 +24,7 @@ import { PendingFixes } from "./fixes.js";
 import { formatRoute } from "./route.js";
 
 export const HISTORY_EVENTS =
-  /^(storyboard|vo|take|recording|tts|edit|review|project|input|annotations|render|stage|line)\./;
+  /^(storyboard|vo|take|recording|tts|edit|review|project|input|annotations|render|stage|line|autopilot)\./;
 
 /** Every version of a stage and where it stands (GET /api/history), refetched when stages change. */
 export const useHistory = (stage, events) =>
@@ -64,11 +64,13 @@ export function RowBadges({ row, viewing, compact = false }) {
     // one status, the most telling: where it stands now (the list row and the detail carry the rest)
     const [tone, ico, word] = row.blocked
       ? ["err", "!", "Blocked by dependency"]
-      : row.inLine
-        ? ["accent", "▶", "In production line"]
-        : row.approved
-          ? ["ok", "✓", "Approved"]
-          : ["neutral", "✎", "Not approved"];
+      : row.approved && row.acceptedBy === "autopilot"
+        ? ["warn", "⚡", "Autopilot draft"]
+        : row.inLine
+          ? ["accent", "▶", "In production line"]
+          : row.approved
+            ? ["ok", "✓", "Approved"]
+            : ["neutral", "✎", "Not approved"];
     return html`<span class="ds-badge" data-tone=${tone} title=${row.blocked || undefined}><span class="ds-badge-ico" aria-hidden="true">${ico}</span>${word}</span>`;
   }
   const kind = row.kind === "final" ? "Final render" : row.kind === "draft" ? "Draft render" : null;
@@ -79,9 +81,11 @@ export function RowBadges({ row, viewing, compact = false }) {
     ${
       row.blocked
         ? html`<span class="ds-badge" data-tone="err" title=${row.blocked}><span class="ds-badge-ico" aria-hidden="true">!</span>Blocked by dependency</span>`
-        : row.approved
-          ? html`<span class="ds-badge" data-tone="ok"><span class="ds-badge-ico" aria-hidden="true">✓</span>Approved</span>`
-          : html`<span class="ds-badge" data-tone="neutral"><span class="ds-badge-ico" aria-hidden="true">✎</span>Draft version</span>`
+        : row.approved && row.acceptedBy === "autopilot"
+          ? html`<span class="ds-badge" data-tone="warn" data-autopilot-draft title="Auto-approved under an Autopilot first-cut lease — review it or withdraw approval to replace it"><span class="ds-badge-ico" aria-hidden="true">⚡</span>Autopilot draft</span>`
+          : row.approved
+            ? html`<span class="ds-badge" data-tone="ok"><span class="ds-badge-ico" aria-hidden="true">✓</span>Approved</span>`
+            : html`<span class="ds-badge" data-tone="neutral"><span class="ds-badge-ico" aria-hidden="true">✎</span>Draft version</span>`
     }
   </span>`;
 }

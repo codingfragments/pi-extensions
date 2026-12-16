@@ -325,10 +325,56 @@ function lanesRow(events) {
   };
 }
 
+/** Time-bounded onboarding recon pass (Item 35b). */
+function onboardingRow(events, projectSlug) {
+  const ev = events
+    .filter(
+      (e) =>
+        (e.type === "onboarding.progress" ||
+          e.type === "onboarding.finished" ||
+          e.type === "onboarding.failed") &&
+        (!projectSlug || !e.project || e.project === projectSlug),
+    )
+    .at(-1);
+  if (!ev) return null;
+  if (ev.type === "onboarding.failed") {
+    return {
+      key: "onboarding",
+      title: "Onboarding recon",
+      state: "failed",
+      fraction: 1,
+      detail: ev.data?.message ?? "recon failed",
+      at: ev.seq,
+    };
+  }
+  if (ev.type === "onboarding.finished") {
+    return {
+      key: "onboarding",
+      title: "Onboarding recon",
+      state: ev.data?.access === "ok" || ev.data?.mode === "sources-only" ? "done" : "failed",
+      fraction: 1,
+      detail: ev.data?.message ?? "recon done",
+      at: ev.seq,
+    };
+  }
+  const d = ev.data ?? {};
+  const frac =
+    d.total > 0 && (d.done ?? 0) > 0 ? Math.min(0.99, Math.max(0, d.done / d.total)) : null;
+  return {
+    key: "onboarding",
+    title: "Onboarding recon",
+    state: "running",
+    fraction: frac,
+    detail: d.message ?? "running recon…",
+    at: ev.seq,
+  };
+}
+
 /** All activity rows; running ones first, then the most recent finished one. */
 export function activityRows(events, projectSlug) {
   const rows = [
     directorRow(events),
+    onboardingRow(events, projectSlug),
     discoveryRow(events),
     lanesRow(events),
     recordingRow(events),

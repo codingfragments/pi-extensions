@@ -221,6 +221,7 @@ export function Header({
   directorWorking = false,
   feedbackOpenCount = 0,
   onOpenFeedback,
+  autopilotBanner = null,
 }) {
   // a message you closed stays closed (for this tab, also after a reload) until the band says something else; what needs you is still under Suggestions
   const [closed, setClosed] = useState(readClosed);
@@ -291,6 +292,7 @@ export function Header({
       </span>
     </header>
     <${NextBand} band=${band} hidden=${bandHiddenAt(band, tab) || isClosed} onClose=${closeBand} />
+    ${autopilotBanner}
   </div>`;
 }
 

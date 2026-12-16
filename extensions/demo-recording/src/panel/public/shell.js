@@ -12,7 +12,7 @@ import {
 import { Annotations } from "./annotations.js";
 import { DirectorAsks } from "./asks.js";
 import { Config } from "./config.js";
-import { useApi, useBus, useHashRoute } from "./core.js";
+import { post, useApi, useBus, useHashRoute } from "./core.js";
 import { setModels } from "./cost.js";
 import { toast } from "./dialog.js";
 import { buildScreenContext, openBadgeCount } from "./feedback-core.js";
@@ -217,6 +217,61 @@ export function App() {
   );
   // Global embedded feedback counts + capture modal trigger (header button or Cmd/Ctrl+Shift+F)
   const feedbackMeta = useApi("/api/feedback?limit=1", events, /^feedback\./);
+  // Active Autopilot lease status: live expiry countdown + periodic reconciliation (pinned inside sticky Header)
+  const apApi = useApi("/api/autopilot", events, /^(autopilot|project|tts)\./);
+  const rawLease =
+    apApi.data?.lease?.status === "active" && apApi.data?.project === slug
+      ? apApi.data.lease
+      : null;
+  const [apNow, setApNow] = useState(() => Date.now());
+  const rawExpiresMs = rawLease ? Date.parse(rawLease.expiresAt) : 0;
+  const liveRemainingMs =
+    rawLease && Number.isFinite(rawExpiresMs)
+      ? Math.max(0, rawExpiresMs - Math.max(apNow, Date.now() - 5000))
+      : 0;
+  const activeLease = rawLease && liveRemainingMs > 0 ? rawLease : null;
+  useEffect(() => {
+    if (!rawLease) return undefined;
+    setApNow(Date.now());
+    let ticks = 0;
+    const id = setInterval(() => {
+      const t = Date.now();
+      setApNow(t);
+      ticks += 1;
+      if (t >= rawExpiresMs || ticks % 3 === 0) apApi.reload();
+    }, 5000);
+    return () => clearInterval(id);
+  }, [rawLease?.id, rawExpiresMs, slug]);
+  const [apStopping, setApStopping] = useState(false);
+  const stopActiveAutopilot = async () => {
+    if (!activeLease || apStopping) return;
+    setApStopping(true);
+    try {
+      const res = await post("/api/autopilot-stop", { project: slug, leaseId: activeLease.id });
+      if (res?.stopped) {
+        toast("Autopilot stopped", { kind: "info" });
+      } else if (res?.lease?.status === "active") {
+        toast(
+          `Displayed lease changed — active lease ${res.lease.id} is still running (refreshed).`,
+          { kind: "error" },
+        );
+      } else {
+        toast("Autopilot lease was already inactive.", { kind: "info" });
+      }
+      apApi.reload();
+    } catch (e) {
+      toast(e.message, { kind: "error" });
+    } finally {
+      setApStopping(false);
+    }
+  };
+  const autopilotBanner = activeLease
+    ? html`<div class="ds-root ds-notice" role="status" data-tone="accent" data-autopilot-banner>
+        <span class="ds-status" data-tone="accent" aria-hidden="true">⚡</span>
+        <div class="ds-grow"><strong>Autopilot active</strong> · ${Math.ceil(liveRemainingMs / 60000)}m left · ${activeLease.counters.autoApprovals} auto-approval(s) · TTS ${activeLease.counters.ttsCharsSpent.toLocaleString()}/${activeLease.maxTtsChars.toLocaleString()} chars</div>
+        <button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="banner-stop-autopilot" disabled=${apStopping} onClick=${stopActiveAutopilot}>${apStopping ? "Stopping…" : "Stop Autopilot"}</button>
+      </div>`
+    : null;
   const feedbackCounts = feedbackMeta.data?.allCounts ?? null;
   const feedbackOpenCount = openBadgeCount(feedbackCounts);
   const [feedbackCtx, setFeedbackCtx] = useState(null);
@@ -263,7 +318,7 @@ export function App() {
     onOpenFeedback: openFeedback,
   });
   return html`
-    <${Header} slug=${slug} tab=${tab} states=${states} news=${news} band=${band} directorWorking=${!!director.working} feedbackOpenCount=${feedbackOpenCount} onOpenFeedback=${openFeedback} />
+    <${Header} slug=${slug} tab=${tab} states=${states} news=${news} band=${band} directorWorking=${!!director.working} feedbackOpenCount=${feedbackOpenCount} onOpenFeedback=${openFeedback} autopilotBanner=${autopilotBanner} />
     <div class="ds-body">
     <main class=${tab}>
       ${notice ? html`<div class="ds-root ds-notice route-notice" role="note" data-tone="warn"><span class="ds-status" data-tone="warn" aria-hidden="true">!</span><div class="ds-grow">${notice}</div><button class="ds-btn ds-btn--sm" type="button" onClick=${() => setNotice(null)}>Dismiss</button></div>` : null}

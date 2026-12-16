@@ -29,6 +29,7 @@ import { GrantStore } from "./grants.ts";
 import { Jobs } from "./jobs.ts";
 import type { RegistryLike } from "./models.ts";
 import { annotationRoutes } from "./panel/annotation-routes.ts";
+import { autopilotRoutes } from "./panel/autopilot-routes.ts";
 import { brandRoutes } from "./panel/brand-routes.ts";
 import { cancelRoutes } from "./panel/cancel-routes.ts";
 import { compareRoutes } from "./panel/compare-routes.ts";
@@ -676,6 +677,7 @@ export class Runtime {
       designer: (o) => !!startDesigner(this, { ...o, trigger: "panel" }).job,
     });
     const renders = renderRoutes(this);
+    const autopilot = autopilotRoutes(this);
     const voice = voiceRoutes(this);
     // DEMO_REC_NO_VOICE_LIST keeps tests, screenshots and audits from ever listing a real account's voices
     const voiceList = voiceListRoutes({
@@ -736,6 +738,7 @@ export class Runtime {
         ...config.get,
         ...annotations.get,
         ...renders.get,
+        ...autopilot.get,
         ...voiceList.get,
       },
       post: {
@@ -746,6 +749,7 @@ export class Runtime {
         ...config.post,
         ...annotations.post,
         ...renders.post,
+        ...autopilot.post,
         ...voice.post,
         ...versions.post,
         ...drafts.post,

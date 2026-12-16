@@ -311,6 +311,8 @@ export interface HistoryRow {
   basedOn: { stage: Stage; version: number; short: string; label: string } | null;
   approved: boolean;
   approvedAt: string | null;
+  /** Who approved this version: "user" (human panel/CLI approval) or "autopilot" (auto-approved under a user lease). */
+  acceptedBy: "user" | "autopilot" | null;
   /** Approved, but something it is built on is not: why. */
   blocked: string | null;
   inLine: boolean;
@@ -340,7 +342,7 @@ function versionFile(projectDir: string, stage: Stage, v: number): string {
 /** Every version of a stage, newest first, with where it stands. Read-only. */
 export function versionHistory(
   projectDir: string,
-  state: Pick<ProjectState, "accepted" | "line">,
+  state: Pick<ProjectState, "accepted" | "acceptedMeta" | "line">,
   stage: Stage,
 ): HistoryRow[] {
   const parent = PARENT[stage];
@@ -369,6 +371,7 @@ export function versionHistory(
             : null,
         approved,
         approvedAt: state.accepted[stage]?.[String(v)] ?? null,
+        acceptedBy: approved ? (state.acceptedMeta?.[stage]?.[String(v)]?.by ?? "user") : null,
         blocked: approved ? (orphanReason(projectDir, state.accepted, stage, v) ?? null) : null,
         inLine: state.line[stage] === v,
         onInput: !parent || based === undefined ? !parent : based === state.line[parent],

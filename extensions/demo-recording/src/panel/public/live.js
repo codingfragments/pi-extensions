@@ -173,15 +173,18 @@ function renderRow(events) {
       detail: ev.data.message,
       at: ev.seq,
     };
-  if (ev.type === "render.progress" && ev.data.label === "QA")
+  if (ev.type === "render.progress" && String(ev.data?.label ?? "").startsWith("QA")) {
+    const d = ev.data ?? {};
+    const frac = d.total > 0 ? Math.min(0.99, Math.max(0, (d.done ?? 0) / d.total)) : null;
     return {
       key: "render",
       title: "Quality check",
       state: "running",
-      fraction: null, // how long it takes is not known, and it is not a render
-      detail: ev.data.message,
+      fraction: frac,
+      detail: d.message ?? d.label,
       at: ev.seq,
     };
+  }
   return jobRow(events, "render", "Render", "render.progress", "render.finished");
 }
 

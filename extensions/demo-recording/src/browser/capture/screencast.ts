@@ -227,11 +227,21 @@ export function buildConcatScript(runs: CfrRun[], fps: number): string {
   return `${lines.join("\n")}\n`;
 }
 
+export interface EncodeProgress {
+  /** 0..1 fraction of the master video encoded. */
+  fraction: number;
+  outTimeMs: number;
+  speed?: number;
+  etaSec?: number;
+}
+
 export interface EncodeOptions {
   fps: number;
   crf?: number;
   preset?: string;
   signal?: AbortSignal;
+  /** Throttled (~2 Hz) ffmpeg encode progress (R3-21). */
+  onProgress?: (p: EncodeProgress) => void;
 }
 
 /** Encode frames into a CFR H.264 master at capture resolution. Returns encode ms. */
@@ -245,7 +255,28 @@ export async function encodeMaster(
   const script = path.join(framesDir, "frames.ffconcat");
   const runs = cfrSchedule(capture.frames, capture.t0, capture.endTs, opts.fps);
   const total = runs.reduce((n, r) => n + r.count, 0);
+  const expectedMs = Math.max(1, (total / Math.max(1, opts.fps)) * 1000);
   fs.writeFileSync(script, buildConcatScript(runs, opts.fps));
+  let lastEmit = 0;
+  const onProgress = opts.onProgress
+    ? (p: { outTimeMs: number; speed: number | null; end: boolean }) => {
+        const now = Date.now();
+        if (!p.end && now - lastEmit < 400) return;
+        lastEmit = now;
+        const fraction = p.end ? 1 : Math.min(0.99, Math.max(0, p.outTimeMs / expectedMs));
+        const remMs = Math.max(0, expectedMs - p.outTimeMs);
+        const etaSec =
+          !p.end && p.speed !== null && p.speed > 0.05
+            ? Math.round(remMs / 1000 / p.speed)
+            : undefined;
+        opts.onProgress?.({
+          fraction,
+          outTimeMs: p.outTimeMs,
+          ...(p.speed !== null ? { speed: p.speed } : {}),
+          ...(etaSec !== undefined ? { etaSec } : {}),
+        });
+      }
+    : undefined;
   const { ms } = await ffmpeg(
     [
       "-f",
@@ -272,7 +303,10 @@ export async function encodeMaster(
       "+faststart",
       out,
     ],
-    opts.signal ? { signal: opts.signal } : {},
+    {
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(onProgress ? { onProgress } : {}),
+    },
   );
   return ms;
 }

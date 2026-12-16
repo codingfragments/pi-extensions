@@ -538,6 +538,7 @@ function QaSection({ r, onSeek, reload, events }) {
     ["drift", "The narration lands on its moments"],
     ["media", "No frozen, black or silent stretches"],
     ["annotations", "Annotations and redactions are in place"],
+    ["length", "Rendered length fits the brief's target budget"],
   ]
     .filter(([c]) => !found.has(c))
     .map(([check, text]) => ({ check, text }));

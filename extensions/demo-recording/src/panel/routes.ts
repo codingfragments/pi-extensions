@@ -17,7 +17,12 @@ import { reportFor, reportVersions } from "../discovery/report.ts";
 import { qaBlocker } from "../qa/run.ts";
 import { readRender } from "../render/store.ts";
 import { diffStoryboards } from "../storyboard/diff.ts";
-import { readBugfixMeta, readStoryboard, storyboardVersions } from "../storyboard/store.ts";
+import {
+  readBugfixMeta,
+  readStoryboard,
+  storyboardVersions,
+  updateSceneTime,
+} from "../storyboard/store.ts";
 import { storyboardTiming } from "../storyboard/timing.ts";
 import { listTakes } from "../tools/take.ts";
 import { capText } from "../util/events.ts";
@@ -498,6 +503,40 @@ export function panelRoutes(deps: RouteDeps): {
           p.slug,
         );
         return { version: stored.version };
+      },
+      /** Edit a single scene's `time:` inline on the Storyboard tab, writing the next immutable version (Item 35, R3-25). */
+      "storyboard-scene-time": (body) => {
+        const p = requireProject(deps);
+        const version = intField(body, "version");
+        const scene = typeof body.scene === "string" ? body.scene.trim() : "";
+        if (!scene) throw new Error('"scene" is required');
+        if (body.time !== null && body.time !== undefined && typeof body.time !== "string") {
+          throw new Error('"time" must be a duration string (e.g. "45s", "1:15") or null to clear');
+        }
+        const timeRaw = body.time === undefined || body.time === null ? null : body.time;
+        const stored = updateSceneTime(p.dir, version, scene, timeRaw);
+        const updated = stored.storyboard.scenes.find((s) => s.id === scene);
+        recordInput(p.dir, {
+          stage: "storyboard",
+          version: stored.version,
+          source: "panel",
+          kind: "review",
+          text: `edited ${scene} time to ${updated?.time ? `${Math.round(updated.time / 1000)}s` : "auto"} (v${version} → v${stored.version})`,
+          refs: [`storyboard/v${stored.version}.yaml`],
+        });
+        deps.bus.publish(
+          "storyboard.written",
+          {
+            version: stored.version,
+            by: "user",
+            from: version,
+            scene,
+            timeMs: updated?.time ?? null,
+            message: `storyboard v${stored.version} (edited ${scene} time in the panel)`,
+          },
+          p.slug,
+        );
+        return { version: stored.version, scene, timeMs: updated?.time ?? null };
       },
       /** Accept a version (D44): several per stage; chain-checked; resets nothing. */
       approve: (body) => {

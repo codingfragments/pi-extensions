@@ -5,6 +5,7 @@ import { html, useEffect, useState } from "/vendor/preact-htm.module.js";
 import { ApproveHighModal, ConfReasons, NeedsEyes, byRisk, confOf } from "./confidence.js";
 import { post, screenUrl, useApi, useHashRoute, useRouteVersion } from "./core.js";
 import { CostHint } from "./cost.js";
+import { errorToast, toast } from "./dialog.js";
 import {
   ConfPill,
   ListRow,
@@ -89,11 +90,62 @@ function Timing({ timing }) {
   </div>`;
 }
 
-function SceneInspector({ scene, index, review, diffKind, readOnly, onReview, conf, ms }) {
+/** Concise input-friendly duration (`45s`, `2m`, `1:15`) that round-trips cleanly through `parseDuration`. */
+const timeFieldValue = (ms) => {
+  if (ms === undefined || ms === null) return "";
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s === 0 ? `${m}m` : `${m}:${String(s).padStart(2, "0")}`;
+};
+
+function SceneInspector({
+  version,
+  scene,
+  index,
+  review,
+  diffKind,
+  readOnly,
+  onReview,
+  onTimeSaved,
+  conf,
+  ms,
+}) {
   const r = review?.scenes?.[scene.id];
   const [note, setNote] = useState(r?.note ?? "");
+  const [editingTime, setEditingTime] = useState(false);
+  const [timeInput, setTimeInput] = useState(timeFieldValue(ms?.timeMs));
+  const [timeBusy, setTimeBusy] = useState(false);
   useEffect(() => setNote(r?.note ?? ""), [r?.note]);
+  useEffect(() => {
+    setEditingTime(false);
+    setTimeInput(timeFieldValue(ms?.timeMs));
+  }, [version, scene.id, ms?.timeMs]);
   const choose = (status) => onReview(scene.id, status, note);
+  const saveTime = async () => {
+    if (timeBusy) return;
+    setTimeBusy(true);
+    try {
+      const res = await post("/api/storyboard-scene-time", {
+        version,
+        scene: scene.id,
+        time: timeInput.trim() ? timeInput.trim() : null,
+      });
+      setEditingTime(false);
+      toast(
+        res.timeMs
+          ? `Set ${scene.id} time to ${dur(res.timeMs)} (storyboard v${res.version})`
+          : `Cleared ${scene.id} time (storyboard v${res.version})`,
+        { kind: "ok" },
+      );
+      onTimeSaved?.(res.version, scene.id);
+    } catch (e) {
+      errorToast(e, "scene time");
+    } finally {
+      setTimeBusy(false);
+    }
+  };
   return html`<div class="ds-inspector ds-sb-scene" data-pic=${scene.screen ? "yes" : "no"}>
     ${scene.screen ? html`<div class="ds-sb-pic ds-shot"><img src=${screenUrl(scene.screen)} alt=${`Screenshot of ${scene.title}`} loading="lazy" /></div>` : null}
     <div class="ds-stack ds-sb-text">
@@ -101,10 +153,33 @@ function SceneInspector({ scene, index, review, diffKind, readOnly, onReview, co
       <h2>${index + 1}. ${scene.title}</h2>
       <span class="ds-badge ds-mono" data-tone="neutral">${scene.id}</span>
       ${ms ? html`<span class="ds-badge" data-tone=${ms.shortMs ? "warn" : "neutral"} data-scene-time title="the scene's time in the take: what the storyboard asks for, and what the recorder will make of it with its holds">${ms.timeMs !== undefined ? `time ${dur(ms.timeMs)} · ` : ""}~${dur(ms.ms)}${ms.heldMs ? ` (${dur(ms.heldMs)} held)` : ""}${ms.shortMs ? ` · ${dur(ms.shortMs)} short` : ""}</span>` : null}
+      ${
+        !readOnly && !editingTime
+          ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="edit-scene-time" title="Edit this scene's target time (writes next storyboard version)" onClick=${() => setEditingTime(true)}>Edit time</button>`
+          : null
+      }
       ${diffKind ? html`<span class="ds-badge" data-tone="info"><span class="ds-badge-ico" aria-hidden="true">${diffKind === "new" ? "+" : "~"}</span>${diffKind === "new" ? "New" : "Changed"}</span>` : null}
       <${ReviewBadge} status=${r?.status} />
       <${ConfPill} c=${conf} long />
     </div>
+    ${
+      editingTime
+        ? html`<div class="ds-row-flex" data-scene-time-editor>
+            <input class="ds-input ds-input--sm" type="text" data-field="scene-time" aria-label=${`Target time for ${scene.id}`} placeholder="e.g. 45s, 1:15, or blank for auto" value=${timeInput} onInput=${(e) => setTimeInput(e.target.value)} onKeyDown=${(
+              e,
+            ) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                saveTime();
+              } else if (e.key === "Escape") {
+                setEditingTime(false);
+              }
+            }} />
+            <button class="ds-btn ds-btn--primary ds-btn--sm" type="button" data-act="save-scene-time" disabled=${timeBusy} onClick=${saveTime}>${timeBusy ? "Saving…" : "Save"}</button>
+            <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="cancel-scene-time" disabled=${timeBusy} onClick=${() => setEditingTime(false)}>Cancel</button>
+          </div>`
+        : null
+    }
     <${ConfReasons} c=${conf} />
     ${conf?.approvedIn !== undefined ? html`<p class="ds-small ds-muted carried">Unchanged since v${conf.approvedIn}, where you approved it.</p>` : null}
     ${scene.screen ? null : html`<p class="ds-muted ds-small">No screenshot for this scene.</p>`}
@@ -273,8 +348,17 @@ export function Review({ events }) {
         </ul>`}
       detail=${
         scene
-          ? html`<${SceneInspector} key=${`${data.version}-${scene.id}`} scene=${scene} index=${scenes.indexOf(scene)} review=${data.review}
-              diffKind=${diffKind(scene.id)} readOnly=${readOnly} onReview=${onReview} conf=${confOf(data.confidence, scene.id)} ms=${sceneMs(scene.id)} />`
+          ? html`<${SceneInspector} key=${`${data.version}-${scene.id}`} version=${data.version} scene=${scene} index=${scenes.indexOf(scene)} review=${data.review}
+              diffKind=${diffKind(scene.id)} readOnly=${readOnly} onReview=${onReview} onTimeSaved=${(
+                newV,
+                sid,
+              ) => {
+                go(
+                  { screen: "storyboard", version: newV, query: { scene: sid } },
+                  { replace: true },
+                );
+                reload();
+              }} conf=${confOf(data.confidence, scene.id)} ms=${sceneMs(scene.id)} />`
           : null
       } />
     ${

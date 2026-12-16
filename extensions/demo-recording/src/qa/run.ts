@@ -29,6 +29,8 @@ import { readAnnotations } from "../annotations/file.ts";
 import { scanPrivacy } from "../annotations/privacy.ts";
 import { resolveAnnotations, sceneMsToTake, takeToSceneMs } from "../annotations/resolve.ts";
 import { resolveBrand } from "../brand/brand.ts";
+import { againstBudget, lengthVerdict } from "../budget/length.ts";
+import { projectBudget } from "../budget/project.ts";
 import type { DemoRecConfig } from "../config.ts";
 import { fullJob } from "../edit/render.ts";
 import type { SceneTimeline, Timeline } from "../edit/timeline.ts";
@@ -473,21 +475,52 @@ function heldWindows(c: Ctx): [number, number][] {
   return w;
 }
 
-export async function checkMedia(c: Ctx): Promise<QaItem[]> {
+export async function checkMedia(
+  c: Ctx,
+  onProgress?: (fraction: number, etaSec?: number) => void,
+): Promise<QaItem[]> {
   const items: QaItem[] = [];
-  const r = await run("ffmpeg", [
-    "-hide_banner",
-    "-nostats",
-    "-i",
-    c.full,
-    "-vf",
-    "freezedetect=n=0.002:d=3,blackdetect=d=0.5:pix_th=0.08",
-    "-af",
-    "silencedetect=noise=-45dB:d=2.5",
-    "-f",
-    "null",
-    "-",
-  ]);
+  const expectedMs = Math.max(
+    1,
+    (c.rec.variants[0]?.durationSec ?? c.t.totals.fullMs / 1000) * 1000,
+  );
+  let lastEmit = 0;
+  const r = await run(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      ...(onProgress ? ["-progress", "pipe:1"] : []),
+      "-nostats",
+      "-i",
+      c.full,
+      "-vf",
+      "freezedetect=n=0.002:d=3,blackdetect=d=0.5:pix_th=0.08",
+      "-af",
+      "silencedetect=noise=-45dB:d=2.5",
+      "-f",
+      "null",
+      "-",
+    ],
+    {
+      ...(c.signal ? { signal: c.signal } : {}),
+      ...(onProgress
+        ? {
+            onProgress: (p) => {
+              const now = Date.now();
+              if (!p.end && now - lastEmit < 400) return;
+              lastEmit = now;
+              const frac = p.end ? 1 : Math.min(0.99, Math.max(0, p.outTimeMs / expectedMs));
+              const remMs = Math.max(0, expectedMs - p.outTimeMs);
+              const etaSec =
+                !p.end && p.speed !== null && p.speed > 0.05
+                  ? Math.round(remMs / 1000 / p.speed)
+                  : undefined;
+              onProgress(frac, etaSec);
+            },
+          }
+        : {}),
+    },
+  );
   const log = `${r.stdout}\n${r.stderr}`;
   const num = (re: RegExp) => [...log.matchAll(re)].map((m) => Number(m[1]) * 1000);
   const fs0 = num(/freeze_start: ([\d.]+)/g);
@@ -650,6 +683,36 @@ export function checkAnnotations(c: Ctx): QaItem[] {
   return items;
 }
 
+/**
+ * Compare the rendered final's duration against the project's length budget (Item 35, R3-25).
+ * Returns a `warning` (`high: true`, never a hard stop) when outside `[floorSec, ceilingSec]`,
+ * and `[]` when it fits or no valid budget is configured.
+ */
+export function checkLength(c: Ctx): QaItem[] {
+  const budget = projectBudget(c.projectDir, c.config);
+  if (!budget || budget.conflict) return [];
+  const durSec = c.rec.variants[0]?.durationSec ?? c.t.totals.fullMs / 1000;
+  if (!Number.isFinite(durSec) || durSec <= 0) return [];
+  const v = lengthVerdict(durSec, budget);
+  if (v === "fits") return [];
+  return [
+    {
+      id: "",
+      check: "length",
+      level: "warning",
+      high: true,
+      identity: { kind: v },
+      message: `${againstBudget(durSec, budget, "rendered final")} — adjust the storyboard/narration or update Target length in the brief`,
+    },
+  ];
+}
+
+export interface QaProgress {
+  done: number;
+  total: number;
+  label: string;
+}
+
 // --- run ------------------------------------------------------------------------------------
 
 export async function runQa(o: {
@@ -657,6 +720,7 @@ export async function runQa(o: {
   config: DemoRecConfig;
   rec: RenderRecord;
   signal?: AbortSignal;
+  onProgress?: (p: QaProgress) => void;
 }): Promise<QaSummary> {
   const v = o.rec.variants[0];
   if (!v) throw new Error(`render v${o.rec.version} has no variants`);
@@ -677,21 +741,43 @@ export async function runQa(o: {
     ...(o.signal ? { signal: o.signal } : {}),
   };
   const previous = readQa(o.projectDir, o.rec.version);
+  const totalSteps = 6;
+  const emit = (done: number, label: string) =>
+    o.onProgress?.({
+      done: +Math.min(totalSteps, Math.max(0, done)).toFixed(3),
+      total: totalSteps,
+      label,
+    });
+
+  emit(0.1, "checking narration sync…");
   const drift = await checkDrift(c);
+  emit(1.2, "checking values, footage & length budget…");
+  const valueItems = checkValues(c);
+  const footageItems = checkFootage(c);
+  const lengthItems = checkLength(c);
+  emit(2, "scanning picture & audio…");
+  const mediaItems = await checkMedia(c, (frac, etaSec) => {
+    const pct = Math.round(frac * 100);
+    const eta = etaSec !== undefined && etaSec >= 1 ? ` · ~${etaSec}s left` : "";
+    emit(2 + 3 * frac, `scanning picture & audio · ${pct} %${eta}`);
+  });
+  emit(5.2, "checking file integrity & annotations…");
+  const integrityItems = await checkIntegrity({
+    projectDir: o.projectDir,
+    rec: o.rec,
+    full,
+    expectedMs: t.totals.fullMs,
+    expectsAudio: t.scenes.some((s) => s.audio.length > 0) || t.full.some((i) => i.type === "card"),
+  });
+  const annItems = checkAnnotations(c);
   const items = [
-    ...checkValues(c),
-    ...checkFootage(c),
+    ...valueItems,
+    ...footageItems,
+    ...lengthItems,
     ...drift.items,
-    ...(await checkMedia(c)),
-    ...(await checkIntegrity({
-      projectDir: o.projectDir,
-      rec: o.rec,
-      full,
-      expectedMs: t.totals.fullMs,
-      expectsAudio:
-        t.scenes.some((s) => s.audio.length > 0) || t.full.some((i) => i.type === "card"),
-    })),
-    ...checkAnnotations(c),
+    ...mediaItems,
+    ...integrityItems,
+    ...annItems,
   ];
   const order = { blocking: 0, warning: 1, info: 2 } as const;
   items.sort((a, b) => order[a.level] - order[b.level] || (a.atMs ?? 0) - (b.atMs ?? 0));
@@ -748,6 +834,7 @@ export async function runQaSafe(o: {
   config: DemoRecConfig;
   rec: RenderRecord;
   signal?: AbortSignal;
+  onProgress?: (p: QaProgress) => void;
 }): Promise<QaSummary> {
   try {
     return await runQa(o);

@@ -9,9 +9,12 @@
  */
 
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { readVoText } from "../annotations/design.ts";
 import type { RenderRecord } from "../render/store.ts";
 import { parseVo } from "../vo/script.ts";
+import { effectiveFacts } from "../workdir/brief.ts";
 import type { FindingIdentity, QaCheck, QaItem } from "./types.ts";
 
 /** How far a finding without an anchor may move inside its scene and still be the same finding (ms). */
@@ -74,6 +77,8 @@ export function sameFinding(
       return x.relMs === undefined || y.relMs === undefined
         ? true
         : Math.abs(x.relMs - y.relMs) <= SAME_SPOT_MS;
+    case "length":
+      return !!x.kind && x.kind === y.kind;
     default:
       return false;
   }
@@ -104,6 +109,14 @@ export function contentKey(
   scene: string | undefined,
 ): string {
   if (check === "footage") return `take:${rec.take}`;
+  if (check === "length") {
+    const briefPath = path.join(projectDir, "brief.md");
+    const briefText = fs.existsSync(briefPath) ? fs.readFileSync(briefPath, "utf8") : "";
+    const facts = effectiveFacts(briefText);
+    const b = facts.budget;
+    const sig = `${facts.length ?? ""}|${b?.targetSec ?? ""}|${b?.floorSec ?? ""}|${b?.ceilingSec ?? ""}|${facts.depth ?? ""}`;
+    return `length:${hash(sig)}`;
+  }
   const h = scene ? sceneNarrationHash(projectDir, rec.voVersion, scene) : undefined;
   return `narration:${scene ?? "-"}:${h ?? "-"}`;
 }

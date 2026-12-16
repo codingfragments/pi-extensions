@@ -134,6 +134,7 @@ export const STEPS = {
   "take.bugfix-review-asked": { class: "run-and-tell", tab: "storyboard" },
   "take.analyzed": { class: "run-and-tell", tab: "recording" },
   "take.analyzing": { class: "progress" },
+  "take.discarded": { class: "quiet" },
   "take.event": { class: "progress" },
   "take.noted": { class: "quiet" },
   "take.finished": { class: "run-and-tell", tab: "recording" },

@@ -6,8 +6,9 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { parseDocument } from "yaml";
+import { type YAMLMap, isMap, isSeq, parseDocument } from "yaml";
 import type { InFlightFixRecord } from "../recorder/inflight-fix.ts";
+import { parseDuration } from "../util/duration.ts";
 import { latestVersion, listVersions, writeNextVersion } from "../workdir/versioning.ts";
 import { type StoryboardDiff, diffStoryboards } from "./diff.ts";
 import { parseStoryboard } from "./parse.ts";
@@ -62,6 +63,53 @@ export function writeStoryboard(projectDir: string, yamlText: string): WriteResu
   const result: WriteResult = { version: stored.version, file: stored.file, text, storyboard };
   if (previous) result.diff = diffStoryboards(previous.storyboard, storyboard);
   return result;
+}
+
+/** Format a duration in ms as concise storyboard YAML (`45s`, `2m`, `1:15`) compatible with `parseDuration`. */
+export function formatSceneTime(ms: number): string {
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s === 0 ? `${m}m` : `${m}:${String(s).padStart(2, "0")}`;
+}
+
+/**
+ * Update (or clear) one scene's `time:` in `storyboard/vN.yaml`, preserving comments
+ * and formatting, and write the next immutable storyboard version `v(N+1)` (Item 35, R3-25).
+ */
+export function updateSceneTime(
+  projectDir: string,
+  version: number,
+  sceneId: string,
+  timeRaw: string | null,
+): WriteResult {
+  const current = readStoryboard(projectDir, version);
+  if (!current) throw new Error(`storyboard v${version} does not exist`);
+  const doc = parseDocument(current.text);
+  if (doc.errors.length) throw new Error(`storyboard: invalid YAML (${doc.errors[0]?.message})`);
+  const scenes = doc.get("scenes", true);
+  if (!isSeq(scenes)) throw new Error(`storyboard v${version} has no scenes list`);
+  let matched: YAMLMap | undefined;
+  for (const item of scenes.items) {
+    if (isMap(item) && String(item.get("id") ?? "") === sceneId) {
+      matched = item;
+      break;
+    }
+  }
+  if (!matched) throw new Error(`scene "${sceneId}" does not exist in storyboard v${version}`);
+
+  const trimmed = timeRaw === null ? "" : timeRaw.trim();
+  if (!trimmed) {
+    matched.delete("time");
+  } else {
+    const ms = parseDuration(trimmed, `scene ${sceneId}.time`);
+    if (ms < 1000 || ms > 30 * 60_000) {
+      throw new Error(`scene ${sceneId}.time must be between "1s" and "1800s" (got "${trimmed}")`);
+    }
+    matched.set("time", formatSceneTime(ms));
+  }
+  return writeStoryboard(projectDir, doc.toString());
 }
 
 /** Provenance of a storyboard draft created automatically from in-flight recording repairs (item 29, R4-8). */

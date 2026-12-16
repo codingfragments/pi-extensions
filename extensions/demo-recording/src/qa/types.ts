@@ -8,7 +8,7 @@
  * else is a report: `warning` (with `high` for what needs your eyes first) and `info`.
  */
 export type QaLevel = "blocking" | "warning" | "info";
-export type QaCheck = "values" | "footage" | "drift" | "media" | "annotations";
+export type QaCheck = "values" | "footage" | "drift" | "media" | "annotations" | "length";
 
 /**
  * LEGACY (S5 part 10, D74): a render override moved one narration segment on a copy of the timeline. Nothing creates one any more (Q7: timing is a

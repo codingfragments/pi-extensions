@@ -1505,13 +1505,24 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
   };
   if (opts.encode !== false) {
     progress.phase = "encoding";
+    progress.encodeProgress = { fraction: 0 };
     report();
     const rawVideo = path.join(takeDir, "raw.mp4");
     result.encodeMs = await encodeMaster(
       takeDir,
       { frames: frames.map((f) => ({ ...f, ts: f.t })), t0: 0, endTs: durationMs },
       rawVideo,
-      { fps: opts.fps },
+      {
+        fps: opts.fps,
+        ...(opts.signal ? { signal: opts.signal } : {}),
+        onProgress: (ep) => {
+          progress.encodeProgress = {
+            fraction: ep.fraction,
+            ...(ep.etaSec !== undefined ? { etaSec: ep.etaSec } : {}),
+          };
+          report();
+        },
+      },
     );
     result.rawVideo = rawVideo;
     takeMeta.encodeMs = result.encodeMs;

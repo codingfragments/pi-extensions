@@ -231,6 +231,7 @@ export async function recordTakeParallel(
   const sceneAttempt = new Array<number>(opts.storyboard.scenes.length).fill(1);
   let activeWorkers = 0;
   let phase: ProgressSnapshot["phase"] = "setup";
+  let encodeProgress: { fraction: number; etaSec?: number } | undefined;
   let lastSceneIdx = 0;
   let lastStep = {
     index: 0,
@@ -277,6 +278,7 @@ export async function recordTakeParallel(
       etaMs: phase === "done" || phase === "failed" ? 0 : etaMs,
       attempt: sceneAttempt[lastSceneIdx] ?? 1,
       phase,
+      ...(phase === "encoding" && encodeProgress ? { encode: encodeProgress } : {}),
       ...(activeSlow ? { slow: activeSlow } : {}),
       workers: { active: activeWorkers, max: schedule.effectiveWorkers },
     });
@@ -581,6 +583,7 @@ export async function recordTakeParallel(
 
       if (opts.encode !== false) {
         phase = "encoding";
+        encodeProgress = { fraction: 0 };
         activeSlow = undefined;
         emitProgress();
         const rawVideo = path.join(takeDir, "raw.mp4");
@@ -592,7 +595,17 @@ export async function recordTakeParallel(
             endTs: stitched.durationMs,
           },
           rawVideo,
-          { fps: opts.fps, ...(opts.signal ? { signal: opts.signal } : {}) },
+          {
+            fps: opts.fps,
+            ...(opts.signal ? { signal: opts.signal } : {}),
+            onProgress: (ep) => {
+              encodeProgress = {
+                fraction: ep.fraction,
+                ...(ep.etaSec !== undefined ? { etaSec: ep.etaSec } : {}),
+              };
+              emitProgress();
+            },
+          },
         );
         // Recheck cancellation before committing success & pruning frames.
         if (opts.signal?.aborted) throw new Error("recording cancelled");

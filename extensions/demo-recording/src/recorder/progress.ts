@@ -78,6 +78,8 @@ export interface ProgressSnapshot {
   slow?: { runMs: number; expectedMs: number };
   /** S6b parallel recording worker status (present when workers > 1). */
   workers?: { active: number; max: number };
+  /** R3-21 take encode ffmpeg progress (present while phase === "encoding"). */
+  encode?: { fraction: number; etaSec?: number };
 }
 
 export function stepLabel(step: Step): string {
@@ -114,6 +116,7 @@ export class ProgressTracker {
   private sceneDone: number[];
   private attempts: number[];
   phase: ProgressSnapshot["phase"] = "setup";
+  encodeProgress: { fraction: number; etaSec?: number } | undefined;
 
   constructor(sb: Storyboard, now: () => number = Date.now) {
     this.sb = sb;
@@ -193,6 +196,7 @@ export class ProgressTracker {
       etaMs: eta,
       attempt: this.attempts[this.sceneIdx] ?? 1,
       phase: this.phase,
+      ...(this.phase === "encoding" && this.encodeProgress ? { encode: this.encodeProgress } : {}),
     };
   }
 }
@@ -201,7 +205,13 @@ export function formatProgress(p: ProgressSnapshot): string {
   const pct = Math.round(p.fraction * 100);
   const mmss = (ms: number) =>
     `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, "0")}`;
-  if (p.phase === "encoding") return `🎬 encoding take · ${mmss(p.elapsedMs)}`;
+  if (p.phase === "encoding") {
+    const ep = p.encode;
+    const pctStr = ep ? ` · ${Math.round(ep.fraction * 100)} %` : "";
+    const etaStr =
+      ep?.etaSec !== undefined && ep.etaSec >= 1 ? ` · ~${Math.round(ep.etaSec)}s left` : "";
+    return `🎬 encoding take${pctStr}${etaStr} · ${mmss(p.elapsedMs)}`;
+  }
   if (p.phase === "done") return `🎬 take recorded · ${mmss(p.elapsedMs)}`;
   if (p.slow)
     return `🎬 ${pct}% · scene ${p.scene.index}/${p.scene.total} · step ${p.step.index}/${p.step.total} · ${p.step.label} · ⚠ this step has run ${Math.round(p.slow.runMs / 1000)} s (expected ${Math.max(1, Math.round(p.slow.expectedMs / 1000))} s): the browser may be stuck · ${mmss(p.elapsedMs)} elapsed`;

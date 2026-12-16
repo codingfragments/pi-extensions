@@ -202,7 +202,7 @@ export function startTts(
   if (opts.by === "autopilot" && !lease) {
     throw notAllowed("tts", spendTarget("tts", version));
   }
-  const leaseSig = lease ? rt.autopilotSignal(lease) : undefined;
+  const leaseSig = lease ? rt.autopilotSignal(lease, p.dir) : undefined;
   const cfg = rt.getConfig(true);
   const brief = fs.existsSync(path.join(p.dir, "brief.md"))
     ? fs.readFileSync(path.join(p.dir, "brief.md"), "utf8")

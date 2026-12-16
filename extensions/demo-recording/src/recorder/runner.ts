@@ -250,7 +250,34 @@ export interface TakeResult {
 
 class CancelledError extends Error {}
 
-/** An original storyboard step tripped the app's destructive-action or cross-origin safety policy (never retried or repaired). */
+/** Enforce same-origin + policy checks on ANY navigation URL (start_url, deep_link, or goto) when `enforceSafety` is enabled. */
+function checkNavUrlSafety(
+  url: string,
+  baseUrl: string,
+  policy: Policy,
+  scene: string,
+  stepIndex: number,
+): void {
+  const baseOrigin = new URL(baseUrl).origin;
+  const allowedOrigins = new Set<string>([baseOrigin]);
+  for (const o of policy.allowOrigins) {
+    try {
+      allowedOrigins.add(new URL(o).origin);
+    } catch {
+      // ignore invalid origin
+    }
+  }
+  const dest = new URL(url, baseUrl);
+  const sameOrigin = allowedOrigins.has(dest.origin);
+  const v = classify({ action: "goto", name: dest.toString(), sameOrigin }, policy);
+  if (v.level === "blocked") throw new SafetyBlockedError(scene, stepIndex, v.reason);
+  // Also reject destructive paths even on same-origin navigations (e.g. deep_link: "/delete-account")
+  const clickV = classify(
+    { action: "click", name: `${dest.pathname}${dest.search}`, sameOrigin },
+    policy,
+  );
+  if (clickV.level === "blocked") throw new SafetyBlockedError(scene, stepIndex, clickV.reason);
+}
 export class SafetyBlockedError extends Error {
   readonly scene: string;
   readonly step: number;
@@ -476,10 +503,7 @@ class StepRunner {
     }
 
     if (step.do === "goto") {
-      const dest = new URL(step.url, this.opts.baseUrl);
-      const sameOrigin = allowedOrigins.has(dest.origin);
-      const v = classify({ action: "goto", name: dest.toString(), sameOrigin }, policy);
-      if (v.level === "blocked") throw new SafetyBlockedError(scene, index, v.reason);
+      checkNavUrlSafety(step.url, this.opts.baseUrl, policy, scene, index);
       return;
     }
 
@@ -519,18 +543,31 @@ class StepRunner {
           // ignore if locator cannot be read yet; descName still checked
         }
       }
-      const action = step.do === "improvise" ? "type" : step.do;
-      const submit = step.do === "improvise" ? step.submit : undefined;
-      const v = classify(
-        {
-          action,
-          ...(role ? { role } : {}),
-          name: liveName,
-          ...(submit !== undefined ? { submit } : {}),
-        },
-        policy,
-      );
-      if (v.level === "blocked") throw new SafetyBlockedError(scene, index, v.reason);
+      // Every physical click — including focus clicks before `type` and `improvise` — must pass click denylist!
+      if (tgt) {
+        const clickVerdict = classify(
+          { action: "click", ...(role ? { role } : {}), name: liveName },
+          policy,
+        );
+        if (clickVerdict.level === "blocked") {
+          throw new SafetyBlockedError(scene, index, clickVerdict.reason);
+        }
+      }
+      if (step.do !== "click") {
+        const submit = step.do === "improvise" ? step.submit : undefined;
+        const typeVerdict = classify(
+          {
+            action: "type",
+            ...(role ? { role } : {}),
+            name: liveName,
+            ...(submit !== undefined ? { submit } : {}),
+          },
+          policy,
+        );
+        if (typeVerdict.level === "blocked") {
+          throw new SafetyBlockedError(scene, index, typeVerdict.reason);
+        }
+      }
     }
   }
 
@@ -1078,9 +1115,15 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
     cursor = new Cursor(page, rng, pos);
     const c: RunCtx = { page, cursor, rng, log, fast: true };
     if (scene.deep_link) {
+      if (opts.enforceSafety) {
+        checkNavUrlSafety(scene.deep_link, opts.baseUrl, policy, scene.id, -1);
+      }
       await page.goto(new URL(scene.deep_link, opts.baseUrl).toString(), { waitUntil: "load" });
       await settle(page);
     } else {
+      if (opts.enforceSafety) {
+        checkNavUrlSafety(workingStoryboard.start_url, opts.baseUrl, policy, scene.id, -1);
+      }
       await page.goto(new URL(workingStoryboard.start_url, opts.baseUrl).toString(), {
         waitUntil: "load",
       });
@@ -1107,6 +1150,9 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
   const clearedUrls = new Set<string>();
   let failure: Error | undefined;
   try {
+    if (opts.enforceSafety) {
+      checkNavUrlSafety(opts.storyboard.start_url, opts.baseUrl, policy, "(start_url)", -1);
+    }
     session = await openBrowser();
     await session.page.goto(new URL(opts.storyboard.start_url, opts.baseUrl).toString(), {
       waitUntil: "load",

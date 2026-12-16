@@ -309,8 +309,11 @@ export function registerAnnotationsTool(pi: ExtensionAPI, rt: Runtime): void {
             ...(params.base !== undefined ? { base: params.base } : {}),
             ...(params.instructions ? { instructions: params.instructions } : {}),
           });
+          const autoApproved = text.includes("Autopilot lease ");
           return result(
-            `${text}\nThe user reviews them in the panel's Annotations tab (toggles, text, nudges) and accepts there.${pendingReminder(p.dir, "annotations", Math.max(0, ...annotationVersions(p.dir)))}`,
+            autoApproved
+              ? `${text}${pendingReminder(p.dir, "annotations", Math.max(0, ...annotationVersions(p.dir)))}`
+              : `${text}\nThe user reviews them in the panel's Annotations tab (toggles, text, nudges) and accepts there.${pendingReminder(p.dir, "annotations", Math.max(0, ...annotationVersions(p.dir)))}`,
           );
         }
         case "get": {

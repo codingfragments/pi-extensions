@@ -921,9 +921,15 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
                 rest[2] !== undefined
                   ? parseStrictInt(rest[2], "max-tts-chars")
                   : cfg.autopilot.maxTtsChars;
-              // Abort any superseded lease before issuing the new one
+              // Validate ranges BEFORE touching any active lease!
+              if (wallMin < 5 || wallMin > 120) {
+                throw new Error(`wall-min must be between 5 and 120 minutes (got ${wallMin})`);
+              }
+              if (maxTtsChars < 0 || maxTtsChars > 200_000) {
+                throw new Error(`max-tts-chars must be between 0 and 200000 (got ${maxTtsChars})`);
+              }
+              // Only after validation passes, create the replacement lease and abort the superseded one.
               const prev = readAutopilotLease(p.dir);
-              if (prev?.status === "active") rt.abortAutopilot(prev.id);
               const lease = startAutopilotLease(p.dir, p.slug, {
                 grantedBy: "cli",
                 maxWallMin: wallMin,
@@ -931,6 +937,7 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
                 maxAutoHeals: cfg.autopilot.maxAutoHeals,
                 maxQaFixPasses: cfg.autopilot.maxQaFixPasses,
               });
+              if (prev?.status === "active" && prev.id !== lease.id) rt.abortAutopilot(prev.id);
               rt.bus.publish(
                 "autopilot.started",
                 {

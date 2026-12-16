@@ -11,7 +11,12 @@ import type { Runtime } from "../runtime.ts";
 import type { ProjectHandle } from "../workdir/layout.ts";
 import { factsOf, looksLoggedOut, probeSession } from "./session.ts";
 
-export function sessionGuardFor(rt: Runtime, p: ProjectHandle, signal: AbortSignal): SessionGuard {
+export function sessionGuardFor(
+  rt: Runtime,
+  p: ProjectHandle,
+  signal: AbortSignal,
+  opts: { autopilotLeaseId?: string } = {},
+): SessionGuard {
   const root = rt.getConfig().root;
   return {
     suspect: async (page) => {
@@ -22,9 +27,17 @@ export function sessionGuardFor(rt: Runtime, p: ProjectHandle, signal: AbortSign
     waitForLogin: async (info, callSignal) => {
       const message = `your login for ${p.app.name} expired while recording (scene ${info.scene}): log in again with /demo login (or on the Project page); the recording goes on from that scene`;
       rt.bus.publish("auth.expired", { app: p.app.slug, scene: info.scene, message }, p.slug);
-      // Unconditional hard stop under Autopilot: never hang waiting for interactive login inside an unattended lease!
-      if (activeAutopilotLease(p.dir, p.slug)) {
-        rt.blockAutopilot(p.dir, p.slug, `login expired during scene ${info.scene}`);
+      // Unconditional hard stop ONLY when THIS recording was authorized by that specific Autopilot lease!
+      if (
+        opts.autopilotLeaseId &&
+        activeAutopilotLease(p.dir, p.slug, new Date(), opts.autopilotLeaseId)
+      ) {
+        rt.blockAutopilot(
+          p.dir,
+          p.slug,
+          `login expired during scene ${info.scene}`,
+          opts.autopilotLeaseId,
+        );
         throw new Error(message);
       }
       const q = askQuestion(p.dir, {

@@ -50,11 +50,16 @@ export function startRender(rt: Runtime, request: RenderRequest): Job<RenderReco
   if (rt.jobs.running("render"))
     throw new Error("a render is already running — wait for it or cancel it");
   planRender(p.dir, cfg, request); // validate (gate, inputs, brands) before starting
-  const apLease =
-    request.by === "agent" && request.autopilotLeaseId
-      ? activeAutopilotLease(p.dir, p.slug, new Date(), request.autopilotLeaseId)
-      : undefined;
-  const leaseSig = apLease ? rt.autopilotSignal(apLease) : undefined;
+  let apLease: ReturnType<typeof activeAutopilotLease>;
+  if (request.by === "agent" && request.autopilotLeaseId) {
+    apLease = activeAutopilotLease(p.dir, p.slug, new Date(), request.autopilotLeaseId);
+    if (!apLease) {
+      throw new Error(
+        `Autopilot lease "${request.autopilotLeaseId}" is no longer active — render refused`,
+      );
+    }
+  }
+  const leaseSig = apLease ? rt.autopilotSignal(apLease, p.dir) : undefined;
   return rt.jobs.start<RenderRecord>(
     "render",
     p.slug,

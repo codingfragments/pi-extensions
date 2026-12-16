@@ -141,21 +141,45 @@ export class Runtime {
   private readonly panelToken = crypto.randomBytes(32).toString("hex");
   private readonly leaseControllers = new Map<
     string,
-    { ac: AbortController; timer?: ReturnType<typeof setTimeout> }
+    {
+      ac: AbortController;
+      timer?: ReturnType<typeof setTimeout>;
+      watcher?: ReturnType<typeof setInterval>;
+    }
   >();
 
-  /** Obtain an AbortSignal bound to a specific Autopilot lease ID that aborts on Stop or wall-time expiry. */
-  autopilotSignal(lease: AutopilotLease): AbortSignal {
+  /**
+   * Obtain an AbortSignal bound to a specific Autopilot lease ID that aborts on Stop, wall-time
+   * expiry, OR cross-process revocation/replacement of `<project>/autopilot.json`.
+   */
+  autopilotSignal(lease: AutopilotLease, projectDir?: string): AbortSignal {
     let entry = this.leaseControllers.get(lease.id);
     if (!entry) {
       const ac = new AbortController();
       const leftMs = Math.max(0, Date.parse(lease.expiresAt) - Date.now());
+      const cleanup = () => {
+        const cur = this.leaseControllers.get(lease.id);
+        if (!cur) return;
+        if (cur.timer) clearTimeout(cur.timer);
+        if (cur.watcher) clearInterval(cur.watcher);
+        this.leaseControllers.delete(lease.id);
+      };
       const timer = setTimeout(() => {
         ac.abort();
-        this.leaseControllers.delete(lease.id);
+        cleanup();
       }, leftMs);
       timer.unref?.();
-      entry = { ac, timer };
+      let watcher: ReturnType<typeof setInterval> | undefined;
+      if (projectDir) {
+        watcher = setInterval(() => {
+          if (!activeAutopilotLease(projectDir, lease.project, new Date(), lease.id)) {
+            ac.abort();
+            cleanup();
+          }
+        }, 1000);
+        watcher.unref?.();
+      }
+      entry = { ac, timer, ...(watcher ? { watcher } : {}) };
       this.leaseControllers.set(lease.id, entry);
     }
     return entry.ac.signal;
@@ -167,6 +191,7 @@ export class Runtime {
       const entry = this.leaseControllers.get(leaseId);
       if (entry) {
         if (entry.timer) clearTimeout(entry.timer);
+        if (entry.watcher) clearInterval(entry.watcher);
         entry.ac.abort();
         this.leaseControllers.delete(leaseId);
       }
@@ -174,6 +199,7 @@ export class Runtime {
     }
     for (const [id, entry] of this.leaseControllers.entries()) {
       if (entry.timer) clearTimeout(entry.timer);
+      if (entry.watcher) clearInterval(entry.watcher);
       entry.ac.abort();
       this.leaseControllers.delete(id);
     }
@@ -181,14 +207,16 @@ export class Runtime {
 
   /**
    * Unconditional hard-stop revocation for Autopilot (login expiry, destructive safety block,
-   * broken file / leaking redaction, cap exhaustion). Never affects normal human-gated mode.
+   * broken file / leaking redaction, cap exhaustion). Strictly requires an explicit `expectedLeaseId`
+   * so manual operations or stale callbacks can NEVER revoke an unrelated Autopilot lease!
    */
   blockAutopilot(
     projectDir: string,
     projectSlug: string,
     reason: string,
-    expectedLeaseId?: string,
+    expectedLeaseId: string,
   ): AutopilotLease | undefined {
+    if (!expectedLeaseId) return undefined;
     const active = activeAutopilotLease(projectDir, projectSlug, new Date(), expectedLeaseId);
     if (!active) return undefined;
     const stopped = stopAutopilotLease(projectDir, {

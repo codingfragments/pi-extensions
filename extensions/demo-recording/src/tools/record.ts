@@ -274,7 +274,10 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       // a saved login that has expired stops the start, with what to do (S7) — unconditional even under Autopilot!
       const login = await checkBeforeStart({ root: cfg.root, app: p.app });
       if (!login.ok) {
-        rt.blockAutopilot(p.dir, p.slug, `login expired: ${login.message}`, autopilotLeaseId);
+        // ONLY revoke the Autopilot lease when THIS recording was authorized by that exact lease (never on manual takes!).
+        if (autopilotLeaseId) {
+          rt.blockAutopilot(p.dir, p.slug, `login expired: ${login.message}`, autopilotLeaseId);
+        }
         rt.bus.publish("auth.expired", { app: p.app.slug, message: login.message }, p.slug);
         throw new Error(login.message);
       }
@@ -324,7 +327,7 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       // the Recording tab's "show the browser window" & "workers" reach the take even when the Director does not pass them on
       const headed = params.headed ?? latestReq?.headed ?? false;
       clearTakeRequest(p.dir);
-      const leaseSig = startLease ? rt.autopilotSignal(startLease) : undefined;
+      const leaseSig = startLease ? rt.autopilotSignal(startLease, p.dir) : undefined;
       const job = rt.jobs.start<TakeResult>(
         "record",
         p.slug,
@@ -372,7 +375,12 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             ...(headed ? { headed: true } : {}),
             ...(params.seed !== undefined ? { seed: params.seed } : {}),
             ...(fs.existsSync(statePath)
-              ? { storageState: statePath, sessionGuard: sessionGuardFor(rt, p, signal) }
+              ? {
+                  storageState: statePath,
+                  sessionGuard: sessionGuardFor(rt, p, linked, {
+                    ...(autopilotLeaseId ? { autopilotLeaseId } : {}),
+                  }),
+                }
               : {}),
             onEvent: (e) =>
               rt.bus.publish(
@@ -486,7 +494,12 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             } else if (matchingLease && j.status === "failed") {
               const latestTake = listTakes(p.dir).at(-1);
               const failedRec = latestTake ? readFailedTake(p.dir, latestTake.id) : undefined;
-              const heal = failedRec
+              const repairable =
+                failedRec !== undefined &&
+                (failedRec.failure.kind === "retries" ||
+                  failedRec.failure.kind === "stalls" ||
+                  failedRec.failure.kind === "no-resume");
+              const heal = repairable
                 ? consumeAutopilotHeal(p.dir, p.slug, { expectedLeaseId: matchingLease.id })
                 : undefined;
               if (heal?.ok && latestTake) {
@@ -502,14 +515,26 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
                 try {
                   requestHeal(rt, {
                     take: latestTake.id,
-                    text: `Autopilot bounded repair (${heal.lease.counters.autoHeals}/${heal.lease.maxAutoHeals}) — fix the failing step and re-record.`,
+                    text: `Autopilot bounded repair (${heal.lease.counters.autoHeals}/${heal.lease.maxAutoHeals}) — fix the failing step and resume recording.`,
                     by: "chat",
+                    autopilot: {
+                      leaseId: matchingLease.id,
+                      attempt: heal.lease.counters.autoHeals,
+                      maxAttempts: heal.lease.maxAutoHeals,
+                    },
                   });
                 } catch {
                   takeEnded(rt, p, version, j.status, j.error);
                 }
               } else {
-                if (heal && !heal.ok) {
+                if (!repairable) {
+                  rt.blockAutopilot(
+                    p.dir,
+                    p.slug,
+                    `non-repairable recording failure: ${firstLine(errStr)}`,
+                    matchingLease.id,
+                  );
+                } else if (heal && !heal.ok) {
                   rt.abortAutopilot(matchingLease.id);
                   rt.bus.publish(
                     "autopilot.stopped",

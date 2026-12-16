@@ -18,7 +18,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { hasState, looksLoggedOut, probeSession, statePath } from "../auth/session.ts";
+import { hasState, looksLoggedOut, statePath } from "../auth/session.ts";
 import { type BoundedBrowser, launchBounded } from "../browser/bounded.ts";
 import { classify, loadPolicy } from "../browser/safety.ts";
 import { projectSources } from "../discovery/report.ts";
@@ -143,6 +143,66 @@ function allowedOriginsOf(baseOrigin: string, policyOrigins: string[]): Set<stri
   return set;
 }
 
+/**
+ * Shared read-only & redirect-confining route guard for BOTH access probing and nav crawling:
+ * - Blocks all non-GET/HEAD requests.
+ * - Follows document navigations manually with `maxRedirects: 0`, blocking any redirect hop whose
+ *   origin is outside `allowedOrigins` OR whose path trips the destructive/blocked policy BEFORE
+ *   leaving the browser!
+ */
+async function installReadOnlyReconRoute(
+  context: import("playwright").BrowserContext,
+  allowedOrigins: Set<string>,
+  policy: ReturnType<typeof loadPolicy>,
+): Promise<void> {
+  await context.route("**/*", async (route) => {
+    const req = route.request();
+    const method = req.method().toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      return route.abort("blockedbyclient");
+    }
+    if (req.isNavigationRequest() || req.resourceType() === "document") {
+      let curUrl: URL;
+      try {
+        curUrl = new URL(req.url());
+        if (!allowedOrigins.has(curUrl.origin)) {
+          return route.abort("blockedbyclient");
+        }
+      } catch {
+        return route.abort("blockedbyclient");
+      }
+      try {
+        let hopUrl = curUrl.toString();
+        for (let hop = 0; hop < 6; hop++) {
+          const resp = await route.fetch({ url: hopUrl, maxRedirects: 0 });
+          const st = resp.status();
+          const loc = resp.headers().location;
+          if (st >= 300 && st < 400 && loc) {
+            const next = new URL(loc, hopUrl);
+            if (!allowedOrigins.has(next.origin)) {
+              return route.abort("blockedbyclient");
+            }
+            const hopVerdict = classify(
+              { action: "click", name: `${next.pathname}${next.search}`, sameOrigin: true },
+              policy,
+            );
+            if (hopVerdict.level === "blocked") {
+              return route.abort("blockedbyclient");
+            }
+            hopUrl = next.toString();
+            continue;
+          }
+          return route.fulfill({ response: resp });
+        }
+        return route.abort("blockedbyclient");
+      } catch {
+        return route.abort("failed");
+      }
+    }
+    return route.continue();
+  });
+}
+
 async function defaultAccessProbe(opts: {
   root: string;
   app: AppInfo;
@@ -153,23 +213,12 @@ async function defaultAccessProbe(opts: {
   if (signal?.aborted || remainingMs <= 500) {
     return { state: "unreachable", url: app.baseUrl, reason: "recon time budget exhausted" };
   }
-  if (hasState(root, app.slug)) {
-    const probed = await probeSession({
-      root,
-      app,
-      timeoutMs: Math.min(remainingMs, 20_000),
-      ...(signal ? { signal } : {}),
-    });
-    if (probed.state === "valid") {
-      return { state: "ok", url: probed.url ?? app.baseUrl, reason: probed.reason };
-    }
-    if (probed.state === "expired") {
-      return { state: "login-required", url: probed.url ?? app.baseUrl, reason: probed.reason };
-    }
-    return { state: "unreachable", url: probed.url ?? app.baseUrl, reason: probed.reason };
-  }
+  const baseOrigin = new URL(app.baseUrl).origin;
+  const policy = loadPolicy(appDir(root, app.slug));
+  const allowedOrigins = allowedOriginsOf(baseOrigin, policy.allowOrigins);
+  const authFile = hasState(root, app.slug) ? statePath(root, app.slug) : undefined;
 
-  // No saved login: test whether baseUrl is directly accessible without auth (strictly read-only & bounded).
+  // Strictly read-only, redirect-confined probe (works identically with OR without saved auth!)
   const timeoutMs = Math.min(remainingMs, 18_000);
   let launched: BoundedBrowser | undefined;
   const onAbort = () => {
@@ -179,13 +228,12 @@ async function defaultAccessProbe(opts: {
   try {
     launched = await launchBounded({ headless: true });
     if (signal?.aborted) throw new Error("recon aborted");
-    const context = await launched.browser.newContext({ viewport: { width: 1280, height: 800 } });
-    // Read-only route guard on probe too
-    await context.route("**/*", (route) => {
-      const m = route.request().method().toUpperCase();
-      if (m !== "GET" && m !== "HEAD") return route.abort("blockedbyclient");
-      return route.continue();
+    const context = await launched.browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      serviceWorkers: "block",
+      ...(authFile ? { storageState: authFile } : {}),
     });
+    await installReadOnlyReconRoute(context, allowedOrigins, policy);
     const page = await context.newPage();
     const resp = await page.goto(app.baseUrl, {
       waitUntil: "domcontentloaded",
@@ -218,7 +266,11 @@ async function defaultAccessProbe(opts: {
     if (check.out) {
       return { state: "login-required", url: page.url(), reason: check.reason };
     }
-    return { state: "ok", url: page.url(), reason: "accessible without login" };
+    return {
+      state: "ok",
+      url: page.url(),
+      reason: authFile ? "saved login valid" : "accessible without login",
+    };
   } catch (err) {
     return {
       state: "unreachable",
@@ -267,52 +319,11 @@ async function defaultNavCrawl(opts: {
     }
     const context = await launched.browser.newContext({
       viewport: { width: 1280, height: 800 },
+      serviceWorkers: "block",
       ...(authFile ? { storageState: authFile } : {}),
     });
 
-    // Strict pre-request enforcement:
-    // 1. Abort ALL non-GET/HEAD requests (guaranteed read-only browser context).
-    // 2. Intercept document navigations with `maxRedirects: 0` so multi-hop 3xx redirects to
-    //    disallowed origins are aborted BEFORE Chromium ever sends a request to the other server!
-    await context.route("**/*", async (route) => {
-      const req = route.request();
-      const method = req.method().toUpperCase();
-      if (method !== "GET" && method !== "HEAD") {
-        return route.abort("blockedbyclient");
-      }
-      if (req.isNavigationRequest() || req.resourceType() === "document") {
-        let curUrl: URL;
-        try {
-          curUrl = new URL(req.url());
-          if (!allowedOrigins.has(curUrl.origin)) {
-            return route.abort("blockedbyclient");
-          }
-        } catch {
-          return route.abort("blockedbyclient");
-        }
-        try {
-          let hopUrl = curUrl.toString();
-          for (let hop = 0; hop < 6; hop++) {
-            const resp = await route.fetch({ url: hopUrl, maxRedirects: 0 });
-            const st = resp.status();
-            const loc = resp.headers().location;
-            if (st >= 300 && st < 400 && loc) {
-              const next = new URL(loc, hopUrl);
-              if (!allowedOrigins.has(next.origin)) {
-                return route.abort("blockedbyclient");
-              }
-              hopUrl = next.toString();
-              continue;
-            }
-            return route.fulfill({ response: resp });
-          }
-          return route.abort("blockedbyclient");
-        } catch {
-          return route.abort("failed");
-        }
-      }
-      return route.continue();
-    });
+    await installReadOnlyReconRoute(context, allowedOrigins, policy);
 
     const page = await context.newPage();
 
@@ -377,10 +388,10 @@ async function defaultNavCrawl(opts: {
       if (seen.has(next.path)) continue;
       seen.add(next.path);
 
-      // Pre-navigation safety filter: skip blocked AND mutating links (Sign out, Delete, Billing, etc.)!
+      // Pre-navigation safety filter (without role="link" so BOTH denylist AND mutating verbs like Create/Delete/Sign out are skipped!).
       if (pages.length > 0) {
         const verdict = classify(
-          { action: "click", role: "link", name: `${next.label} ${next.path}`, sameOrigin: true },
+          { action: "click", name: `${next.label} ${next.path}`, sameOrigin: true },
           policy,
         );
         if (verdict.level !== "safe") {
@@ -421,6 +432,7 @@ async function defaultNavCrawl(opts: {
             status === 401 || status === 403 ? `HTTP ${status} at ${next.path}` : authCheck.reason;
           break;
         }
+        if (status >= 400) continue; // do not count HTTP 4xx/5xx error pages as valid crawled routes
         const { info, links } = await extractPage();
         pages.push(info);
         for (const l of links) {

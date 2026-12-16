@@ -35,7 +35,7 @@ import { SafetyBlockedError, recordTake } from "../src/recorder/runner.ts";
 import { Runtime } from "../src/runtime.ts";
 import { parseStoryboard } from "../src/storyboard/parse.ts";
 import { writeStoryboard } from "../src/storyboard/store.ts";
-import type { TtsEngine } from "../src/tts/engines.ts";
+import { EngineUnavailable, type TtsEngine } from "../src/tts/engines.ts";
 import { renderVoice } from "../src/tts/synthesize.ts";
 import { ensureProject } from "../src/workdir/layout.ts";
 import { approveVersion, readState, unacceptStage } from "../src/workdir/state.ts";
@@ -187,13 +187,28 @@ test("Item 38 autopilot lease: validation, strict schema, expectedLeaseId isolat
     );
     assert.equal(readAutopilotLease(proj.dir, t0)?.status, "blocked");
 
-    // Malformed / NaN-expiry persisted autopilot.json fails CLOSED!
+    // Malformed / NaN-expiry OR duration-mismatched persisted autopilot.json fails CLOSED!
     fs.writeFileSync(
       autopilotPath(proj.dir),
       JSON.stringify({ ...l2, status: "active", expiresAt: "not-a-date" }),
     );
     assert.equal(readAutopilotLease(proj.dir, t0), undefined, "NaN expiresAt fails closed");
     assert.equal(activeAutopilotLease(proj.dir, proj.slug, t0), undefined);
+    fs.writeFileSync(
+      autopilotPath(proj.dir),
+      JSON.stringify({
+        ...l2,
+        status: "active",
+        maxWallMin: 5,
+        startedAt: t0.toISOString(),
+        expiresAt: new Date(t0.getTime() + 24 * 60 * 60_000).toISOString(),
+      }),
+    );
+    assert.equal(
+      readAutopilotLease(proj.dir, t0),
+      undefined,
+      "expiresAt mismatching maxWallMin fails closed",
+    );
 
     // Live wall-time lease & Runtime abort signal
     const liveNow = new Date();
@@ -316,6 +331,59 @@ test(
       );
       assert.equal(synthCalls, 1, "provider NOT invoked when TTS cap exceeded");
       assert.equal(readAutopilotLease(proj.dir)?.status, "blocked");
+
+      // Pass 4: Whole-engine fallback (EngineUnavailable -> 2nd engine) re-invokes onBeforeSynthesize & enforces cap!
+      const lFb = startAutopilotLease(proj.dir, proj.slug, {
+        grantedBy: "cli",
+        maxWallMin: 15,
+        maxTtsChars: 20, // enough for 1 attempt (12 chars), NOT enough for fallback retry (24 > 20)!
+      });
+      let fallbackSynthCalled = false;
+      const failingEngine: TtsEngine = {
+        id: "elevenlabs",
+        health: async () => ({ ok: true, reason: "ok", voice: { id: "e1", name: "E1" } }),
+        identity: (v) => `elevenlabs:${v}`,
+        synthesize: async () => {
+          throw new EngineUnavailable("quota exceeded");
+        },
+      };
+      const backupEngine: TtsEngine = {
+        id: "openai",
+        health: async () => ({ ok: true, reason: "ok", voice: { id: "o1", name: "O1" } }),
+        identity: (v) => `openai:${v}`,
+        synthesize: async (_text, outWav) => {
+          fallbackSynthCalled = true;
+          writeSilentWav(outWav);
+          return { durationSec: 1 };
+        },
+      };
+      await assert.rejects(
+        () =>
+          renderVoice({
+            projectDir: proj.dir,
+            voVersion: 3,
+            take: "take-001",
+            sections: [
+              {
+                key: "01-fb",
+                kind: "scene" as const,
+                scene: "01-fb",
+                body: "Twelve chars",
+                segments: [{ text: "Twelve chars" }], // 12 chars
+              },
+            ],
+            engines: [failingEngine, backupEngine],
+            transcribe: fakeTranscribe,
+            onBeforeSynthesize: ({ chars }) => {
+              const r = consumeAutopilotTts(proj.dir, proj.slug, chars, {
+                expectedLeaseId: lFb.id,
+              });
+              if (!r.ok) throw new Error(r.reason);
+            },
+          }),
+        /exceed Autopilot cap/,
+      );
+      assert.equal(fallbackSynthCalled, false, "fallback engine blocked before overspending cap");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -376,6 +444,64 @@ test(
         (err: unknown) => err instanceof SafetyBlockedError,
       );
       assert.equal(destructiveClicked, false, "destructive button was NEVER clicked");
+
+      // `type` step targeting the same Delete Account button MUST ALSO be blocked BEFORE its focus click!
+      const sbType = parseStoryboard(
+        [
+          "version: 1",
+          'start_url: "/"',
+          "scenes:",
+          "  - id: 01-type-danger",
+          '    title: "Type focus click danger"',
+          "    steps:",
+          "      - do: type",
+          '        target: { role: button, name: "Delete Account" }',
+          '        text: "hello"',
+        ].join("\n"),
+      );
+      await assert.rejects(
+        () =>
+          recordTake({
+            projectDir: proj.dir,
+            storyboard: sbType,
+            storyboardVersion: 1,
+            baseUrl: `http://127.0.0.1:${port}`,
+            viewport: { width: 800, height: 500, dpr: 1 },
+            fps: 5,
+            encode: false,
+            enforceSafety: true,
+          }),
+        (err: unknown) => err instanceof SafetyBlockedError,
+      );
+      assert.equal(destructiveClicked, false, "focus click before type was NEVER dispatched");
+
+      // Cross-origin `start_url` MUST be blocked BEFORE initial navigation!
+      const sbCross = parseStoryboard(
+        [
+          "version: 1",
+          'start_url: "https://evil.example/phish"',
+          "scenes:",
+          "  - id: 01-cross",
+          '    title: "Cross origin"',
+          "    steps:",
+          "      - do: pause",
+          "        ms: 100ms",
+        ].join("\n"),
+      );
+      await assert.rejects(
+        () =>
+          recordTake({
+            projectDir: proj.dir,
+            storyboard: sbCross,
+            storyboardVersion: 1,
+            baseUrl: `http://127.0.0.1:${port}`,
+            viewport: { width: 800, height: 500, dpr: 1 },
+            fps: 5,
+            encode: false,
+            enforceSafety: true,
+          }),
+        (err: unknown) => err instanceof SafetyBlockedError,
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(root, { recursive: true, force: true });

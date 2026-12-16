@@ -101,7 +101,7 @@ function isNonNegInt(v: unknown): v is number {
   return typeof v === "number" && Number.isInteger(v) && v >= 0;
 }
 
-function validateLease(raw: unknown): AutopilotLease | undefined {
+function validateLease(raw: unknown, nowMs?: number): AutopilotLease | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
   if (r.schema !== 1) return undefined;
@@ -113,6 +113,9 @@ function validateLease(raw: unknown): AutopilotLease | undefined {
   const expMs = Date.parse(r.expiresAt);
   if (!Number.isFinite(startMs) || !Number.isFinite(expMs) || expMs <= startMs) return undefined;
   if (!isNonNegInt(r.maxWallMin) || r.maxWallMin < 5 || r.maxWallMin > 120) return undefined;
+  // Wall-time expiry must match the granted duration (prevents forged extended expiry timestamps).
+  if (expMs - startMs !== r.maxWallMin * 60_000) return undefined;
+  if (nowMs !== undefined && r.status === "active" && startMs > nowMs + 5_000) return undefined;
   if (!isNonNegInt(r.maxTtsChars) || r.maxTtsChars > 200_000) return undefined;
   if (!isNonNegInt(r.maxAutoHeals) || r.maxAutoHeals > 5) return undefined;
   if (!isNonNegInt(r.maxQaFixPasses) || r.maxQaFixPasses > 5) return undefined;
@@ -130,6 +133,13 @@ function validateLease(raw: unknown): AutopilotLease | undefined {
   ) {
     return undefined;
   }
+  if (
+    c.ttsCharsSpent > r.maxTtsChars ||
+    c.autoHeals > r.maxAutoHeals ||
+    c.qaFixPasses > r.maxQaFixPasses
+  ) {
+    return undefined;
+  }
   return r as unknown as AutopilotLease;
 }
 
@@ -142,7 +152,7 @@ function readLeaseUnlocked(projectDir: string, now: Date): AutopilotLease | unde
   } catch {
     return undefined;
   }
-  const lease = validateLease(parsed);
+  const lease = validateLease(parsed, now.getTime());
   if (!lease) return undefined;
   if (lease.status === "active" && now.getTime() >= Date.parse(lease.expiresAt)) {
     lease.status = "expired";
@@ -292,8 +302,8 @@ export function consumeAutopilotTake(
   opts: { expectedLeaseId?: string; now?: Date } | Date = {},
 ): { ok: true; lease: AutopilotLease } | { ok: false; reason: string } {
   const o = opts instanceof Date ? { now: opts } : opts;
-  const now = o.now ?? new Date();
   return withLeaseLock(projectDir, () => {
+    const now = o.now ?? new Date();
     const lease = matchActiveUnlocked(projectDir, projectSlug, now, o.expectedLeaseId);
     if (!lease) return { ok: false as const, reason: "no active matching autopilot lease" };
     lease.counters.takesStarted += 1;
@@ -313,9 +323,9 @@ export function consumeAutopilotTts(
   opts: { expectedLeaseId?: string; now?: Date } | Date = {},
 ): { ok: true; lease: AutopilotLease } | { ok: false; reason: string; blocked?: boolean } {
   const o = opts instanceof Date ? { now: opts } : opts;
-  const now = o.now ?? new Date();
   const needed = Math.max(0, Math.round(chars));
   return withLeaseLock(projectDir, () => {
+    const now = o.now ?? new Date();
     const lease = matchActiveUnlocked(projectDir, projectSlug, now, o.expectedLeaseId);
     if (!lease) return { ok: false as const, reason: "no active matching autopilot lease" };
     if (lease.counters.ttsCharsSpent + needed > lease.maxTtsChars) {
@@ -339,8 +349,8 @@ export function consumeAutopilotHeal(
   opts: { expectedLeaseId?: string; now?: Date } | Date = {},
 ): { ok: true; lease: AutopilotLease } | { ok: false; reason: string; exhausted?: boolean } {
   const o = opts instanceof Date ? { now: opts } : opts;
-  const now = o.now ?? new Date();
   return withLeaseLock(projectDir, () => {
+    const now = o.now ?? new Date();
     const lease = matchActiveUnlocked(projectDir, projectSlug, now, o.expectedLeaseId);
     if (!lease) return { ok: false as const, reason: "no active matching autopilot lease" };
     if (lease.counters.autoHeals >= lease.maxAutoHeals) {
@@ -364,8 +374,8 @@ export function consumeAutopilotQaFix(
   opts: { expectedLeaseId?: string; now?: Date } | Date = {},
 ): { ok: true; lease: AutopilotLease } | { ok: false; reason: string; exhausted?: boolean } {
   const o = opts instanceof Date ? { now: opts } : opts;
-  const now = o.now ?? new Date();
   return withLeaseLock(projectDir, () => {
+    const now = o.now ?? new Date();
     const lease = matchActiveUnlocked(projectDir, projectSlug, now, o.expectedLeaseId);
     if (!lease) return { ok: false as const, reason: "no active matching autopilot lease" };
     if (lease.counters.qaFixPasses >= lease.maxQaFixPasses) {
@@ -398,8 +408,8 @@ export function autoAdvanceStage(
     return { advanced: false, reason: `stage "${stage}" cannot be auto-approved` };
   }
   const o = opts instanceof Date ? { now: opts } : opts;
-  const now = o.now ?? new Date();
   return withLeaseLock(projectDir, () => {
+    const now = o.now ?? new Date();
     const lease = matchActiveUnlocked(projectDir, projectSlug, now, o.expectedLeaseId);
     if (!lease) return { advanced: false, reason: "no active matching autopilot lease" };
     acceptStage(projectDir, stage, version, { by: "autopilot", leaseId: lease.id });

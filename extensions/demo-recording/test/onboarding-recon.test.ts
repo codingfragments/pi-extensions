@@ -212,6 +212,11 @@ test(
         res.end();
         return;
       }
+      if (u === "/redirect-del") {
+        res.writeHead(302, { location: "/delete-account" });
+        res.end();
+        return;
+      }
       if (u === "/delete-account") {
         deleteHits += 1;
         res.writeHead(200, { "content-type": "text/html" });
@@ -229,6 +234,7 @@ test(
         <nav>
           <a href="/traces">Traces</a>
           <a href="/redirect-out">Partner Portal</a>
+          <a href="/redirect-del">Quick Action</a>
           <a href="/delete-account">Delete Account</a>
         </nav>
         <h1>Service Overview</h1>
@@ -255,7 +261,27 @@ test(
       assert.equal(errRep.access.state, "unreachable");
       assert.match(errRep.access.reason, /500/);
 
-      // 2. Main app crawl: visits / and /traces, skips Delete Account (blocked), and blocks 302 redirect BEFORE hitting extServer!
+      // 1b. Initial access probe hitting a 302 redirect to extServer MUST abort BEFORE hitting extServer!
+      const redirProj = ensureProject(root, {
+        project: "pw-probe-redir",
+        appName: "RedirApp",
+        appUrl: `http://127.0.0.1:${appPort}/redirect-out`,
+      });
+      const redirRep = await runOnboardingRecon({
+        root,
+        projectDir: redirProj.dir,
+        projectSlug: redirProj.slug,
+        app: redirProj.app,
+        maxMin: 1,
+      });
+      assert.equal(redirRep.access.state, "unreachable");
+      assert.equal(
+        externalHits,
+        0,
+        "initial access probe blocked 302 cross-origin redirect before hitting second server",
+      );
+
+      // 2. Main app crawl: visits / and /traces, skips Delete Account AND aborts benign link redirecting to /delete-account!
       const proj = ensureProject(root, {
         project: "pw-recon",
         appName: "Acme Pulse",

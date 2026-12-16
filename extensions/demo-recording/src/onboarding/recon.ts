@@ -78,6 +78,9 @@ export interface ReconReport {
 
 export const reconPath = (projectDir: string) => path.join(projectDir, "onboarding", "recon.json");
 
+const isStrArray = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.every((x) => typeof x === "string");
+
 export function readRecon(projectDir: string): ReconReport | undefined {
   const file = reconPath(projectDir);
   if (!fs.existsSync(file)) return undefined;
@@ -87,17 +90,41 @@ export function readRecon(projectDir: string): ReconReport | undefined {
       return undefined;
     }
     const access = parsed.access as Record<string, unknown> | undefined;
+    const sources = parsed.sources as Record<string, unknown> | undefined;
     const crawl = parsed.crawl as Record<string, unknown> | undefined;
     const recs = parsed.recommendations as Record<string, unknown> | undefined;
     if (
+      typeof parsed.elapsedMs !== "number" ||
+      typeof parsed.maxMs !== "number" ||
+      typeof parsed.mode !== "string" ||
       !access ||
       typeof access.state !== "string" ||
+      typeof access.url !== "string" ||
+      typeof access.reason !== "string" ||
+      !sources ||
+      typeof sources.briefPresent !== "boolean" ||
+      typeof sources.briefHasTodos !== "boolean" ||
+      !isStrArray(sources.files) ||
+      !isStrArray(sources.urls) ||
+      !isStrArray(sources.inputSources) ||
+      typeof sources.findingsCount !== "number" ||
       !crawl ||
+      typeof crawl.ran !== "boolean" ||
       typeof crawl.pagesVisited !== "number" ||
       !Array.isArray(crawl.pages) ||
+      !crawl.pages.every(
+        (pg) =>
+          pg &&
+          typeof pg === "object" &&
+          typeof (pg as Record<string, unknown>).path === "string" &&
+          typeof (pg as Record<string, unknown>).title === "string" &&
+          isStrArray((pg as Record<string, unknown>).headings) &&
+          typeof (pg as Record<string, unknown>).navLinks === "number",
+      ) ||
       !recs ||
-      !Array.isArray(recs.suggestedFocusAreas) ||
-      typeof parsed.elapsedMs !== "number"
+      !isStrArray(recs.suggestedFocusAreas) ||
+      !isStrArray(recs.warnings) ||
+      typeof recs.nextAction !== "string"
     ) {
       return undefined;
     }

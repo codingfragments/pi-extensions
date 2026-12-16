@@ -1,4 +1,4 @@
-import { html, useEffect, useState } from "/vendor/preact-htm.module.js";
+import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
 import { Modal, media, post, useApi, useHashRoute } from "./core.js";
 import { CostHint } from "./cost.js";
 // demo-recording panel — Project tab (S5 part 5a, D48): the first step.
@@ -490,15 +490,10 @@ const GROUPS = [
 ];
 
 /**
- * Guided Onboarding (bounded recon + opinionated grill) and user-granted Autopilot first-cut runs (Item 35b).
- * Resets cleanly on project switch, snapshots modal target project, and keeps countdown live.
+ * State-owning form for Guided Onboarding & Autopilot, keyed strictly on `data.project` so a project switch
+ * NEVER renders Project B with Project A's notes or confirmation modal even for a single frame.
  */
-function AutopilotPanel({ events }) {
-  const { data, error, reload } = useApi(
-    "/api/autopilot",
-    events,
-    /^(onboarding|autopilot|project|config|tts)\./,
-  );
+function AutopilotForm({ data, reload, onModalProject }) {
   const [maxMin, setMaxMin] = useState(null);
   const [sourcesOnly, setSourcesOnly] = useState(false);
   const [notes, setNotes] = useState("");
@@ -507,29 +502,27 @@ function AutopilotPanel({ events }) {
   const [apBusy, setApBusy] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const projectSlug = data?.project ?? null;
-  const lease = data?.lease ?? null;
+  const lease = data.lease ?? null;
   const expiresMs = lease?.status === "active" ? Date.parse(lease.expiresAt) : 0;
   const remainingMs =
-    lease?.status === "active" && Number.isFinite(expiresMs) ? Math.max(0, expiresMs - nowMs) : 0;
+    lease?.status === "active" && Number.isFinite(expiresMs)
+      ? Math.max(0, expiresMs - Math.max(nowMs, Date.now() - 5000))
+      : 0;
   const active = lease?.status === "active" && remainingMs > 0;
 
-  // Reset all form & modal state immediately when the active project changes (never leak Project A notes/grant to B!).
   useEffect(() => {
-    setMaxMin(null);
-    setSourcesOnly(false);
-    setNotes("");
-    setModalSnap(null);
-  }, [projectSlug]);
+    onModalProject?.(modalSnap ? modalSnap.project : null);
+  }, [modalSnap?.project]);
 
   // Close open confirmation modal if an active lease appears (e.g. granted from CLI or another tab)
   useEffect(() => {
     if (active && modalSnap) setModalSnap(null);
   }, [active]);
 
-  // Live expiry countdown & periodic reconciliation while active
+  // Live expiry countdown & periodic reconciliation while active (refresh clock immediately on lease arrival!)
   useEffect(() => {
     if (lease?.status !== "active") return undefined;
+    setNowMs(Date.now());
     let ticks = 0;
     const id = setInterval(() => {
       const t = Date.now();
@@ -538,16 +531,15 @@ function AutopilotPanel({ events }) {
       if (t >= expiresMs || ticks % 3 === 0) reload();
     }, 5000);
     return () => clearInterval(id);
-  }, [lease?.id, lease?.status, expiresMs, projectSlug]);
-
-  if (error) return html`<section class="card error">${error}</section>`;
-  if (!data) return html`<section class="card muted">loading…</section>`;
-  if (!data.project) return html`<section class="card muted">No active project.</section>`;
+  }, [lease?.id, lease?.status, expiresMs, data.project]);
 
   const def = data.defaults;
   const recon = data.recon;
   const effMaxMin = maxMin ?? def.reconMaxMin;
-  const wallOptions = [...new Set([15, 30, 45, 60, def.defaultWallMin])]
+  // Always keep both configured default AND open modal's snapshotted wallMin in the select options!
+  const wallOptions = [
+    ...new Set([15, 30, 45, 60, def.defaultWallMin, ...(modalSnap ? [modalSnap.wallMin] : [])]),
+  ]
     .filter((m) => Number.isInteger(m) && m >= 5 && m <= 120)
     .sort((a, b) => a - b);
 
@@ -585,9 +577,6 @@ function AutopilotPanel({ events }) {
   const grantAutopilot = async () => {
     if (!modalSnap || modalSnap.project !== data.project) {
       setModalSnap(null);
-      toast("Active project changed — modal closed. Confirm again for the current project.", {
-        kind: "error",
-      });
       return;
     }
     setApBusy(true);
@@ -632,7 +621,7 @@ function AutopilotPanel({ events }) {
     }
   };
 
-  return html`<div class="ds-stack" data-autopilot-panel>
+  return html`<div class="ds-stack" data-autopilot-panel data-project=${data.project}>
     <section class="card ds-stack" aria-label="Detailed onboarding">
       <div class="ds-row-flex">
         <h3>Detailed onboarding</h3>
@@ -720,6 +709,42 @@ function AutopilotPanel({ events }) {
         : null
     }
   </div>`;
+}
+
+/**
+ * Surviving outer wrapper for Onboard & Autopilot: suppresses the form during parent/child project
+ * identity skew and toasts an explicit notice whenever an open confirmation modal is invalidated by a project switch.
+ */
+function AutopilotPanel({ events, expectedProject }) {
+  const { data, error, reload } = useApi(
+    "/api/autopilot",
+    events,
+    /^(onboarding|autopilot|project|config|tts)\./,
+  );
+  const openModalProject = useRef(null);
+  const curProject = data?.project ?? null;
+
+  useEffect(() => {
+    if (openModalProject.current && curProject && openModalProject.current !== curProject) {
+      toast(
+        `Active project changed from ${openModalProject.current} to ${curProject} — Autopilot confirmation closed.`,
+        { kind: "error" },
+      );
+      openModalProject.current = null;
+    }
+  }, [curProject]);
+
+  if (error) return html`<section class="card error">${error}</section>`;
+  if (!data) return html`<section class="card muted">loading…</section>`;
+  if (!data.project) return html`<section class="card muted">No active project.</section>`;
+  if (expectedProject && data.project !== expectedProject) {
+    return html`<section class="card muted">switching project…</section>`;
+  }
+  return html`<${AutopilotForm} key=${data.project} data=${data} reload=${reload} onModalProject=${(
+    p,
+  ) => {
+    openModalProject.current = p;
+  }} />`;
 }
 const FIELD_OF = {
   persona: "persona",
@@ -819,7 +844,7 @@ export function Project({ events }) {
     )}</div>
     ${group === "brief" ? html`<${Facts} events=${events} focus=${field} />` : null}
     ${group === "discovery" ? html`<${Discovery} events=${events} />` : null}
-    ${group === "autopilot" ? html`<${AutopilotPanel} key=${data?.project ?? "none"} events=${events} />` : null}
+    ${group === "autopilot" ? html`<${AutopilotPanel} events=${events} expectedProject=${data?.project ?? null} />` : null}
     ${group === "sources" ? html`<${Memory} events=${events} part="sources" />` : null}
     ${group === "findings" ? html`<${Findings} events=${events} />` : null}
     ${group === "history" ? html`<${Memory} events=${events} part="history" />` : null}

@@ -47,9 +47,20 @@ test("Item 35b PR 2 API: strict identity validation, concurrent grant rejection,
     appName: "PulseA",
     appUrl: "http://127.0.0.1:9000",
   });
-  // Write malformed schema-1 recon.json to prove GET /api/autopilot fails closed to recon: null
+  // Write partially valid schema-1 recon.json (missing `sources`) to prove strict shape validation returns recon: null
   fs.mkdirSync(path.dirname(reconPath(projA.dir)), { recursive: true });
-  fs.writeFileSync(reconPath(projA.dir), JSON.stringify({ schema: 1, broken: true }));
+  fs.writeFileSync(
+    reconPath(projA.dir),
+    JSON.stringify({
+      schema: 1,
+      elapsedMs: 500,
+      maxMs: 60_000,
+      mode: "full",
+      access: { state: "ok", url: "http://127.0.0.1:9000", reason: "ok" },
+      crawl: { ran: true, pagesVisited: 0, pages: [] },
+      recommendations: { suggestedFocusAreas: [], warnings: [], nextAction: "grill" },
+    }),
+  );
 
   const notified: string[] = [];
   const busEvents: { type: string; data: Record<string, unknown> }[] = [];
@@ -262,20 +273,32 @@ test(
         "non-preset configured defaultWallMin=90 is displayed and selected",
       );
 
-      // 2. External project switch A -> B while modal is open MUST close modal & clear Project A notes!
+      // 2. External project switch A -> B while modal is open MUST close modal, show explicit warning toast & clear Project A notes!
       rt.setActiveProject(projB.slug);
       await page.waitForFunction("!document.querySelector('[data-autopilot-modal]')");
+      await page.waitForFunction(
+        'document.body.innerText.includes("Autopilot confirmation closed")',
+      );
       assert.equal(
         await page.locator('textarea[data-field="onboard-notes"]').inputValue(),
         "",
         "Project A notes cleared on switch to Project B",
       );
 
-      // Switch back to Project A, grant Autopilot via modal, verify banner is INSIDE sticky `.ds-hwrap`!
+      // Switch back to Project A, open modal with 90m, then change config defaultWallMin -> 30 while modal is open:
+      // select MUST keep 90 visible and selected, and submitting MUST grant 90m!
       rt.setActiveProject(projA.slug);
-      await page.waitForSelector('button[data-act="open-autopilot-modal"]');
+      await page.waitForSelector('[data-autopilot-panel][data-project="proj-a"]');
       await page.click('button[data-act="open-autopilot-modal"]');
       await page.waitForSelector("[data-autopilot-modal]");
+      cfg.autopilot.defaultWallMin = 30;
+      rt.bus.publish("config.changed", { message: "config changed" }, projA.slug);
+      await page.waitForTimeout(150);
+      assert.equal(
+        await page.locator('select[data-field="ap-wall-min"]').inputValue(),
+        "90",
+        "open modal retains displayed 90m option even after config default changes to 30",
+      );
       await page.click('button[data-act="confirm-autopilot"]');
       await page.waitForSelector(".ds-hwrap [data-autopilot-banner]");
       const leaseA = readAutopilotLease(projA.dir);

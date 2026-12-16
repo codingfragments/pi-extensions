@@ -226,10 +226,13 @@ export function App() {
   const [apNow, setApNow] = useState(() => Date.now());
   const rawExpiresMs = rawLease ? Date.parse(rawLease.expiresAt) : 0;
   const liveRemainingMs =
-    rawLease && Number.isFinite(rawExpiresMs) ? Math.max(0, rawExpiresMs - apNow) : 0;
+    rawLease && Number.isFinite(rawExpiresMs)
+      ? Math.max(0, rawExpiresMs - Math.max(apNow, Date.now() - 5000))
+      : 0;
   const activeLease = rawLease && liveRemainingMs > 0 ? rawLease : null;
   useEffect(() => {
     if (!rawLease) return undefined;
+    setApNow(Date.now());
     let ticks = 0;
     const id = setInterval(() => {
       const t = Date.now();

@@ -100,7 +100,7 @@ export function registerOnboardingTools(pi: ExtensionAPI, rt: Runtime): void {
     label: "Demo autopilot status",
     description:
       "Read-only status of the active project's user-granted Autopilot run lease (remaining wall-time, auto-approvals, TTS spend, auto-heal & QA fix counters). " +
-      "You cannot grant, start, or extend an Autopilot lease — only the user can via /demo autopilot start.",
+      "You cannot grant, start, or extend an Autopilot lease — only the user can via /demo autopilot start or the Project tab Onboard & Autopilot modal.",
     parameters: Type.Object({
       action: StringEnum(["status"] as const),
     }),

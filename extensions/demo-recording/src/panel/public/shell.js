@@ -12,7 +12,7 @@ import {
 import { Annotations } from "./annotations.js";
 import { DirectorAsks } from "./asks.js";
 import { Config } from "./config.js";
-import { useApi, useBus, useHashRoute } from "./core.js";
+import { post, useApi, useBus, useHashRoute } from "./core.js";
 import { setModels } from "./cost.js";
 import { toast } from "./dialog.js";
 import { buildScreenContext, openBadgeCount } from "./feedback-core.js";
@@ -217,6 +217,26 @@ export function App() {
   );
   // Global embedded feedback counts + capture modal trigger (header button or Cmd/Ctrl+Shift+F)
   const feedbackMeta = useApi("/api/feedback?limit=1", events, /^feedback\./);
+  // Active Autopilot lease status (renders top banner ONLY when a user-granted lease is active)
+  const apApi = useApi("/api/autopilot", events, /^(autopilot|project)\./);
+  const activeLease =
+    apApi.data?.lease?.status === "active" && apApi.data?.project === slug
+      ? apApi.data.lease
+      : null;
+  const [apStopping, setApStopping] = useState(false);
+  const stopActiveAutopilot = async () => {
+    if (!activeLease || apStopping) return;
+    setApStopping(true);
+    try {
+      await post("/api/autopilot-stop", { project: slug, leaseId: activeLease.id });
+      toast("Autopilot stopped", { kind: "info" });
+      apApi.reload();
+    } catch (e) {
+      toast(e.message, { kind: "error" });
+    } finally {
+      setApStopping(false);
+    }
+  };
   const feedbackCounts = feedbackMeta.data?.allCounts ?? null;
   const feedbackOpenCount = openBadgeCount(feedbackCounts);
   const [feedbackCtx, setFeedbackCtx] = useState(null);
@@ -264,6 +284,15 @@ export function App() {
   });
   return html`
     <${Header} slug=${slug} tab=${tab} states=${states} news=${news} band=${band} directorWorking=${!!director.working} feedbackOpenCount=${feedbackOpenCount} onOpenFeedback=${openFeedback} />
+    ${
+      activeLease
+        ? html`<div class="ds-root ds-notice" role="status" data-tone="accent" data-autopilot-banner>
+            <span class="ds-status" data-tone="accent" aria-hidden="true">⚡</span>
+            <div class="ds-grow"><strong>Autopilot active</strong> · ${Math.max(1, Math.ceil((apApi.data?.remainingMs ?? 0) / 60000))}m left · ${activeLease.counters.autoApprovals} auto-approval(s) · TTS ${activeLease.counters.ttsCharsSpent.toLocaleString()}/${activeLease.maxTtsChars.toLocaleString()} chars</div>
+            <button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="banner-stop-autopilot" disabled=${apStopping} onClick=${stopActiveAutopilot}>${apStopping ? "Stopping…" : "Stop Autopilot"}</button>
+          </div>`
+        : null
+    }
     <div class="ds-body">
     <main class=${tab}>
       ${notice ? html`<div class="ds-root ds-notice route-notice" role="note" data-tone="warn"><span class="ds-status" data-tone="warn" aria-hidden="true">!</span><div class="ds-grow">${notice}</div><button class="ds-btn ds-btn--sm" type="button" onClick=${() => setNotice(null)}>Dismiss</button></div>` : null}

@@ -1,19 +1,19 @@
 import { html, useEffect, useState } from "/vendor/preact-htm.module.js";
-import { media, post, useApi, useHashRoute } from "./core.js";
+import { Modal, media, post, useApi, useHashRoute } from "./core.js";
 import { CostHint } from "./cost.js";
 // demo-recording panel — Project tab (S5 part 5a, D48): the first step.
 // Facts (brief fields as a form, saved as a new brief version after a diff),
 // Findings (auto / use / ignore, with evidence) and Memory (brief history,
 // input log with mark outdated / restore, sources, working line).
 // Tool configuration — also project-scope overrides — lives in ⚙ Config.
-import { askText, confirmAsk, errorToast } from "./dialog.js";
+import { askText, confirmAsk, errorToast, toast } from "./dialog.js";
 import { KIND_ICON } from "./discovery-core.js";
 import { Discovery } from "./discovery.js";
 import { LoginCard } from "./login.js";
 import { VoiceInput } from "./voices.js";
 
 const PROJECT_EVENTS =
-  /^(brief|input|finding|project|stage|line|storyboard|take|vo|edit|discovery)\./;
+  /^(brief|input|finding|project|stage|line|storyboard|take|vo|edit|discovery|onboarding|autopilot)\./;
 
 // ---- facts editor building blocks ----
 
@@ -483,10 +483,187 @@ function Memory({ events, part }) {
 const GROUPS = [
   ["brief", "Brief"],
   ["discovery", "Discovery"],
+  ["autopilot", "Onboard & Autopilot"],
   ["sources", "Sources & context"],
   ["findings", "Findings"],
   ["history", "Project history"],
 ];
+
+/**
+ * Guided Onboarding (5-min recon + opinionated grill) and user-granted Autopilot first-cut runs (Item 38).
+ * Lives inside its own Project sub-group so the closed Project overview keeps its tight control budget.
+ */
+function AutopilotPanel({ events }) {
+  const { data, error, reload } = useApi(
+    "/api/autopilot",
+    events,
+    /^(onboarding|autopilot|project|config)\./,
+  );
+  const [maxMin, setMaxMin] = useState(null);
+  const [sourcesOnly, setSourcesOnly] = useState(false);
+  const [notes, setNotes] = useState("");
+  const [onboardBusy, setOnboardBusy] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [wallMin, setWallMin] = useState(null);
+  const [ttsCap, setTtsCap] = useState(null);
+  const [heals, setHeals] = useState(null);
+  const [qaFixes, setQaFixes] = useState(null);
+  const [apBusy, setApBusy] = useState(false);
+
+  if (error) return html`<section class="card error">${error}</section>`;
+  if (!data) return html`<section class="card muted">loading…</section>`;
+  if (!data.project) return html`<section class="card muted">No active project.</section>`;
+
+  const def = data.defaults;
+  const lease = data.lease;
+  const active = lease?.status === "active";
+  const recon = data.recon;
+  const effMaxMin = maxMin ?? def.reconMaxMin;
+  const effWallMin = wallMin ?? def.defaultWallMin;
+  const effTtsCap = ttsCap ?? def.maxTtsChars;
+  const effHeals = heals ?? def.maxAutoHeals;
+  const effQaFixes = qaFixes ?? def.maxQaFixPasses;
+
+  const startOnboard = async () => {
+    setOnboardBusy(true);
+    try {
+      await post("/api/onboard-start", {
+        project: data.project,
+        maxMin: Number(effMaxMin),
+        sourcesOnly,
+        notes,
+      });
+      toast(`Detailed onboarding started (max ${effMaxMin} min recon)`, { kind: "ok" });
+      setNotes("");
+      reload();
+    } catch (e) {
+      errorToast(e, "onboarding");
+    } finally {
+      setOnboardBusy(false);
+    }
+  };
+
+  const grantAutopilot = async () => {
+    setApBusy(true);
+    try {
+      await post("/api/autopilot-start", {
+        project: data.project,
+        maxWallMin: Number(effWallMin),
+        maxTtsChars: Number(effTtsCap),
+        maxAutoHeals: Number(effHeals),
+        maxQaFixPasses: Number(effQaFixes),
+      });
+      setModalOpen(false);
+      toast(`Autopilot granted (${effWallMin} min cap)`, { kind: "ok" });
+      reload();
+    } catch (e) {
+      errorToast(e, "autopilot");
+    } finally {
+      setApBusy(false);
+    }
+  };
+
+  const stopAutopilot = async () => {
+    setApBusy(true);
+    try {
+      await post("/api/autopilot-stop", { project: data.project, leaseId: lease?.id });
+      toast("Autopilot stopped", { kind: "info" });
+      reload();
+    } catch (e) {
+      errorToast(e, "autopilot");
+    } finally {
+      setApBusy(false);
+    }
+  };
+
+  return html`<div class="ds-stack" data-autopilot-panel>
+    <section class="card ds-stack" aria-label="Detailed onboarding">
+      <div class="ds-row-flex">
+        <h3>Detailed onboarding</h3>
+        <span class="ds-badge" data-tone="info">standalone or before Autopilot</span>
+      </div>
+      <p class="ds-small ds-muted">Runs a strictly time-bounded read-only recon pass (access/login check, attached context, optional public web research, fast nav crawl), then grills you on focus areas, audience, tone/voice, length &amp; settings.</p>
+      <div class="ds-row-flex">
+        <label class="ds-small">Recon cap (min)
+          <input class="ds-input ds-input--sm" type="number" min="1" max="15" data-field="recon-min" value=${effMaxMin} onInput=${(e) => setMaxMin(Number(e.target.value))} />
+        </label>
+        <label class="ds-check ds-small">
+          <input type="checkbox" data-field="recon-sources-only" checked=${sourcesOnly} onChange=${(e) => setSourcesOnly(e.target.checked)} />
+          Sources &amp; web only (skip app crawl)
+        </label>
+      </div>
+      <textarea class="ds-textarea ds-textarea--compact" rows="2" maxlength="1000" data-field="onboard-notes" placeholder="Optional kickoff notes (audience, focus areas, angles to try)…" value=${notes} onInput=${(e) => setNotes(e.target.value)}></textarea>
+      <div class="ds-row-flex">
+        <button class="ds-btn ds-btn--primary" type="button" data-act="start-onboard" disabled=${onboardBusy} onClick=${startOnboard}>${onboardBusy ? "Starting onboarding…" : "Run guided onboarding"}</button>
+        <${CostHint} />
+      </div>
+      ${
+        recon
+          ? html`<div class="ds-notice ds-stack" data-tone=${recon.access.state === "ok" || recon.mode === "sources-only" ? "info" : "warn"} data-recon-summary>
+              <div class="ds-row-flex">
+                <strong>Last recon</strong>
+                <span class="ds-badge" data-tone=${recon.access.state === "ok" ? "ok" : recon.access.state === "skipped" ? "neutral" : "warn"}>${recon.access.state}</span>
+                <span class="ds-small ds-muted">${recon.crawl.pagesVisited} page(s) · ${(recon.elapsedMs / 1000).toFixed(1)}s${recon.timedOut ? " (capped)" : ""}</span>
+              </div>
+              ${recon.recommendations.suggestedFocusAreas.length ? html`<p class="ds-small">Candidate focus areas: ${recon.recommendations.suggestedFocusAreas.join(" · ")}</p>` : null}
+            </div>`
+          : null
+      }
+    </section>
+
+    <section class="card ds-stack" aria-label="Autopilot first cut">
+      <div class="ds-row-flex">
+        <h3>Autopilot (“One Clean Run”)</h3>
+        <span class="ds-badge" data-tone=${active ? "accent" : lease?.status === "completed" ? "ok" : lease?.status === "blocked" ? "err" : "neutral"} data-lease-status=${lease?.status ?? "off"}>${active ? `Active · ${Math.ceil((data.remainingMs ?? 0) / 60000)}m left` : (lease?.status ?? "off")}</span>
+      </div>
+      <p class="ds-small ds-muted">Grants a time-bounded, spend-capped run lease that auto-approves intermediate stages (tagged <strong>Autopilot draft</strong>) and repairs recoverable recording/QA issues up to your caps. Final render always waits for your review, and login expiry, destructive actions, or leaking redactions stop immediately.</p>
+      ${
+        lease
+          ? html`<p class="ds-small ds-muted" data-lease-counters>Lease <code>${lease.id}</code> · ${lease.counters.autoApprovals} auto-approval(s) · ${lease.counters.takesStarted} take(s) · ${lease.counters.autoHeals}/${lease.maxAutoHeals} heals · ${lease.counters.qaFixPasses}/${lease.maxQaFixPasses} QA fix(es) · TTS ${lease.counters.ttsCharsSpent.toLocaleString()}/${lease.maxTtsChars.toLocaleString()} chars${lease.stopReason ? ` · ${lease.stopReason}` : ""}</p>`
+          : null
+      }
+      <div class="ds-row-flex">
+        ${
+          active
+            ? html`<button class="ds-btn ds-btn--danger" type="button" data-act="stop-autopilot" disabled=${apBusy} onClick=${stopAutopilot}>Stop Autopilot</button>`
+            : html`<button class="ds-btn ds-btn--primary" type="button" data-act="open-autopilot-modal" disabled=${apBusy} onClick=${() => setModalOpen(true)}>Start Autopilot first cut…</button>`
+        }
+      </div>
+    </section>
+
+    ${
+      modalOpen
+        ? html`<${Modal} title="Grant Autopilot run lease" onClose=${() => setModalOpen(false)}>
+            <div class="ds-stack" data-autopilot-modal>
+              <p class="ds-small">You are granting an explicit, time-bounded Autopilot lease for <strong>${data.project}</strong>. Intermediate stages (storyboard, recording, voice-over, annotations) auto-advance as <strong>Autopilot draft</strong>. Final render remains unapproved for your review.</p>
+              <label class="ds-field"><span class="ds-label">Overall wall-time limit</span>
+                <select class="ds-select" data-field="ap-wall-min" value=${String(effWallMin)} onChange=${(e) => setWallMin(Number(e.target.value))}>
+                  ${[15, 30, 45, 60].map((m) => html`<option key=${m} value=${String(m)}>${m} minutes</option>`)}
+                </select>
+              </label>
+              <div class="ds-row-flex">
+                <label class="ds-field"><span class="ds-label">Max TTS chars</span>
+                  <input class="ds-input ds-input--sm" type="number" min="0" max="200000" data-field="ap-tts-cap" value=${effTtsCap} onInput=${(e) => setTtsCap(Number(e.target.value))} />
+                </label>
+                <label class="ds-field"><span class="ds-label">Max auto-heals</span>
+                  <input class="ds-input ds-input--sm" type="number" min="0" max="5" data-field="ap-heals" value=${effHeals} onInput=${(e) => setHeals(Number(e.target.value))} />
+                </label>
+                <label class="ds-field"><span class="ds-label">Max QA fix passes</span>
+                  <input class="ds-input ds-input--sm" type="number" min="0" max="5" data-field="ap-qa-fixes" value=${effQaFixes} onInput=${(e) => setQaFixes(Number(e.target.value))} />
+                </label>
+              </div>
+              <p class="ds-small ds-muted">Always stops immediately on: expired login, destructive/cross-origin safety block, broken video/audio or leaking privacy redaction, or cap/time exhaustion.</p>
+              <div class="ds-row-flex">
+                <span class="ds-grow"></span>
+                <button class="ds-btn" type="button" onClick=${() => setModalOpen(false)}>Cancel</button>
+                <button class="ds-btn ds-btn--primary" type="button" data-act="confirm-autopilot" disabled=${apBusy} onClick=${grantAutopilot}>${apBusy ? "Granting…" : "Grant lease & start run"}</button>
+              </div>
+            </div>
+          </${Modal}>`
+        : null
+    }
+  </div>`;
+}
 const FIELD_OF = {
   persona: "persona",
   goal: "goal",
@@ -585,6 +762,7 @@ export function Project({ events }) {
     )}</div>
     ${group === "brief" ? html`<${Facts} events=${events} focus=${field} />` : null}
     ${group === "discovery" ? html`<${Discovery} events=${events} />` : null}
+    ${group === "autopilot" ? html`<${AutopilotPanel} events=${events} />` : null}
     ${group === "sources" ? html`<${Memory} events=${events} part="sources" />` : null}
     ${group === "findings" ? html`<${Findings} events=${events} />` : null}
     ${group === "history" ? html`<${Memory} events=${events} part="history" />` : null}

@@ -25,8 +25,8 @@ const PRE_PASS = {
   Annotations: 102,
   "Voice over": 46,
   Config: 58,
-  // 33: three more controls on purpose: (S7) "Log in…" on the Login card; "×" on the next-action band; and "Feedback" in the header
-  Project: 33,
+  // 34: four more controls on purpose: (S7) "Log in…" on the Login card; "×" on the next-action band; "Feedback" in the header; and "Onboard & Autopilot" group chip (Item 35b)
+  Project: 34,
   Storyboard: 22,
   Recording: 5,
 } as const;

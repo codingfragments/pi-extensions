@@ -76,11 +76,10 @@ export function runState(
   status: string | undefined,
   beingRecorded: boolean,
 ): "complete" | "recording" | "interrupted" | "failed" | "cancelled" {
-  if (beingRecorded) return "recording";
   if (status === "ok" || status === undefined) return "complete";
   if (status === "failed") return "failed";
   if (status === "cancelled") return "cancelled";
-  return "interrupted";
+  return beingRecorded ? "recording" : "interrupted";
 }
 
 /**

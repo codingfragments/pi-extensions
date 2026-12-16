@@ -224,12 +224,14 @@ test("Item 35 backend: fail-closed discard guards, numeric 999/1000 sort, monoto
       ["take-999", "take-1000"],
       "listTakes sorts numerically so take-1000 comes AFTER take-999",
     );
-    // runState checks beingRecorded BEFORE failed/cancelled
-    assert.equal(runState("failed", true), "recording");
-
-    // Fail-closed while ANY recording job is active (even on terminal metadata!)
+    // discardUnfinishedTake fails closed while ANY recording job is active or beingRecorded is true (even on terminal metadata!)
+    assert.equal(runState("cancelled", true), "cancelled");
     assert.throws(
       () => discardUnfinishedTake(proj.dir, "take-1000", { recordingActive: true }),
+      /while a recording is running/,
+    );
+    assert.throws(
+      () => discardUnfinishedTake(proj.dir, "take-1000", { beingRecorded: true }),
       /while a recording is running/,
     );
     // Missing / corrupt / unrecognized status rejected

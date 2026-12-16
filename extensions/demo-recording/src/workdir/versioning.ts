@@ -61,7 +61,34 @@ export function writeNextVersion(
   throw new Error(`could not allocate a new version in ${dir} after ${MAX_RETRIES} attempts`);
 }
 
-/** Create the next numbered directory `<prefix><NNN>` (e.g. `take-001`). Never reuses one. */
+const HIGHWATER_FILE = ".highwater";
+
+/** Record a monotonic version high-water mark so deleting the newest directory never reuses its number. */
+export function recordHighWater(parent: string, version: number): void {
+  if (!Number.isInteger(version) || version < 1) return;
+  fs.mkdirSync(parent, { recursive: true });
+  const file = path.join(parent, HIGHWATER_FILE);
+  let cur = 0;
+  try {
+    if (fs.existsSync(file)) cur = Number(fs.readFileSync(file, "utf8").trim()) || 0;
+  } catch {
+    cur = 0;
+  }
+  if (version > cur) writeFileAtomic(file, `${version}\n`);
+}
+
+function readHighWater(parent: string): number {
+  const file = path.join(parent, HIGHWATER_FILE);
+  try {
+    if (!fs.existsSync(file)) return 0;
+    const n = Number(fs.readFileSync(file, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Create the next numbered directory `<prefix><NNN>` (e.g. `take-001`). Never reuses one, even after discard. */
 export function createNextNumberedDir(parent: string, prefix: string, pad = 3): Versioned {
   fs.mkdirSync(parent, { recursive: true });
   const re = new RegExp(`^${escapeRe(prefix)}(\\d+)$`);
@@ -70,11 +97,13 @@ export function createNextNumberedDir(parent: string, prefix: string, pad = 3): 
     .map((name) => re.exec(name)?.[1])
     .filter((n): n is string => n !== undefined)
     .map(Number);
-  let next = (existing.length ? Math.max(...existing) : 0) + 1;
+  const maxSeen = Math.max(readHighWater(parent), existing.length ? Math.max(...existing) : 0);
+  let next = maxSeen + 1;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++, next++) {
     const dir = path.join(parent, `${prefix}${String(next).padStart(pad, "0")}`);
     try {
       fs.mkdirSync(dir); // non-recursive: fails with EEXIST if a racer won
+      recordHighWater(parent, next);
       return { version: next, file: dir };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;

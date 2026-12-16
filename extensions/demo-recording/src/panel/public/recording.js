@@ -483,17 +483,27 @@ export function Recording({ events, stages }) {
   // production line, else the newest
   const show = (t) => go({ screen: "recording", version: t.version }, { replace: true });
   const discardTake = async (t) => {
+    const project = data.project;
+    const unsent = (t.notes ?? []).filter((n) => !n.sent).length;
+    const noteWarn = unsent
+      ? ` This will also delete ${unsent} saved unsent recommendation/note${unsent === 1 ? "" : "s"} on ${t.id}.`
+      : "";
     if (
       !(await confirmAsk({
-        title: `Discard unfinished ${t.id}?`,
-        text: `${t.id} (${t.state}) will be removed from disk, including its partial logs and diagnostics. Completed takes are untouched.`,
+        title: `Discard unfinished ${t.id} in ${project}?`,
+        text: `${t.id} (${t.state}, project "${project}") will be removed from disk, including its partial logs and diagnostics.${noteWarn} Completed takes are untouched.`,
         confirmLabel: "Discard take",
         danger: true,
       }))
     )
       return;
     try {
-      const res = await post("/api/take-discard", { take: t.id });
+      const res = await post("/api/take-discard", {
+        take: t.id,
+        project,
+        startedAt: t.startedAt ?? null,
+        confirmLoseNotes: unsent > 0,
+      });
       const freed = res?.freedBytes ? ` (${(res.freedBytes / 1e6).toFixed(1)} MB freed)` : "";
       toast(`Discarded ${t.id}${freed}`, { kind: "ok" });
       if (routeVersion === t.version) go({ screen: "recording" }, { replace: true });

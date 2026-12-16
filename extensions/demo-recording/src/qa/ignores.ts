@@ -9,6 +9,7 @@
  */
 
 import fs from "node:fs";
+import type { DemoRecConfig } from "../config.ts";
 import type { RenderRecord } from "../render/store.ts";
 import { readRender, saveRecord } from "../render/store.ts";
 import { readState, updateState } from "../workdir/state.ts";
@@ -62,22 +63,25 @@ export function applyIgnores(
   rec: Pick<RenderRecord, "version" | "voVersion" | "take">,
   items: QaItem[],
   now = new Date(),
+  config?: Pick<DemoRecConfig, "length">,
 ): { ended: QaIgnore[] } {
   clearApplied(items);
   const ignores = activeIgnores(projectDir);
   if (!ignores.length) return { ended: [] };
-  const keyOf = (it: QaItem) => contentKey(projectDir, rec, it.check, it.scene);
+  const keyOf = (it: QaItem) => contentKey(projectDir, rec, it.check, it.scene, config);
   // an ignore whose content changed has ended, whether or not its finding shows up again
   const ended: QaIgnore[] = [];
   for (const ig of ignores) {
     if (ig.scope === "project" || ig.contentKey === undefined) continue;
-    const key = contentKey(projectDir, rec, ig.check, ig.scene);
+    const key = contentKey(projectDir, rec, ig.check, ig.scene, config);
     if (key !== ig.contentKey) {
       ig.endedAt = now.toISOString();
       ig.endedWhy =
         ig.check === "footage"
           ? `the take changed (render v${rec.version})`
-          : `the narration of ${ig.scene ?? "its scene"} changed (render v${rec.version})`;
+          : ig.check === "length"
+            ? `the brief's target length budget changed (render v${rec.version})`
+            : `the narration of ${ig.scene ?? "its scene"} changed (render v${rec.version})`;
       ended.push(ig);
     }
   }
@@ -118,12 +122,13 @@ export function refreshQa(
   projectDir: string,
   version: number,
   now = new Date(),
+  config?: Pick<DemoRecConfig, "length">,
 ): { report: QaReport; summary: QaSummary } {
   const rec = readRender(projectDir, version);
   const file = qaFile(projectDir, version);
   if (!rec || !fs.existsSync(file)) throw new Error(`render v${version} has no QA report`);
   const report = JSON.parse(fs.readFileSync(file, "utf8")) as QaReport;
-  applyIgnores(projectDir, rec, report.items, now);
+  applyIgnores(projectDir, rec, report.items, now, config);
   fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
   const summary = summarize(report.items, report.createdAt);
   rec.qa = summary;
@@ -141,6 +146,7 @@ export function addIgnore(
     reason: string;
     by: QaIgnore["by"];
     now?: Date;
+    config?: Pick<DemoRecConfig, "length">;
   },
 ): { ignore: QaIgnore; summary: QaSummary } {
   const now = o.now ?? new Date();
@@ -158,7 +164,11 @@ export function addIgnore(
     throw new Error('scope is "finding", "scene" or "project"');
   if (o.reason.trim().length < 3)
     throw new Error("a reason is required: why is it fine to leave this alone?");
-  if (o.scope !== "project" && !it.scene)
+  if (o.scope === "scene" && !it.scene)
+    throw new Error(
+      `${o.itemId} belongs to no scene: ignore it as a finding or for the whole project`,
+    );
+  if (o.scope === "finding" && !it.scene && it.check !== "length")
     throw new Error(`${o.itemId} belongs to no scene: ignore it for the whole project`);
   if (o.scope === "finding" && !it.identity)
     throw new Error(`${o.itemId} has no identity (an older report): re-run QA first`);
@@ -179,7 +189,7 @@ export function addIgnore(
           ? { finding: { identity: it.identity, message: it.message.slice(0, 200) } }
           : {}),
         ...(o.scope !== "project"
-          ? { contentKey: contentKey(projectDir, rec, it.check, it.scene) }
+          ? { contentKey: contentKey(projectDir, rec, it.check, it.scene, o.config) }
           : {}),
         reason: o.reason.trim().slice(0, 500),
         createdAt: now.toISOString(),
@@ -192,7 +202,7 @@ export function addIgnore(
     { render: o.version, item: o.itemId, scope: o.scope },
     now,
   );
-  const { summary } = refreshQa(projectDir, o.version, now);
+  const { summary } = refreshQa(projectDir, o.version, now, o.config);
   return { ignore: created as QaIgnore, summary };
 }
 

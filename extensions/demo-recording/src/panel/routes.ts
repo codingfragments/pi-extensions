@@ -7,10 +7,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { readAnnotations } from "../annotations/file.ts";
-import { plannedFor, timingInputs } from "../budget/project.ts";
+import { plannedFor, savePlannedFor, timingInputs } from "../budget/project.ts";
 import type { EventBus } from "../bus.ts";
 import { type ConfidenceSummary, formatConfidence } from "../confidence/level.ts";
-import { storyboardConfidence } from "../confidence/storyboard.ts";
+import {
+  readStoryboardChecks,
+  storyboardConfidence,
+  writeStoryboardChecks,
+} from "../confidence/storyboard.ts";
 import { normText, voBase, voConfidence } from "../confidence/vo.ts";
 import type { DemoRecConfig } from "../config.ts";
 import { reportFor, reportVersions } from "../discovery/report.ts";
@@ -23,7 +27,7 @@ import {
   storyboardVersions,
   updateSceneTime,
 } from "../storyboard/store.ts";
-import { storyboardTiming } from "../storyboard/timing.ts";
+import { holdShare, storyboardTiming } from "../storyboard/timing.ts";
 import { listTakes } from "../tools/take.ts";
 import { capText } from "../util/events.ts";
 import { wordDiff } from "../util/worddiff.ts";
@@ -510,18 +514,37 @@ export function panelRoutes(deps: RouteDeps): {
         const version = intField(body, "version");
         const scene = typeof body.scene === "string" ? body.scene.trim() : "";
         if (!scene) throw new Error('"scene" is required');
-        if (body.time !== null && body.time !== undefined && typeof body.time !== "string") {
+        if (!Object.prototype.hasOwnProperty.call(body, "time")) {
+          throw new Error('"time" is required (duration string or null to clear)');
+        }
+        if (body.time !== null && typeof body.time !== "string") {
           throw new Error('"time" must be a duration string (e.g. "45s", "1:15") or null to clear');
         }
-        const timeRaw = body.time === undefined || body.time === null ? null : body.time;
-        const stored = updateSceneTime(p.dir, version, scene, timeRaw);
+        const stored = updateSceneTime(p.dir, version, scene, body.time);
+        // Preserve timing projection metadata (`vN.length.json`) and discovery target checks (`vN.checks.json`)!
+        const cfgNow = deps.config?.();
+        if (cfgNow) {
+          const inputs = timingInputs(p.dir, cfgNow);
+          const timing = storyboardTiming(stored.storyboard, inputs);
+          if (inputs.budget) {
+            savePlannedFor(p.dir, stored.version, inputs.budget, {
+              finalMs: timing.final.ms,
+              verdict: timing.verdict,
+              ...(timing.words ? { words: timing.words } : {}),
+              holdShare: holdShare(timing),
+            });
+          }
+        }
+        const prevChecks = readStoryboardChecks(p.dir, version);
+        if (prevChecks) writeStoryboardChecks(p.dir, stored.version, prevChecks);
+
         const updated = stored.storyboard.scenes.find((s) => s.id === scene);
         recordInput(p.dir, {
           stage: "storyboard",
           version: stored.version,
           source: "panel",
           kind: "review",
-          text: `edited ${scene} time to ${updated?.time ? `${Math.round(updated.time / 1000)}s` : "auto"} (v${version} → v${stored.version})`,
+          text: `edited ${scene} time to ${updated?.time ? `${+(updated.time / 1000).toFixed(3)}s` : "auto"} (v${version} → v${stored.version})`,
           refs: [`storyboard/v${stored.version}.yaml`],
         });
         deps.bus.publish(

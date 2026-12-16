@@ -90,14 +90,16 @@ function Timing({ timing }) {
   </div>`;
 }
 
-/** Concise input-friendly duration (`45s`, `2m`, `1:15`) that round-trips cleanly through `parseDuration`. */
+/** Concise input-friendly duration (`1.5s`, `45s`, `2min`, `1:15`) that round-trips losslessly through `parseDuration`. */
 const timeFieldValue = (ms) => {
   if (ms === undefined || ms === null) return "";
-  const sec = Math.max(1, Math.round(ms / 1000));
+  const clamped = Math.max(1000, Math.round(ms));
+  if (clamped % 1000 !== 0) return `${+(clamped / 1000).toFixed(3)}s`;
+  const sec = clamped / 1000;
   if (sec < 60) return `${sec}s`;
   const m = Math.floor(sec / 60);
   const s = sec % 60;
-  return s === 0 ? `${m}m` : `${m}:${String(s).padStart(2, "0")}`;
+  return s === 0 ? `${m}min` : `${m}:${String(s).padStart(2, "0")}`;
 };
 
 function SceneInspector({
@@ -121,7 +123,7 @@ function SceneInspector({
   useEffect(() => {
     setEditingTime(false);
     setTimeInput(timeFieldValue(ms?.timeMs));
-  }, [version, scene.id, ms?.timeMs]);
+  }, [version, scene.id, ms?.timeMs, readOnly]);
   const choose = (status) => onReview(scene.id, status, note);
   const saveTime = async () => {
     if (timeBusy) return;
@@ -163,7 +165,7 @@ function SceneInspector({
       <${ConfPill} c=${conf} long />
     </div>
     ${
-      editingTime
+      editingTime && !readOnly
         ? html`<div class="ds-row-flex" data-scene-time-editor>
             <input class="ds-input ds-input--sm" type="text" data-field="scene-time" aria-label=${`Target time for ${scene.id}`} placeholder="e.g. 45s, 1:15, or blank for auto" value=${timeInput} onInput=${(e) => setTimeInput(e.target.value)} onKeyDown=${(
               e,

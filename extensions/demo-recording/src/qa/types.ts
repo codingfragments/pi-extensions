@@ -196,8 +196,11 @@ export interface QaReport {
   /** The stage version these findings belong to (P1a Q1b); `render` and `version` are the same for a render's QA. */
   stage?: "render";
   version?: number;
-  /** How much of the narration was actually measured: N of M anchors were found in the transcript. */
-  coverage?: { anchors: { measured: number; total: number } };
+  /** Coverage of optional / measurable checks (anchors found, whether a length budget was evaluated). */
+  coverage?: {
+    anchors?: { measured: number; total: number };
+    length?: { evaluated: boolean; verdict?: "short" | "fits" | "long" };
+  };
 }
 
 export type QaStatus = "pass" | "blocked" | "confirmed" | "error";

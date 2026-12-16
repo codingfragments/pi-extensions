@@ -28,20 +28,27 @@ export interface TakeInfo {
 export function listTakes(projectDir: string): TakeInfo[] {
   const dir = path.join(projectDir, "takes");
   if (!fs.existsSync(dir)) return [];
-  return fs
+  const out: TakeInfo[] = [];
+  const ids = fs
     .readdirSync(dir)
     .filter((d) => /^take-\d+$/.test(d) && fs.existsSync(path.join(dir, d, "take.json")))
-    .sort()
-    .map((id) => {
+    .sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)));
+  for (const id of ids) {
+    try {
       const m = JSON.parse(fs.readFileSync(path.join(dir, id, "take.json"), "utf8"));
-      return {
+      if (!m || typeof m !== "object") continue;
+      out.push({
         id,
         status: m.status,
         storyboardVersion: m.storyboardVersion,
         durationMs: m.durationMs,
         startedAt: m.startedAt,
-      };
-    });
+      });
+    } catch {
+      // ignore corrupt take.json so one damaged take never breaks the list
+    }
+  }
+  return out;
 }
 
 /** Latest complete take of the approved storyboard (or of any version). */

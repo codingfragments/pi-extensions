@@ -293,6 +293,7 @@ export function renderRoutes(rt: Runtime): {
           scope: body.scope as IgnoreScope,
           reason: String(body.reason ?? ""),
           by: "panel",
+          config: rt.getConfig(),
         });
         const rec = readRender(p.dir, v);
         const what = `${ignore.check}${ignore.kind ? `/${ignore.kind}` : ""}${ignore.scene ? ` in ${ignore.scene}` : ""}`;

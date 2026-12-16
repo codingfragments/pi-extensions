@@ -485,6 +485,7 @@ export async function checkMedia(
     (c.rec.variants[0]?.durationSec ?? c.t.totals.fullMs / 1000) * 1000,
   );
   let lastEmit = 0;
+  let maxFrac = 0;
   const r = await run(
     "ffmpeg",
     [
@@ -509,13 +510,14 @@ export async function checkMedia(
               const now = Date.now();
               if (!p.end && now - lastEmit < 400) return;
               lastEmit = now;
-              const frac = p.end ? 1 : Math.min(0.99, Math.max(0, p.outTimeMs / expectedMs));
+              const raw = p.end ? 1 : Math.min(0.99, Math.max(0, p.outTimeMs / expectedMs));
+              maxFrac = Math.max(maxFrac, raw);
               const remMs = Math.max(0, expectedMs - p.outTimeMs);
               const etaSec =
                 !p.end && p.speed !== null && p.speed > 0.05
                   ? Math.round(remMs / 1000 / p.speed)
                   : undefined;
-              onProgress(frac, etaSec);
+              onProgress(maxFrac, etaSec);
             },
           }
         : {}),
@@ -683,28 +685,42 @@ export function checkAnnotations(c: Ctx): QaItem[] {
   return items;
 }
 
+export interface LengthCheckResult {
+  evaluated: boolean;
+  verdict?: "short" | "fits" | "long";
+  items: QaItem[];
+}
+
 /**
  * Compare the rendered final's duration against the project's length budget (Item 35, R3-25).
- * Returns a `warning` (`high: true`, never a hard stop) when outside `[floorSec, ceilingSec]`,
- * and `[]` when it fits or no valid budget is configured.
+ * Returns explicit `evaluated` coverage so UI never displays a green pass when no budget existed.
  */
-export function checkLength(c: Ctx): QaItem[] {
+export function evaluateLengthCheck(c: Ctx): LengthCheckResult {
   const budget = projectBudget(c.projectDir, c.config);
-  if (!budget || budget.conflict) return [];
+  if (!budget || budget.conflict) return { evaluated: false, items: [] };
   const durSec = c.rec.variants[0]?.durationSec ?? c.t.totals.fullMs / 1000;
-  if (!Number.isFinite(durSec) || durSec <= 0) return [];
+  if (!Number.isFinite(durSec) || durSec <= 0) return { evaluated: false, items: [] };
   const v = lengthVerdict(durSec, budget);
-  if (v === "fits") return [];
-  return [
-    {
-      id: "",
-      check: "length",
-      level: "warning",
-      high: true,
-      identity: { kind: v },
-      message: `${againstBudget(durSec, budget, "rendered final")} — adjust the storyboard/narration or update Target length in the brief`,
-    },
-  ];
+  if (v === "fits") return { evaluated: true, verdict: "fits", items: [] };
+  return {
+    evaluated: true,
+    verdict: v,
+    items: [
+      {
+        id: "",
+        check: "length",
+        level: "warning",
+        high: true,
+        identity: { kind: v },
+        message: `${againstBudget(durSec, budget, "rendered final")} — adjust the storyboard/narration or update Target length in the brief`,
+      },
+    ],
+  };
+}
+
+/** Convenience wrapper returning just the `QaItem[]` findings of the length check. */
+export function checkLength(c: Ctx): QaItem[] {
+  return evaluateLengthCheck(c).items;
 }
 
 export interface QaProgress {
@@ -722,6 +738,7 @@ export async function runQa(o: {
   signal?: AbortSignal;
   onProgress?: (p: QaProgress) => void;
 }): Promise<QaSummary> {
+  if (o.signal?.aborted) throw new Error("QA cancelled");
   const v = o.rec.variants[0];
   if (!v) throw new Error(`render v${o.rec.version} has no variants`);
   const full = path.join(o.projectDir, v.dir, v.files.full);
@@ -742,20 +759,21 @@ export async function runQa(o: {
   };
   const previous = readQa(o.projectDir, o.rec.version);
   const totalSteps = 6;
-  const emit = (done: number, label: string) =>
-    o.onProgress?.({
-      done: +Math.min(totalSteps, Math.max(0, done)).toFixed(3),
-      total: totalSteps,
-      label,
-    });
+  let highWater = 0;
+  const emit = (done: number, label: string) => {
+    const clamped = +Math.min(totalSteps, Math.max(0, done)).toFixed(3);
+    highWater = Math.max(highWater, clamped);
+    o.onProgress?.({ done: highWater, total: totalSteps, label });
+  };
 
   emit(0.1, "checking narration sync…");
   const drift = await checkDrift(c);
   emit(1.2, "checking values, footage & length budget…");
   const valueItems = checkValues(c);
   const footageItems = checkFootage(c);
-  const lengthItems = checkLength(c);
+  const lengthRes = evaluateLengthCheck(c);
   emit(2, "scanning picture & audio…");
+  if (o.signal?.aborted) throw new Error("QA cancelled");
   const mediaItems = await checkMedia(c, (frac, etaSec) => {
     const pct = Math.round(frac * 100);
     const eta = etaSec !== undefined && etaSec >= 1 ? ` · ~${etaSec}s left` : "";
@@ -773,7 +791,7 @@ export async function runQa(o: {
   const items = [
     ...valueItems,
     ...footageItems,
-    ...lengthItems,
+    ...lengthRes.items,
     ...drift.items,
     ...mediaItems,
     ...integrityItems,
@@ -794,7 +812,22 @@ export async function runQa(o: {
     if (same?.confirmed) it.confirmed = same.confirmed;
   });
   // What you decided to leave alone covers its findings again, and ends when its content changed (Q2)
-  applyIgnores(o.projectDir, o.rec, items);
+  applyIgnores(o.projectDir, o.rec, items, new Date(), o.config);
+  const coverage: NonNullable<QaReport["coverage"]> = {
+    ...(drift.diagnostics
+      ? {
+          anchors: {
+            measured: drift.diagnostics.anchors.filter((a) => a.measuredDriftMs !== undefined)
+              .length,
+            total: drift.diagnostics.anchors.length,
+          },
+        }
+      : {}),
+    length: {
+      evaluated: lengthRes.evaluated,
+      ...(lengthRes.verdict ? { verdict: lengthRes.verdict } : {}),
+    },
+  };
   const report: QaReport = {
     render: o.rec.version,
     variant: v.key,
@@ -804,17 +837,7 @@ export async function runQa(o: {
     ...(drift.diagnostics ? { diagnostics: drift.diagnostics } : {}),
     stage: "render",
     version: o.rec.version,
-    ...(drift.diagnostics
-      ? {
-          coverage: {
-            anchors: {
-              measured: drift.diagnostics.anchors.filter((a) => a.measuredDriftMs !== undefined)
-                .length,
-              total: drift.diagnostics.anchors.length,
-            },
-          },
-        }
-      : {}),
+    coverage,
   };
   for (const it of report.items) {
     it.stage = "render";
@@ -825,10 +848,11 @@ export async function runQa(o: {
     path.join(o.projectDir, "render", `v${o.rec.version}`, "qa-report.md"),
     formatQaMarkdown(report),
   );
+  emit(totalSteps, "done");
   return summarize(items, report.createdAt);
 }
 
-/** Never throws: a failing QA becomes status "error" on the record. */
+/** Never throws on normal QA errors (becomes status "error"); rethrows cancellation so prior valid QA reports are never overwritten on abort. */
 export async function runQaSafe(o: {
   projectDir: string;
   config: DemoRecConfig;
@@ -839,6 +863,7 @@ export async function runQaSafe(o: {
   try {
     return await runQa(o);
   } catch (err) {
+    if (o.signal?.aborted) throw err;
     return {
       status: "error",
       blocking: 0,

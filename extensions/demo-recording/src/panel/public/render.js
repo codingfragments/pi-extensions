@@ -532,13 +532,14 @@ function QaSection({ r, onSeek, reload, events }) {
   const status = r.qa?.status;
   // The checks that found nothing, in plain words. Only said when the report exists and the check could run.
   const found = new Set(items.map((i) => i.check));
+  const lengthEvaluated = rep?.report?.coverage?.length?.evaluated === true;
   const passed = [
     ["values", "Every narrated value is on the page"],
     ["footage", "No error message or console error in the footage that is used"],
     ["drift", "The narration lands on its moments"],
     ["media", "No frozen, black or silent stretches"],
     ["annotations", "Annotations and redactions are in place"],
-    ["length", "Rendered length fits the brief's target budget"],
+    ...(lengthEvaluated ? [["length", "Rendered length fits the brief's target budget"]] : []),
   ]
     .filter(([c]) => !found.has(c))
     .map(([check, text]) => ({ check, text }));
@@ -549,7 +550,7 @@ function QaSection({ r, onSeek, reload, events }) {
   return html`<div class=${`qa-section ${status ?? "none"}`}>
     <div class="row">
       <b>${status ? QA_LABEL[status] : "QA not run"}</b>
-      ${r.qa && status !== "error" ? html`<span class="muted small-text">${r.qa.blocking} hard stop${r.qa.blocking === 1 ? "" : "s"}${r.qa.confirmed ? ` (${r.qa.confirmed} confirmed)` : ""} · ${r.qa.high ?? 0} need${(r.qa.high ?? 0) === 1 ? "s" : ""} your eyes · ${r.qa.warnings - (r.qa.high ?? 0)} other warning${r.qa.warnings - (r.qa.high ?? 0) === 1 ? "" : "s"} · ${r.qa.info} info${rep?.report && !rep.report.whisper ? " · sync not checked (no Whisper)" : ""}${rep?.report?.coverage ? ` · sync measured at ${rep.report.coverage.anchors.measured} of ${rep.report.coverage.anchors.total} anchors` : ""}</span>` : null}
+      ${r.qa && status !== "error" ? html`<span class="muted small-text">${r.qa.blocking} hard stop${r.qa.blocking === 1 ? "" : "s"}${r.qa.confirmed ? ` (${r.qa.confirmed} confirmed)` : ""} · ${r.qa.high ?? 0} need${(r.qa.high ?? 0) === 1 ? "s" : ""} your eyes · ${r.qa.warnings - (r.qa.high ?? 0)} other warning${r.qa.warnings - (r.qa.high ?? 0) === 1 ? "" : "s"} · ${r.qa.info} info${rep?.report && !rep.report.whisper ? " · sync not checked (no Whisper)" : ""}${rep?.report?.coverage?.anchors ? ` · sync measured at ${rep.report.coverage.anchors.measured} of ${rep.report.coverage.anchors.total} anchors` : ""}</span>` : null}
       ${status === "error" ? html`<span class="small-text error">${r.qa.error}</span>` : null}
       <span class="grow"></span>
       ${r.qa ? html`<button class="ds-btn ds-btn--ghost" onClick=${() => openChecks({ stage: "render", version: r.version })}>All checks…</button>` : null}

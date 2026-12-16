@@ -258,19 +258,21 @@ export async function encodeMaster(
   const expectedMs = Math.max(1, (total / Math.max(1, opts.fps)) * 1000);
   fs.writeFileSync(script, buildConcatScript(runs, opts.fps));
   let lastEmit = 0;
+  let maxFrac = 0;
   const onProgress = opts.onProgress
     ? (p: { outTimeMs: number; speed: number | null; end: boolean }) => {
         const now = Date.now();
         if (!p.end && now - lastEmit < 400) return;
         lastEmit = now;
-        const fraction = p.end ? 1 : Math.min(0.99, Math.max(0, p.outTimeMs / expectedMs));
+        const raw = p.end ? 1 : Math.min(0.99, Math.max(0, p.outTimeMs / expectedMs));
+        maxFrac = Math.max(maxFrac, raw);
         const remMs = Math.max(0, expectedMs - p.outTimeMs);
         const etaSec =
           !p.end && p.speed !== null && p.speed > 0.05
             ? Math.round(remMs / 1000 / p.speed)
             : undefined;
         opts.onProgress?.({
-          fraction,
+          fraction: maxFrac,
           outTimeMs: p.outTimeMs,
           ...(p.speed !== null ? { speed: p.speed } : {}),
           ...(etaSec !== undefined ? { etaSec } : {}),

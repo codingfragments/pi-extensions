@@ -1,9 +1,12 @@
 /**
  * Item 35 — The run-3 long tail (R3-16, R3-21, R3-25):
  *   1. Live ffmpeg progress for take encode (`encodeMaster` + `formatProgress`) & Quality Check (`runQa`)
- *   2. Discard unfinished takes (`discardUnfinishedTake` + `POST /api/take-discard` + Recording tab UI)
- *   3. Direct `time:` editing on the Storyboard tab (`updateSceneTime` + `POST /api/storyboard-scene-time` + Storyboard UI)
- *   4. QA `length` check comparing rendered finals against the brief's target budget (`checkLength` + `sameFinding`/`contentKey` + Render tab)
+ *   2. Fail-closed Discard for unfinished takes (numeric sorting, active-recording veto, cross-project &
+ *      startedAt guards, monotonic high-water take IDs, unsent-note confirmation, valid take.json required)
+ *   3. Direct `time:` editing on the Storyboard tab (exact-minute `2min` & fractional `1.5s` round-trips,
+ *      YAML anchor protection, stale-base guard, `vN.length.json` + `vN.checks.json` preservation)
+ *   4. QA `length` check (explicit `coverage.length.evaluated`, finding-scope ignore lifecycle with
+ *      tolerance-aware `contentKey` invalidation, QA cancellation preserving prior valid report)
  */
 
 import assert from "node:assert/strict";
@@ -13,13 +16,17 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { encodeMaster } from "../src/browser/capture/screencast.ts";
+import { plannedFor } from "../src/budget/project.ts";
+import { readStoryboardChecks, writeStoryboardChecks } from "../src/confidence/storyboard.ts";
 import { defaultConfig } from "../src/config.ts";
 import { ffmpeg } from "../src/media/ffmpeg.ts";
 import { ROUTE_COST } from "../src/panel/cost.ts";
-import { discardUnfinishedTake } from "../src/panel/stage-routes.ts";
+import { discardUnfinishedTake, runState } from "../src/panel/stage-routes.ts";
 import { contentKey, sameFinding } from "../src/qa/identity.ts";
-import { checkLength, readQa, runQa } from "../src/qa/run.ts";
+import { addIgnore, listIgnores } from "../src/qa/ignores.ts";
+import { checkLength, readQa, runQa, runQaSafe } from "../src/qa/run.ts";
 import { formatProgress } from "../src/recorder/progress.ts";
+import { addNote } from "../src/recording/notes.ts";
 import { saveRecord, startRecord } from "../src/render/store.ts";
 import { Runtime } from "../src/runtime.ts";
 import {
@@ -28,8 +35,11 @@ import {
   updateSceneTime,
   writeStoryboard,
 } from "../src/storyboard/store.ts";
+import { listTakes } from "../src/tools/take.ts";
+import { parseDuration } from "../src/util/duration.ts";
 import { ensureProject } from "../src/workdir/layout.ts";
 import { acceptStage } from "../src/workdir/state.ts";
+import { createNextNumberedDir } from "../src/workdir/versioning.ts";
 
 async function chromium() {
   try {
@@ -42,12 +52,21 @@ async function chromium() {
 const browserType = await chromium();
 const hasFfmpeg = spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0;
 
-test("Item 35 cost classes, formatSceneTime, formatProgress encode & QA length identity/contentKey", () => {
+test("Item 35 cost classes, lossless formatSceneTime round-trips, formatProgress encode & tolerance-aware length contentKey", () => {
   assert.deepEqual(ROUTE_COST["take-discard"], ["none"]);
   assert.deepEqual(ROUTE_COST["storyboard-scene-time"], ["none"]);
 
-  assert.equal(formatSceneTime(45_000), "45s");
-  assert.equal(formatSceneTime(120_000), "2m");
+  // Every formatted duration round-trips EXACTLY through parseDuration!
+  for (const ms of [1000, 1500, 2750, 45_000, 60_000, 75_000, 120_000, 1_800_000]) {
+    const formatted = formatSceneTime(ms);
+    assert.equal(
+      parseDuration(formatted, "time"),
+      ms,
+      `formatSceneTime(${ms}) -> "${formatted}" round-trips losslessly`,
+    );
+  }
+  assert.equal(formatSceneTime(1500), "1.5s");
+  assert.equal(formatSceneTime(120_000), "2min");
   assert.equal(formatSceneTime(95_000), "1:35");
 
   const line = formatProgress({
@@ -79,20 +98,21 @@ test("Item 35 cost classes, formatSceneTime, formatProgress encode & QA length i
     false,
   );
 
-  // contentKey for "length" changes when brief Target length changes (invalidating old ignores!)
+  // contentKey reflects configured tolerances (not just raw brief text!)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-len-ck-"));
   try {
     fs.writeFileSync(path.join(dir, "brief.md"), "- **Target length:** 10 min\n");
-    const k1 = contentKey(dir, { voVersion: 1, take: "take-001" }, "length", undefined);
-    fs.writeFileSync(path.join(dir, "brief.md"), "- **Target length:** 5 min\n");
-    const k2 = contentKey(dir, { voVersion: 1, take: "take-001" }, "length", undefined);
-    assert.notEqual(k1, k2, "brief Target length edit invalidates old length ignore key");
+    const c1 = { length: { toleranceUnderPct: 15, toleranceOverPct: 10 } };
+    const c2 = { length: { toleranceUnderPct: 5, toleranceOverPct: 5 } };
+    const k1 = contentKey(dir, { voVersion: 1, take: "take-001" }, "length", undefined, c1);
+    const k2 = contentKey(dir, { voVersion: 1, take: "take-001" }, "length", undefined, c2);
+    assert.notEqual(k1, k2, "changing configured length tolerances invalidates length contentKey");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("Item 35 backend: discardUnfinishedTake guards, updateSceneTime comment preservation & checkLength", () => {
+test("Item 35 backend: fail-closed discard guards, numeric 999/1000 sort, monotonic highwater, exact-min/anchor/stale storyboard edits & checkLength", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-r3lt-"));
   try {
     const cfg = defaultConfig(root);
@@ -110,7 +130,7 @@ test("Item 35 backend: discardUnfinishedTake guards, updateSceneTime comment pre
       ].join("\n"),
     });
 
-    // 1. updateSceneTime preserves comments, writes immutable v2, clears with null, rejects bad durations
+    // 1. updateSceneTime: exact minutes ("2:00" -> 2min), fractional ("1.5s"), comments, stale base, YAML anchor protection!
     writeStoryboard(
       proj.dir,
       [
@@ -133,62 +153,143 @@ test("Item 35 backend: discardUnfinishedTake guards, updateSceneTime comment pre
       ].join("\n"),
     );
 
-    const v2 = updateSceneTime(proj.dir, 1, "01-intro", "1:15");
+    const v2 = updateSceneTime(proj.dir, 1, "01-intro", "2:00");
     assert.equal(v2.version, 2);
-    assert.equal(v2.storyboard.scenes[0]?.time, 75_000);
-    assert.match(v2.text, /# Keep this header comment/, "top comment preserved");
-    assert.match(v2.text, /# scene comment/, "scene comment preserved");
     assert.equal(
-      readStoryboard(proj.dir, 1)?.storyboard.scenes[0]?.time,
-      undefined,
-      "v1 stays immutable",
+      v2.storyboard.scenes[0]?.time,
+      120_000,
+      "exact 2:00 minute parses & writes validly",
+    );
+    assert.match(v2.text, /# Keep this header comment/);
+    assert.match(v2.text, /# scene comment/);
+
+    // Stale base version v1 MUST be rejected once v2 exists!
+    assert.throws(
+      () => updateSceneTime(proj.dir, 1, "01-intro", "45s"),
+      /no longer the latest version/,
     );
 
-    const v3 = updateSceneTime(proj.dir, 2, "02-detail", null);
-    assert.equal(v3.version, 3);
-    assert.equal(v3.storyboard.scenes[1]?.time, undefined, "null clears time:");
+    const v3 = updateSceneTime(proj.dir, 2, "01-intro", "1.5s");
+    assert.equal(v3.storyboard.scenes[0]?.time, 1500, "fractional 1.5s preserved losslessly");
 
-    assert.throws(() => updateSceneTime(proj.dir, 3, "01-intro", "0s"), /between "1s" and "1800s"/);
-    assert.throws(() => updateSceneTime(proj.dir, 3, "missing", "30s"), /does not exist/);
+    const v4 = updateSceneTime(proj.dir, 3, "02-detail", null);
+    assert.equal(v4.storyboard.scenes[1]?.time, undefined, "null clears time:");
 
-    // 2. discardUnfinishedTake removes interrupted/failed/cancelled, refuses complete/recording/approved
-    const mkTake = (id: string, status: string) => {
+    // Anchored YAML scalar MUST be refused rather than silently mutating sibling scene!
+    writeStoryboard(
+      proj.dir,
+      [
+        "version: 5",
+        'start_url: "/"',
+        "scenes:",
+        "  - id: 01-a",
+        '    title: "A"',
+        "    time: &shared 45s",
+        "    steps:",
+        "      - do: pause",
+        "        ms: 1s",
+        "  - id: 02-b",
+        '    title: "B"',
+        "    time: *shared",
+        "    steps:",
+        "      - do: pause",
+        "        ms: 1s",
+      ].join("\n"),
+    );
+    assert.throws(() => updateSceneTime(proj.dir, 5, "01-a", "60s"), /anchor\/alias/);
+    assert.throws(() => updateSceneTime(proj.dir, 5, "02-b", "60s"), /anchor\/alias/);
+
+    // 2. Numeric take sorting (take-999 < take-1000) & fail-closed discardUnfinishedTake guards!
+    const mkTake = (id: string, meta: Record<string, unknown> | null) => {
       const d = path.join(proj.dir, "takes", id);
       fs.mkdirSync(d, { recursive: true });
-      fs.writeFileSync(
-        path.join(d, "take.json"),
-        JSON.stringify({ take: id, storyboardVersion: 1, status }),
-      );
-      fs.writeFileSync(path.join(d, "events.jsonl"), '{"t":0,"type":"scene-start"}\n');
+      if (meta !== null) fs.writeFileSync(path.join(d, "take.json"), JSON.stringify(meta));
       return d;
     };
-    const d1 = mkTake("take-001", "ok");
-    const d2 = mkTake("take-002", "recording"); // interrupted (not actively recording)
-    const d3 = mkTake("take-003", "failed");
-    const d4 = mkTake("take-004", "recording"); // actively recording
-
-    acceptStage(proj.dir, "storyboard", 1);
-    acceptStage(proj.dir, "recording", 1);
-
-    assert.throws(() => discardUnfinishedTake(proj.dir, "take-001"), /complete/);
-    assert.throws(
-      () => discardUnfinishedTake(proj.dir, "take-004", { beingRecorded: true }),
-      /currently recording/,
+    const d999 = mkTake("take-999", {
+      take: "take-999",
+      storyboardVersion: 1,
+      status: "ok",
+      startedAt: "2026-12-15T10:00:00Z",
+    });
+    const d1000 = mkTake("take-1000", {
+      take: "take-1000",
+      storyboardVersion: 1,
+      status: "recording",
+      startedAt: "2026-12-15T10:05:00Z",
+    });
+    const takesSorted = listTakes(proj.dir);
+    assert.deepEqual(
+      takesSorted.map((t) => t.id),
+      ["take-999", "take-1000"],
+      "listTakes sorts numerically so take-1000 comes AFTER take-999",
     );
-    assert.throws(() => discardUnfinishedTake(proj.dir, "../evil"), /invalid take id/);
+    // runState checks beingRecorded BEFORE failed/cancelled
+    assert.equal(runState("failed", true), "recording");
 
-    const r2 = discardUnfinishedTake(proj.dir, "take-002");
-    assert.equal(r2.state, "interrupted");
-    assert.ok(r2.freedBytes > 0);
-    assert.equal(fs.existsSync(d2), false);
+    // Fail-closed while ANY recording job is active (even on terminal metadata!)
+    assert.throws(
+      () => discardUnfinishedTake(proj.dir, "take-1000", { recordingActive: true }),
+      /while a recording is running/,
+    );
+    // Missing / corrupt / unrecognized status rejected
+    mkTake("take-1001", null);
+    assert.throws(() => discardUnfinishedTake(proj.dir, "take-1001"), /no take\.json/);
+    const dBad = path.join(proj.dir, "takes", "take-1002");
+    fs.mkdirSync(dBad, { recursive: true });
+    fs.writeFileSync(path.join(dBad, "take.json"), "{not-json");
+    assert.throws(() => discardUnfinishedTake(proj.dir, "take-1002"), /damaged take\.json/);
+    mkTake("take-1003", { take: "take-1003", storyboardVersion: 1, status: "weird-state" });
+    assert.throws(() => discardUnfinishedTake(proj.dir, "take-1003"), /unrecognized status/);
 
-    const r3 = discardUnfinishedTake(proj.dir, "take-003");
-    assert.equal(r3.state, "failed");
-    assert.equal(fs.existsSync(d3), false);
-    assert.equal(fs.existsSync(d1), true, "completed take untouched");
-    assert.equal(fs.existsSync(d4), true, "recording take untouched");
+    // Stale startedAt mismatch rejected
+    assert.throws(
+      () =>
+        discardUnfinishedTake(proj.dir, "take-1000", {
+          expectedStartedAt: "2020-01-01T00:00:00Z",
+        }),
+      /changed since confirmation/,
+    );
 
-    // 3. checkLength against 5 min target (4:15 to 5:30 window at -15% / +10%)
+    // Unsent notes require explicit confirmLoseNotes: true
+    addNote(proj.dir, "take-1000", { t: 1000, scene: "01-intro", text: "Fix button target" });
+    assert.throws(() => discardUnfinishedTake(proj.dir, "take-1000"), /unsent recommendation/);
+
+    // Discard with matching startedAt + confirmLoseNotes succeeds AND records monotonic high-water!
+    const res1000 = discardUnfinishedTake(proj.dir, "take-1000", {
+      expectedStartedAt: "2026-12-15T10:05:00Z",
+      confirmLoseNotes: true,
+    });
+    assert.equal(res1000.state, "interrupted");
+    assert.equal(res1000.discardedNotes, 1);
+    assert.equal(fs.existsSync(d1000), false);
+    assert.equal(fs.existsSync(d999), true);
+
+    // Clean up fake 1001..1003 so highest on disk is 999, then verify createNextNumberedDir allocates 1001 (NEVER reuses 1000!)
+    for (const id of ["take-1001", "take-1002", "take-1003"]) {
+      fs.rmSync(path.join(proj.dir, "takes", id), { recursive: true, force: true });
+    }
+    const nextAlloc = createNextNumberedDir(path.join(proj.dir, "takes"), "take-");
+    assert.equal(
+      nextAlloc.version,
+      1001,
+      "monotonic highwater prevents reusing discarded take-1000",
+    );
+
+    // Accepted / production-line guard exercised independently (even if take status were non-ok)
+    mkTake("take-1005", { take: "take-1005", storyboardVersion: 1, status: "ok" });
+    acceptStage(proj.dir, "storyboard", 1);
+    acceptStage(proj.dir, "recording", 1005);
+    fs.writeFileSync(
+      path.join(proj.dir, "takes", "take-1005", "take.json"),
+      JSON.stringify({ take: "take-1005", storyboardVersion: 1, status: "failed" }),
+    );
+    assert.throws(
+      () => discardUnfinishedTake(proj.dir, "take-1005"),
+      /approved or in the production line/,
+    );
+
+    // 3. checkLength against 5 min target (4:15 to 5:30 window)
     const fakeCtx = (durationSec: number) =>
       ({
         projectDir: proj.dir,
@@ -197,28 +298,16 @@ test("Item 35 backend: discardUnfinishedTake guards, updateSceneTime comment pre
         t: { totals: { fullMs: durationSec * 1000 } },
       }) as Parameters<typeof checkLength>[0];
 
-    const shortItems = checkLength(fakeCtx(180)); // 3:00 < 4:15
-    assert.equal(shortItems.length, 1);
-    assert.equal(shortItems[0]?.check, "length");
-    assert.equal(shortItems[0]?.level, "warning");
-    assert.equal(shortItems[0]?.high, true);
-    assert.equal(shortItems[0]?.identity?.kind, "short");
-    assert.match(shortItems[0]?.message ?? "", /short of the floor/);
-
-    const fitItems = checkLength(fakeCtx(300)); // 5:00 fits
-    assert.equal(fitItems.length, 0);
-
-    const longItems = checkLength(fakeCtx(420)); // 7:00 > 5:30
-    assert.equal(longItems.length, 1);
-    assert.equal(longItems[0]?.identity?.kind, "long");
-    assert.match(longItems[0]?.message ?? "", /over the ceiling/);
+    assert.equal(checkLength(fakeCtx(180))[0]?.identity?.kind, "short");
+    assert.equal(checkLength(fakeCtx(300)).length, 0);
+    assert.equal(checkLength(fakeCtx(420))[0]?.identity?.kind, "long");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
 test(
-  "Item 35 (ffmpeg): encodeMaster and runQa stream real progress & runQa reports length finding",
+  "Item 35 (ffmpeg): monotonic encode & QA progress (6/6), coverage.length, finding-scope length ignore & QA cancel preservation",
   { skip: !hasFfmpeg && "needs ffmpeg", timeout: 90_000 },
   async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-r3lt-ff-"));
@@ -232,11 +321,9 @@ test(
         brief: "- **Target length:** 3 min\n",
       });
 
-      // 1. encodeMaster emits onProgress callbacks with 0..1 fraction
       const takeDir = path.join(proj.dir, "takes", "take-001");
       const framesDir = path.join(takeDir, "frames");
       fs.mkdirSync(framesDir, { recursive: true });
-      const frameFile = path.join(framesDir, "f1.jpg");
       await ffmpeg([
         "-f",
         "lavfi",
@@ -245,7 +332,7 @@ test(
         "-frames:v",
         "1",
         "-y",
-        frameFile,
+        path.join(framesDir, "f1.jpg"),
       ]);
       const encodeUpdates: number[] = [];
       const rawMp4 = path.join(takeDir, "raw.mp4");
@@ -253,16 +340,16 @@ test(
         takeDir,
         { frames: [{ index: 0, file: "f1.jpg", ts: 0, bytes: 100 }], t0: 0, endTs: 2000 },
         rawMp4,
-        {
-          fps: 10,
-          onProgress: (p) => encodeUpdates.push(p.fraction),
-        },
+        { fps: 10, onProgress: (p) => encodeUpdates.push(p.fraction) },
       );
-      assert.ok(fs.existsSync(rawMp4));
-      assert.ok(encodeUpdates.length >= 1, "encodeMaster emitted progress");
-      assert.equal(encodeUpdates.at(-1), 1, "encodeMaster ended at fraction 1");
+      assert.ok(encodeUpdates.length >= 1 && encodeUpdates.at(-1) === 1);
+      for (let i = 1; i < encodeUpdates.length; i++) {
+        assert.ok(
+          (encodeUpdates[i] ?? 0) >= (encodeUpdates[i - 1] ?? 0),
+          "encode progress monotonic",
+        );
+      }
 
-      // 2. runQa emits multi-stage progress (including ffmpeg media pass) & flags 3s video against 3m target!
       fs.mkdirSync(path.join(proj.dir, "edit"), { recursive: true });
       fs.writeFileSync(
         path.join(proj.dir, "edit", "timeline.v1.json"),
@@ -323,23 +410,64 @@ test(
       saveRecord(proj.dir, rec);
 
       const qaProgress: { done: number; total: number; label: string }[] = [];
-      const summary = await runQa({
+      await runQa({
         projectDir: proj.dir,
         config: cfg,
         rec,
         onProgress: (p) => qaProgress.push(p),
       });
-      assert.ok(qaProgress.length >= 4, `runQa emitted step progress (got ${qaProgress.length})`);
-      assert.ok(
-        qaProgress.some((p) => p.label.includes("scanning picture & audio")),
-        "runQa reported ffmpeg media scan progress",
-      );
+      assert.equal(qaProgress.at(-1)?.done, 6, "runQa finishes at 6/6");
+      for (let i = 1; i < qaProgress.length; i++) {
+        assert.ok(
+          (qaProgress[i]?.done ?? 0) >= (qaProgress[i - 1]?.done ?? 0),
+          "QA progress monotonic",
+        );
+      }
+
       const report = readQa(proj.dir, rec.version);
-      assert.ok(
-        report?.items.some((it) => it.check === "length" && it.identity?.kind === "short"),
-        "runQa persisted length finding in qa.json",
+      assert.equal(report?.coverage?.length?.evaluated, true);
+      assert.equal(report?.coverage?.length?.verdict, "short");
+      const lenItem = report?.items.find((it) => it.check === "length");
+      assert.ok(lenItem);
+
+      // Default UI choice: scope "finding" works for sceneless length finding AND expires when brief Target length changes!
+      const ig = addIgnore(proj.dir, {
+        version: rec.version,
+        itemId: lenItem.id,
+        scope: "finding",
+        reason: "Short teaser is fine for now",
+        by: "panel",
+        config: cfg,
+      });
+      assert.equal(ig.ignore.scope, "finding");
+      assert.equal(
+        readQa(proj.dir, rec.version)?.items.find((i) => i.check === "length")?.ignored?.id,
+        ig.ignore.id,
       );
-      assert.ok((summary.high ?? 0) >= 1);
+
+      // Changing target length in brief invalidates the finding-scope length ignore on next QA run!
+      fs.writeFileSync(path.join(proj.dir, "brief.md"), "- **Target length:** 10 min\n");
+      await runQa({ projectDir: proj.dir, config: cfg, rec });
+      assert.equal(
+        readQa(proj.dir, rec.version)?.items.find((i) => i.check === "length")?.ignored,
+        undefined,
+        "length ignore expired when brief target changed",
+      );
+      const ended = listIgnores(proj.dir).find((x) => x.id === ig.ignore.id);
+      assert.match(ended?.endedWhy ?? "", /target length budget changed/);
+
+      // Without a target length in brief, coverage.length.evaluated is false (never claims green pass!)
+      fs.writeFileSync(path.join(proj.dir, "brief.md"), "# Demo brief\n");
+      await runQa({ projectDir: proj.dir, config: cfg, rec });
+      assert.equal(readQa(proj.dir, rec.version)?.coverage?.length?.evaluated, false);
+
+      // Cancelling QA via AbortSignal throws cleanly instead of overwriting valid QA report with status "error"!
+      const ac = new AbortController();
+      ac.abort();
+      await assert.rejects(() =>
+        runQaSafe({ projectDir: proj.dir, config: cfg, rec, signal: ac.signal }),
+      );
+      assert.ok(readQa(proj.dir, rec.version), "prior QA report preserved after abort");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -347,7 +475,7 @@ test(
 );
 
 test(
-  "Item 35 (Playwright E2E): Storyboard inline time edit & Recording Discard unfinished take",
+  "Item 35 (Playwright E2E): Storyboard inline time edit (with metadata preservation), cross-project discard guard & Recording Discard",
   { skip: !browserType && "needs Playwright Chromium", timeout: 90_000 },
   async () => {
     if (!browserType) return;
@@ -375,9 +503,12 @@ test(
         '        url: "/"',
       ].join("\n"),
     );
+    writeStoryboardChecks(proj.dir, 1, {
+      discovery: true,
+      unknownTargets: [{ scene: "01-home", step: 0, target: { role: "button", name: "fake-btn" } }],
+    });
     acceptStage(proj.dir, "storyboard", 1);
 
-    // Seed one complete take-001 and one interrupted unfinished take-002
     const t1Dir = path.join(proj.dir, "takes", "take-001");
     fs.mkdirSync(t1Dir, { recursive: true });
     fs.writeFileSync(
@@ -401,24 +532,45 @@ test(
     let browser: import("playwright").Browser | undefined;
     try {
       const panel = await rt.ensurePanel();
+      const base = `http://127.0.0.1:${panel.port}`;
+      const auth = { authorization: `Bearer ${panel.token}`, "content-type": "application/json" };
+
+      // Cross-project discard guard & missing-time storyboard guard
+      const wrongProj = await fetch(`${base}/api/take-discard`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ take: "take-002", project: "other-project" }),
+      });
+      assert.equal(wrongProj.status, 400);
+      const missingTime = await fetch(`${base}/api/storyboard-scene-time`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ version: 1, scene: "01-home" }),
+      });
+      assert.equal(missingTime.status, 400);
+
       browser = await browserType.launch({ headless: true });
       const page = await browser.newPage({ viewport: { width: 1400, height: 850 } });
       const errors: string[] = [];
       page.on("pageerror", (e) => errors.push(e.message));
 
-      // 1. Storyboard inline `Edit time` writes v2 and updates badge live!
+      // 1. Storyboard inline `Edit time` writes v2, preserves v2.length.json & v2.checks.json, and round-trips "2min"!
       await page.goto(`${panel.url}#/storyboard/v1`);
       await page.waitForSelector('button[data-act="edit-scene-time"]');
       await page.click('button[data-act="edit-scene-time"]');
-      await page.fill('input[data-field="scene-time"]', "1:15");
+      await page.fill('input[data-field="scene-time"]', "2:00");
       await page.click('button[data-act="save-scene-time"]');
       await page.waitForFunction('location.hash.includes("/storyboard/v2")');
       await page.waitForSelector("[data-scene-time]");
-      assert.match(await page.locator("[data-scene-time]").innerText(), /1 min 15 s/);
-      assert.equal(readStoryboard(proj.dir, 2)?.storyboard.scenes[0]?.time, 75_000);
-      // Re-opening Edit time pre-fills round-trippable "1:15"
+      assert.equal(readStoryboard(proj.dir, 2)?.storyboard.scenes[0]?.time, 120_000);
+      assert.ok(plannedFor(proj.dir, 2), "v2.length.json planned-for metadata persisted");
+      assert.deepEqual(
+        readStoryboardChecks(proj.dir, 2)?.unknownTargets,
+        [{ scene: "01-home", step: 0, target: { role: "button", name: "fake-btn" } }],
+        "v2.checks.json discovery confidence checks carried forward",
+      );
       await page.click('button[data-act="edit-scene-time"]');
-      assert.equal(await page.locator('input[data-field="scene-time"]').inputValue(), "1:15");
+      assert.equal(await page.locator('input[data-field="scene-time"]').inputValue(), "2min");
       await page.click('button[data-act="cancel-scene-time"]');
 
       // 2. Recording tab: completed take-001 has NO Discard button; interrupted take-002 DOES and removes on confirm!

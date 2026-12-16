@@ -12,6 +12,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readVoText } from "../annotations/design.ts";
+import { projectBudget } from "../budget/project.ts";
+import type { DemoRecConfig } from "../config.ts";
 import type { RenderRecord } from "../render/store.ts";
 import { parseVo } from "../vo/script.ts";
 import { effectiveFacts } from "../workdir/brief.ts";
@@ -107,14 +109,20 @@ export function contentKey(
   rec: Pick<RenderRecord, "voVersion" | "take">,
   check: QaCheck,
   scene: string | undefined,
+  config?: Pick<DemoRecConfig, "length">,
 ): string {
   if (check === "footage") return `take:${rec.take}`;
   if (check === "length") {
-    const briefPath = path.join(projectDir, "brief.md");
-    const briefText = fs.existsSync(briefPath) ? fs.readFileSync(briefPath, "utf8") : "";
-    const facts = effectiveFacts(briefText);
-    const b = facts.budget;
-    const sig = `${facts.length ?? ""}|${b?.targetSec ?? ""}|${b?.floorSec ?? ""}|${b?.ceilingSec ?? ""}|${facts.depth ?? ""}`;
+    const budget = config
+      ? projectBudget(projectDir, config)
+      : (() => {
+          const briefPath = path.join(projectDir, "brief.md");
+          const briefText = fs.existsSync(briefPath) ? fs.readFileSync(briefPath, "utf8") : "";
+          return effectiveFacts(briefText).budget;
+        })();
+    const sig = budget
+      ? `${budget.targetSec}|${budget.floorSec}|${budget.ceilingSec}|${budget.conflict ?? ""}`
+      : "none";
     return `length:${hash(sig)}`;
   }
   const h = scene ? sceneNarrationHash(projectDir, rec.voVersion, scene) : undefined;

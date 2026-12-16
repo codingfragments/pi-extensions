@@ -143,32 +143,15 @@ export function registerTtsTool(pi: ExtensionAPI, rt: Runtime): void {
       const p = rt.requireProject();
       const state = readState(p.dir) ?? p.state;
       const version = requireSelected(p.dir, state, "vo", params.version);
+      if (rt.jobs.running("tts")) throw new Error("voice synthesis is already running");
       const target = spendTarget("tts", version);
       let startBy: "agent" | "autopilot" = "agent";
+      let autopilotLeaseId: string | undefined;
       if (!rt.grants.has("tts", p.slug, target)) {
         const apLease = activeAutopilotLease(p.dir, p.slug);
         if (apLease) {
-          const vo = readVo(p.dir, version);
-          const chars = vo
-            ? vo.validated.script.sections.reduce(
-                (acc, s) => acc + s.segments.reduce((n, seg) => n + seg.text.length, 0),
-                0,
-              )
-            : 0;
-          const spent = consumeAutopilotTts(p.dir, p.slug, chars);
-          if (!spent.ok) {
-            rt.bus.publish(
-              "autopilot.stopped",
-              {
-                lease: apLease.id,
-                status: "blocked",
-                message: `autopilot paused: ${spent.reason}`,
-              },
-              p.slug,
-            );
-            throw new Error(spent.reason);
-          }
           startBy = "autopilot";
+          autopilotLeaseId = apLease.id;
         } else {
           // the cost, before anything is spent (D97); no estimate (no key, no engine) still asks
           let cost = "";
@@ -180,7 +163,10 @@ export function registerTtsTool(pi: ExtensionAPI, rt: Runtime): void {
           return askFirst(rt, "tts", target, `synthesize voice-over v${version}${cost}`);
         }
       }
-      const job = startTts(rt, version, { by: startBy });
+      const job = startTts(rt, version, {
+        by: startBy,
+        ...(autopilotLeaseId ? { autopilotLeaseId } : {}),
+      });
       const existing = readManifest(p.dir, version);
       return result(
         `Voice synthesis started (${job.id}) for voice-over v${version}${existing ? " (re-render: unchanged sections come from the cache)" : ""}. Progress is in the panel and the footer; you'll get a [demo-recording] message when it's done — don't poll.`,
@@ -200,14 +186,23 @@ export function startTts(
   version: number,
   opts: {
     by: "agent" | "panel" | "autopilot";
+    autopilotLeaseId?: string;
     afterDone?: (j: Job<VoiceManifest>) => void;
     quietReport?: boolean;
   },
 ): Job<VoiceManifest> {
   const p = rt.requireProject();
-  // the agent only spends what the user allowed (P1a); panel clicks and active user-granted autopilot leases are already checked
+  // the agent only spends what the user allowed (P1a); panel clicks and active user-granted autopilot leases are checked strictly
   if (opts.by === "agent" && !rt.grants.consume("tts", p.slug, spendTarget("tts", version)))
     throw notAllowed("tts", spendTarget("tts", version));
+  const lease =
+    opts.by === "autopilot" && opts.autopilotLeaseId
+      ? activeAutopilotLease(p.dir, p.slug, new Date(), opts.autopilotLeaseId)
+      : undefined;
+  if (opts.by === "autopilot" && !lease) {
+    throw notAllowed("tts", spendTarget("tts", version));
+  }
+  const leaseSig = lease ? rt.autopilotSignal(lease) : undefined;
   const cfg = rt.getConfig(true);
   const brief = fs.existsSync(path.join(p.dir, "brief.md"))
     ? fs.readFileSync(path.join(p.dir, "brief.md"), "utf8")
@@ -218,15 +213,38 @@ export function startTts(
   return rt.jobs.start<VoiceManifest>(
     "tts",
     p.slug,
-    (jobSignal) =>
-      renderVoice({
+    (jobSignal) => {
+      const linked = leaseSig ? AbortSignal.any([jobSignal, leaseSig]) : jobSignal;
+      return renderVoice({
         projectDir: p.dir,
         voVersion: version,
         take: vo.validated.script.take,
         sections: vo.validated.resolved,
         engines,
         alignModel: cfg.align.model,
-        signal: jobSignal,
+        signal: linked,
+        ...(lease
+          ? {
+              onBeforeSynthesize: ({ chars }) => {
+                const spent = consumeAutopilotTts(p.dir, p.slug, chars, {
+                  expectedLeaseId: lease.id,
+                });
+                if (!spent.ok) {
+                  rt.abortAutopilot(lease.id);
+                  rt.bus.publish(
+                    "autopilot.stopped",
+                    {
+                      lease: lease.id,
+                      status: "blocked",
+                      message: `autopilot paused: ${spent.reason}`,
+                    },
+                    p.slug,
+                  );
+                  throw new Error(spent.reason);
+                }
+              },
+            }
+          : {}),
         onProgress: (pr) =>
           rt.bus.publish(
             "tts.progress",
@@ -236,7 +254,8 @@ export function startTts(
             },
             p.slug,
           ),
-      }),
+      });
+    },
     (j: Job<VoiceManifest>) => {
       rt.bus.publish(
         "tts.finished",

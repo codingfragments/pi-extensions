@@ -202,7 +202,11 @@ export function registerVoTool(pi: ExtensionAPI, rt: Runtime): void {
             ...(rateNow ? { wordsPerSecond: rateNow.wordsPerSecond } : {}),
           })
         : undefined;
-      if (vLen?.verdict === "long" && budget)
+      const auto =
+        stored.validated.script.take === acceptedTakeId(readState(p.dir) ?? state)
+          ? autoAdvanceStage(p.dir, p.slug, "vo", stored.version)
+          : { advanced: false as const };
+      if (!auto.advanced && vLen?.verdict === "long" && budget)
         askAboutVoLength(rt, stored.version, vLen, budget.ceilingSec);
       const conf = voConfidence(p.dir, stored.version);
       rt.bus.publish(
@@ -217,10 +221,6 @@ export function registerVoTool(pi: ExtensionAPI, rt: Runtime): void {
         },
         p.slug,
       );
-      const auto =
-        stored.validated.script.take === acceptedTakeId(readState(p.dir) ?? state)
-          ? autoAdvanceStage(p.dir, p.slug, "vo", stored.version)
-          : { advanced: false as const };
       if (auto.advanced && auto.lease) {
         rt.bus.publish(
           "autopilot.step",

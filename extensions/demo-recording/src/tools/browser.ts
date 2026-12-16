@@ -188,9 +188,10 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
           await rt.closeKeptWindows(); // a window kept open from the last session goes now: one at a time
           const cfg = rt.getConfig();
           const statePath = path.join(appDir(cfg.root, p.app.slug), "auth", "state.json");
-          // a saved login that has expired stops the start, with what to do (S7)
+          // a saved login that has expired stops the start, with what to do (S7) — unconditional even under Autopilot!
           const login = await checkBeforeStart({ root: cfg.root, app: p.app });
           if (!login.ok) {
+            rt.blockAutopilot(p.dir, p.slug, `login expired: ${login.message}`);
             rt.bus.publish("auth.expired", { app: p.app.slug, message: login.message }, p.slug);
             throw new Error(login.message);
           }
@@ -297,6 +298,13 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
             `${r.urlChanged ? ` → navigated to ${r.url}` : ""}${r.note ? ` — ${r.note}` : ""}` +
             `${r.verifiedTarget ? `\nverified storyboard target: ${JSON.stringify(r.verifiedTarget)}` : ""}`;
           const lookOpts = params.full_digest ? { fullDigest: true } : {};
+          const onActError = (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/^blocked\b|safety blocked|blocked by/i.test(msg)) {
+              const proj = rt.activeProject();
+              if (proj) rt.blockAutopilot(proj.dir, proj.slug, `discovery safety block: ${msg}`);
+            }
+          };
           if (params.steps?.length) {
             // a route walk in one call: stops at the first step that fails and says which; one look of where it ended
             const lines: string[] = [];
@@ -305,6 +313,7 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
               try {
                 lines.push(`${i + 1}. ${say(await d.act(one(x), signal))}`);
               } catch (err) {
+                onActError(err);
                 lines.push(`${i + 1}. ${x.step} FAILED: ${(err as Error).message}`);
                 failed = true;
                 break;
@@ -317,7 +326,13 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
               {},
             );
           }
-          const r = await d.act(one(params), signal);
+          let r: Awaited<ReturnType<typeof d.act>>;
+          try {
+            r = await d.act(one(params), signal);
+          } catch (err) {
+            onActError(err);
+            throw err;
+          }
           const summary = say(r);
           if (params.look === false) return result(summary, { verdict: r.verdict });
           return result(

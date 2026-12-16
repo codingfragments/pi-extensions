@@ -332,6 +332,31 @@ function phaseForLine(s: ProjectState): Phase {
  * storyboard), it becomes the line's selection for its stage — the most
  * recent decision is the default.
  */
+function stampAcceptance(
+  s: ProjectState,
+  stage: Stage,
+  version: number,
+  opts: { by?: "user" | "autopilot"; leaseId?: string } = {},
+): void {
+  const by = opts.by ?? "user";
+  const at = new Date().toISOString();
+  s.accepted[stage] = {
+    ...(s.accepted[stage] ?? {}),
+    [String(version)]: at,
+  };
+  s.acceptedMeta = {
+    ...(s.acceptedMeta ?? {}),
+    [stage]: {
+      ...(s.acceptedMeta?.[stage] ?? {}),
+      [String(version)]: {
+        by,
+        ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
+        at,
+      },
+    },
+  };
+}
+
 export function acceptStage(
   projectDir: string,
   stage: Stage,
@@ -344,22 +369,7 @@ export function acceptStage(
     "accepted",
     (s) => {
       checkAcceptable(projectDir, s.accepted, stage, version);
-      const at = new Date().toISOString();
-      s.accepted[stage] = {
-        ...(s.accepted[stage] ?? {}),
-        [String(version)]: at,
-      };
-      s.acceptedMeta = {
-        ...(s.acceptedMeta ?? {}),
-        [stage]: {
-          ...(s.acceptedMeta?.[stage] ?? {}),
-          [String(version)]: {
-            by,
-            ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
-            at,
-          },
-        },
-      };
+      stampAcceptance(s, stage, version, opts);
       const parent = PARENT[stage];
       const onLine =
         !parent ||
@@ -440,10 +450,7 @@ export function approveVersion(
     mode === "use" ? "approved-and-used" : "approved-only",
     (s) => {
       checkAcceptable(projectDir, s.accepted, stage, version);
-      s.accepted[stage] = {
-        ...(s.accepted[stage] ?? {}),
-        [String(version)]: new Date().toISOString(),
-      };
+      stampAcceptance(s, stage, version, { by: "user" });
       const next =
         mode === "use"
           ? lineThrough(projectDir, s.accepted, s.line, stage, version)

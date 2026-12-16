@@ -159,17 +159,37 @@ export interface ProbeOptions {
   viewport?: { width: number; height: number };
   /** Record the result next to the state (default true). */
   record?: boolean;
+  /** Optional wall-time cap in ms for the whole probe (used by bounded onboarding recon). */
+  timeoutMs?: number;
+  /** Optional abort signal cancelling the probe and closing its browser promptly. */
+  signal?: AbortSignal;
 }
 
 /** Open the app with the saved state in a fresh headless browser and say whether you are still logged in. Never throws: a failure is "unknown" with the reason. */
 export async function probeSession(o: ProbeOptions): Promise<ProbeResult> {
   const file = o.file ?? statePath(o.root, o.app.slug);
   if (!fs.existsSync(file)) return { state: "none", reason: "no saved login" };
+  if (o.signal?.aborted) return { state: "unknown", reason: "probe cancelled" };
+  const deadline = o.timeoutMs ? Date.now() + Math.max(500, o.timeoutMs) : undefined;
   let result: ProbeResult;
   let browser: import("playwright").Browser | undefined;
   let bounded: BoundedBrowser | undefined;
+  const onAbort = () => {
+    void bounded?.close().catch(() => {});
+  };
+  o.signal?.addEventListener("abort", onAbort, { once: true });
+  let hardTimer: ReturnType<typeof setTimeout> | undefined;
+  if (o.timeoutMs) {
+    hardTimer = setTimeout(
+      () => {
+        void bounded?.close().catch(() => {});
+      },
+      Math.max(500, o.timeoutMs),
+    );
+  }
   try {
     bounded = await launchBounded({ headless: true });
+    if (o.signal?.aborted) throw new Error("probe cancelled");
     browser = bounded.browser;
     const context = await browser.newContext({
       storageState: file,
@@ -177,9 +197,19 @@ export async function probeSession(o: ProbeOptions): Promise<ProbeResult> {
       locale: "en-US",
     });
     const page = await context.newPage();
-    await page.goto(probeUrl(o.app), { waitUntil: "domcontentloaded", timeout: 20_000 });
-    await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => undefined); // an SPA redirects after its script runs
-    await page.waitForTimeout(300);
+    const rem = () => (deadline ? Math.max(250, deadline - Date.now()) : 20_000);
+    await page.goto(probeUrl(o.app), {
+      waitUntil: "domcontentloaded",
+      timeout: Math.min(20_000, rem()),
+    });
+    if (!o.signal?.aborted && (!deadline || deadline - Date.now() > 600)) {
+      await page
+        .waitForLoadState("networkidle", { timeout: Math.min(5000, rem()) })
+        .catch(() => undefined); // an SPA redirects after its script runs
+    }
+    if (!o.signal?.aborted && (!deadline || deadline - Date.now() > 350)) {
+      await page.waitForTimeout(300);
+    }
     result = await judgePage(page, o.app.login);
   } catch (err) {
     result = {
@@ -187,6 +217,8 @@ export async function probeSession(o: ProbeOptions): Promise<ProbeResult> {
       reason: `the app could not be reached: ${(err as Error).message.split("\n")[0]}`,
     };
   } finally {
+    if (hardTimer) clearTimeout(hardTimer);
+    o.signal?.removeEventListener("abort", onAbort);
     await bounded?.close();
   }
   if (o.record !== false && !o.file)

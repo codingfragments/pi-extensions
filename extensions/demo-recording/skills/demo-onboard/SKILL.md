@@ -57,7 +57,7 @@ Then grill the user through `ask_user_question` in 1–2 tight batches (3–4 qu
 - **If the user chose Autopilot ("One Clean Run"):**
   - **You CANNOT grant an Autopilot lease yourself.**
   - Present the exact run summary (wall-time limit, TTS character cap, max 3 auto-heals, max 2 QA fix passes, and the unconditional hard stops: login expiry, destructive actions, broken files / leaking redactions).
-  - Ask the user to grant the lease via **`/demo autopilot start`** (or the Project tab **Start Autopilot…** modal).
+  - Ask the user to grant the lease via **`/demo autopilot start [wall-min] [max-tts-chars]`** (and stop any time via **`/demo autopilot stop`**).
   - Once `demo_rec_autopilot(action="status")` shows `ACTIVE`, execute the pipeline smoothly end-to-end:
     - Discovery → Discovery report → Storyboard (auto-approved under lease) → Recording (auto-fixes minor mismatches & up to `maxAutoHeals` heals if needed; auto-approved under lease) → Take analysis → Voice-over (auto-approved) → TTS (within `maxTtsChars`) → Edit & Annotations (auto-approved) → Final Render (+ Interactive HTML if configured) → QA (up to `maxQaFixPasses` fix passes on fixable findings; **immediately stop on hard integrity/redaction stops or cap/time expiry**).
   - End by presenting the **Autopilot first cut** summary: final render / interactive links, every auto-approval & auto-fix taken, spend & wall-time used, and any remaining QA notes for the user's review.

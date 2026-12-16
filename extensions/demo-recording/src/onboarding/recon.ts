@@ -1,21 +1,30 @@
 /**
  * Time-bounded Onboarding Recon pass (Item 38):
- *   1. Inspect local project context (`brief.md` TODOs, attached files/URLs, existing findings).
- *   2. Verify app access / login via the S7 probe (unless `sourcesOnly: true`).
- *      If login is required or app is unreachable, returns cleanly with actionable choices
- *      (run `/demo login` and resume, or rerun recon with `sourcesOnly: true`).
- *   3. Run a fast, read-only navigation crawl strictly bounded by `maxMin` (default 5 min) —
- *      enforced by a single absolute wall-time deadline so recon NEVER runs past its cap.
+ *   1. Inspect real project context (`brief.md` TODO/`_TODO_` placeholders, `context/` attachments
+ *      & active source/asset inputs via `projectSources()`, existing findings).
+ *   2. Verify app access / login via the S7 probe (unless `sourcesOnly: true`), checking HTTP
+ *      status codes (401/403 -> login-required, >=400 -> unreachable) and pausing cleanly on
+ *      auth failure to offer `/demo login` or `sourcesOnly: true`.
+ *   3. Run a strictly read-only, same-origin nav crawl:
+ *      - Pre-request context routing blocks all non-GET/HEAD requests AND all cross-origin
+ *        document navigations (including 3xx redirects BEFORE requests leave the browser!).
+ *      - Pre-navigation safety check filters candidate nav links through `classify` + app
+ *        `policy.json`, skipping blocked and mutating links (e.g. Sign out, Delete, Billing).
+ *      - Re-checks `looksLoggedOut` on every crawled page.
+ *      - Enforces ONE hard absolute wall-time deadline via an `AbortController` that immediately
+ *        cancels & closes browser work when `maxMin` elapses.
  *   4. Persist `<project>/onboarding/recon.json` atomically for the opinionated onboarding grill.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { hasState, looksLoggedOut, probeSession, statePath } from "../auth/session.ts";
-import { launchBounded } from "../browser/bounded.ts";
+import { type BoundedBrowser, launchBounded } from "../browser/bounded.ts";
+import { classify, loadPolicy } from "../browser/safety.ts";
+import { projectSources } from "../discovery/report.ts";
 import { effectiveFacts } from "../workdir/brief.ts";
 import { listFindings } from "../workdir/findings.ts";
-import type { AppInfo } from "../workdir/layout.ts";
+import { type AppInfo, appDir } from "../workdir/layout.ts";
 import { writeFileAtomic } from "../workdir/versioning.ts";
 
 export interface ReconPage {
@@ -31,6 +40,7 @@ export interface ReconReport {
   appName: string;
   baseUrl: string;
   mode: "full" | "sources-only";
+  webSearchAllowed: boolean;
   startedAt: string;
   finishedAt: string;
   elapsedMs: number;
@@ -45,17 +55,18 @@ export interface ReconReport {
   sources: {
     briefPresent: boolean;
     briefHasTodos: boolean;
-    briefTitle?: string;
     briefDepth?: string;
     briefLength?: string;
     files: string[];
     urls: string[];
+    inputSources: string[];
     findingsCount: number;
   };
   crawl: {
     ran: boolean;
     pagesVisited: number;
     pages: ReconPage[];
+    skippedUnsafeLinks: number;
     cappedByDeadline: boolean;
   };
   recommendations: {
@@ -78,23 +89,21 @@ export function readRecon(projectDir: string): ReconReport | undefined {
   }
 }
 
+/** Matches plain `TODO` and markdown-italicized `_TODO_` / `*TODO*` placeholders in the default brief stub. */
+const BRIEF_TODO_RE = /(?:^|[\s_*`(\[])TODO(?:$|[\s_*`)\],.:;!?])/i;
+
 function inspectLocalSources(projectDir: string): ReconReport["sources"] {
   const briefFile = path.join(projectDir, "brief.md");
   const briefPresent = fs.existsSync(briefFile);
   const briefText = briefPresent ? fs.readFileSync(briefFile, "utf8") : "";
-  const briefHasTodos = /\bTODO\b/i.test(briefText);
+  const briefHasTodos = BRIEF_TODO_RE.test(briefText);
   const facts = briefPresent ? effectiveFacts(briefText) : undefined;
 
-  const sourcesDir = path.join(projectDir, "sources");
-  const files: string[] = [];
-  if (fs.existsSync(sourcesDir)) {
-    for (const entry of fs.readdirSync(sourcesDir)) {
-      if (entry.startsWith(".")) continue;
-      files.push(`sources/${entry}`);
-    }
-  }
-
-  const urls = [...new Set([...briefText.matchAll(/https?:\/\/[^\s)>\]"']+/g)].map((m) => m[0]))];
+  // Reuse the canonical project attachment & source-input reader (`context/` + active source/asset refs).
+  const attached = projectSources(projectDir);
+  const briefUrls = [...briefText.matchAll(/https?:\/\/[^\s)>\]"']+/g)].map((m) => m[0]);
+  const refUrls = attached.refs.filter((r) => /^https?:\/\//i.test(r));
+  const urls = [...new Set([...briefUrls, ...refUrls])].slice(0, 20);
   const findingsCount = listFindings(projectDir).length;
 
   return {
@@ -102,8 +111,9 @@ function inspectLocalSources(projectDir: string): ReconReport["sources"] {
     briefHasTodos,
     ...(facts?.depth ? { briefDepth: facts.depth } : {}),
     ...(facts?.budget?.targetSec ? { briefLength: `${Math.round(facts.budget.targetSec)}s` } : {}),
-    files: files.sort(),
-    urls: urls.slice(0, 20),
+    files: [...attached.files].sort(),
+    urls,
+    inputSources: attached.inputs,
     findingsCount,
   };
 }
@@ -116,7 +126,21 @@ export interface AccessProbeFnResult {
 
 export interface CrawlFnResult {
   pages: ReconPage[];
+  skippedUnsafeLinks?: number;
+  loginExpiredMidCrawl?: string;
   cappedByDeadline: boolean;
+}
+
+function allowedOriginsOf(baseOrigin: string, policyOrigins: string[]): Set<string> {
+  const set = new Set<string>([baseOrigin]);
+  for (const o of policyOrigins) {
+    try {
+      set.add(new URL(o).origin);
+    } catch {
+      // ignore invalid policy origin
+    }
+  }
+  return set;
 }
 
 async function defaultAccessProbe(opts: {
@@ -126,11 +150,16 @@ async function defaultAccessProbe(opts: {
   signal?: AbortSignal;
 }): Promise<AccessProbeFnResult> {
   const { root, app, remainingMs, signal } = opts;
-  if (remainingMs <= 1000) {
+  if (signal?.aborted || remainingMs <= 500) {
     return { state: "unreachable", url: app.baseUrl, reason: "recon time budget exhausted" };
   }
   if (hasState(root, app.slug)) {
-    const probed = await probeSession({ root, app });
+    const probed = await probeSession({
+      root,
+      app,
+      timeoutMs: Math.min(remainingMs, 20_000),
+      ...(signal ? { signal } : {}),
+    });
     if (probed.state === "valid") {
       return { state: "ok", url: probed.url ?? app.baseUrl, reason: probed.reason };
     }
@@ -140,17 +169,46 @@ async function defaultAccessProbe(opts: {
     return { state: "unreachable", url: probed.url ?? app.baseUrl, reason: probed.reason };
   }
 
-  // No saved login: test whether baseUrl is directly accessible without auth (bounded headless check).
+  // No saved login: test whether baseUrl is directly accessible without auth (strictly read-only & bounded).
   const timeoutMs = Math.min(remainingMs, 18_000);
-  const launched = await launchBounded({ headless: true });
+  let launched: BoundedBrowser | undefined;
+  const onAbort = () => {
+    void launched?.close().catch(() => {});
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
+    launched = await launchBounded({ headless: true });
+    if (signal?.aborted) throw new Error("recon aborted");
     const context = await launched.browser.newContext({ viewport: { width: 1280, height: 800 } });
+    // Read-only route guard on probe too
+    await context.route("**/*", (route) => {
+      const m = route.request().method().toUpperCase();
+      if (m !== "GET" && m !== "HEAD") return route.abort("blockedbyclient");
+      return route.continue();
+    });
     const page = await context.newPage();
-    await page.goto(app.baseUrl, {
+    const resp = await page.goto(app.baseUrl, {
       waitUntil: "domcontentloaded",
       timeout: Math.min(timeoutMs, 12_000),
     });
-    await page.waitForLoadState("load", { timeout: 3000 }).catch(() => {});
+    if (!signal?.aborted) {
+      await page.waitForLoadState("load", { timeout: Math.min(3000, timeoutMs) }).catch(() => {});
+    }
+    const status = resp?.status() ?? 0;
+    if (status === 401 || status === 403) {
+      return {
+        state: "login-required",
+        url: page.url(),
+        reason: `HTTP ${status} (${resp?.statusText() || "authentication required"})`,
+      };
+    }
+    if (status >= 400) {
+      return {
+        state: "unreachable",
+        url: page.url(),
+        reason: `HTTP ${status} (${resp?.statusText() || "error"})`,
+      };
+    }
     const hasPassword = await page
       .locator('input[type="password"]:visible')
       .count()
@@ -168,7 +226,8 @@ async function defaultAccessProbe(opts: {
       reason: err instanceof Error ? err.message : String(err),
     };
   } finally {
-    await launched.close().catch(() => {});
+    signal?.removeEventListener("abort", onAbort);
+    await launched?.close().catch(() => {});
   }
 }
 
@@ -182,21 +241,85 @@ async function defaultNavCrawl(opts: {
 }): Promise<CrawlFnResult> {
   const { root, app, deadline, maxPages, signal, onProgress } = opts;
   const remaining = deadline - Date.now();
-  if (remaining < 2500) return { pages: [], cappedByDeadline: true };
+  if (signal?.aborted || remaining < 1500) {
+    return { pages: [], skippedUnsafeLinks: 0, cappedByDeadline: true };
+  }
 
-  const origin = new URL(app.baseUrl).origin;
+  const baseOrigin = new URL(app.baseUrl).origin;
+  const policy = loadPolicy(appDir(root, app.slug));
+  const allowedOrigins = allowedOriginsOf(baseOrigin, policy.allowOrigins);
   const authFile = hasState(root, app.slug) ? statePath(root, app.slug) : undefined;
-  const launched = await launchBounded({ headless: true });
+  let launched: BoundedBrowser | undefined;
+  const onAbort = () => {
+    void launched?.close().catch(() => {});
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
   const pages: ReconPage[] = [];
+  let skippedUnsafeLinks = 0;
+  let loginExpiredMidCrawl: string | undefined;
   let cappedByDeadline = false;
+
   try {
+    launched = await launchBounded({ headless: true });
+    if (signal?.aborted || Date.now() >= deadline) {
+      return { pages: [], skippedUnsafeLinks: 0, cappedByDeadline: true };
+    }
     const context = await launched.browser.newContext({
       viewport: { width: 1280, height: 800 },
       ...(authFile ? { storageState: authFile } : {}),
     });
+
+    // Strict pre-request enforcement:
+    // 1. Abort ALL non-GET/HEAD requests (guaranteed read-only browser context).
+    // 2. Intercept document navigations with `maxRedirects: 0` so multi-hop 3xx redirects to
+    //    disallowed origins are aborted BEFORE Chromium ever sends a request to the other server!
+    await context.route("**/*", async (route) => {
+      const req = route.request();
+      const method = req.method().toUpperCase();
+      if (method !== "GET" && method !== "HEAD") {
+        return route.abort("blockedbyclient");
+      }
+      if (req.isNavigationRequest() || req.resourceType() === "document") {
+        let curUrl: URL;
+        try {
+          curUrl = new URL(req.url());
+          if (!allowedOrigins.has(curUrl.origin)) {
+            return route.abort("blockedbyclient");
+          }
+        } catch {
+          return route.abort("blockedbyclient");
+        }
+        try {
+          let hopUrl = curUrl.toString();
+          for (let hop = 0; hop < 6; hop++) {
+            const resp = await route.fetch({ url: hopUrl, maxRedirects: 0 });
+            const st = resp.status();
+            const loc = resp.headers().location;
+            if (st >= 300 && st < 400 && loc) {
+              const next = new URL(loc, hopUrl);
+              if (!allowedOrigins.has(next.origin)) {
+                return route.abort("blockedbyclient");
+              }
+              hopUrl = next.toString();
+              continue;
+            }
+            return route.fulfill({ response: resp });
+          }
+          return route.abort("blockedbyclient");
+        } catch {
+          return route.abort("failed");
+        }
+      }
+      return route.continue();
+    });
+
     const page = await context.newPage();
 
-    const extractPage = async (): Promise<{ info: ReconPage; links: string[] }> => {
+    const extractPage = async (): Promise<{
+      info: ReconPage;
+      links: { path: string; label: string }[];
+    }> => {
       const snap = (await page.evaluate(`(() => {
         const title = (document.title || "").trim().slice(0, 120);
         const headings = [...document.querySelectorAll("h1, h2")]
@@ -205,19 +328,25 @@ async function defaultNavCrawl(opts: {
           .slice(0, 6);
         const navEls = document.querySelectorAll("nav a[href], aside a[href], header a[href], [role='navigation'] a[href]");
         const rawLinks = [...navEls]
-          .map((a) => a.getAttribute("href") || "")
-          .filter((h) => h && !h.startsWith("#") && !h.startsWith("mailto:") && !h.startsWith("javascript:"));
+          .map((a) => ({
+            href: a.getAttribute("href") || "",
+            label: (a.getAttribute("aria-label") || a.textContent || "").trim().replace(/\\s+/g, " ").slice(0, 100),
+          }))
+          .filter((x) => x.href && !x.href.startsWith("#") && !x.href.startsWith("mailto:") && !x.href.startsWith("javascript:"));
         return { title, headings, rawLinks };
-      })()`)) as { title: string; headings: string[]; rawLinks: string[] };
+      })()`)) as { title: string; headings: string[]; rawLinks: { href: string; label: string }[] };
 
       const u = new URL(page.url());
-      const resolvedLinks: string[] = [];
-      for (const href of snap.rawLinks) {
+      const resolvedLinks: { path: string; label: string }[] = [];
+      const seenHere = new Set<string>();
+      for (const item of snap.rawLinks) {
         try {
-          const target = new URL(href, u.toString());
-          if (target.origin !== origin) continue;
+          const target = new URL(item.href, u.toString());
+          if (!allowedOrigins.has(target.origin)) continue;
           const p = `${target.pathname}${target.search}`;
-          if (!resolvedLinks.includes(p)) resolvedLinks.push(p);
+          if (seenHere.has(p)) continue;
+          seenHere.add(p);
+          resolvedLinks.push({ path: p, label: item.label || target.pathname });
         } catch {
           // ignore malformed href
         }
@@ -233,47 +362,85 @@ async function defaultNavCrawl(opts: {
       };
     };
 
-    const queue: string[] = [new URL(app.baseUrl).pathname + new URL(app.baseUrl).search];
+    const startPath = new URL(app.baseUrl).pathname + new URL(app.baseUrl).search;
+    const queue: { path: string; label: string }[] = [{ path: startPath, label: "Home" }];
     const seen = new Set<string>();
 
     while (queue.length > 0 && pages.length < maxPages) {
       if (signal?.aborted) break;
       const left = deadline - Date.now();
-      if (left < 1500) {
+      if (left < 1000) {
         cappedByDeadline = true;
         break;
       }
-      const nextPath = queue.shift() as string;
-      if (seen.has(nextPath)) continue;
-      seen.add(nextPath);
-      const targetUrl = new URL(nextPath, origin).toString();
-      onProgress?.(`crawling ${nextPath}`, pages.length, maxPages);
+      const next = queue.shift() as { path: string; label: string };
+      if (seen.has(next.path)) continue;
+      seen.add(next.path);
+
+      // Pre-navigation safety filter: skip blocked AND mutating links (Sign out, Delete, Billing, etc.)!
+      if (pages.length > 0) {
+        const verdict = classify(
+          { action: "click", role: "link", name: `${next.label} ${next.path}`, sameOrigin: true },
+          policy,
+        );
+        if (verdict.level !== "safe") {
+          skippedUnsafeLinks += 1;
+          continue;
+        }
+      }
+
+      const targetUrl = new URL(next.path, baseOrigin).toString();
+      onProgress?.(`crawling ${next.path}`, pages.length, maxPages);
       try {
-        await page.goto(targetUrl, {
+        const resp = await page.goto(targetUrl, {
           waitUntil: "domcontentloaded",
           timeout: Math.min(left, 8000),
         });
-        await page
-          .waitForLoadState("load", {
-            timeout: Math.min(Math.max(500, deadline - Date.now()), 2000),
-          })
-          .catch(() => {});
+        const afterGotoLeft = deadline - Date.now();
+        if (afterGotoLeft > 300 && !signal?.aborted) {
+          await page
+            .waitForLoadState("load", { timeout: Math.min(afterGotoLeft, 2000) })
+            .catch(() => {});
+        }
+        if (signal?.aborted || Date.now() >= deadline) {
+          cappedByDeadline = true;
+          break;
+        }
         const curUrl = new URL(page.url());
-        if (curUrl.origin !== origin) continue; // strict same-origin confinement
+        if (!allowedOrigins.has(curUrl.origin)) continue;
+        // Re-check auth status on every traversed page
+        const status = resp?.status() ?? 0;
+        const hasPassword = await page
+          .locator('input[type="password"]:visible')
+          .count()
+          .then((n) => n > 0)
+          .catch(() => false);
+        const authCheck = looksLoggedOut({ url: page.url(), hasPassword });
+        if (status === 401 || status === 403 || authCheck.out) {
+          loginExpiredMidCrawl =
+            status === 401 || status === 403 ? `HTTP ${status} at ${next.path}` : authCheck.reason;
+          break;
+        }
         const { info, links } = await extractPage();
         pages.push(info);
         for (const l of links) {
-          if (!seen.has(l) && queue.length < maxPages * 2) queue.push(l);
+          if (!seen.has(l.path) && queue.length < maxPages * 2) queue.push(l);
         }
       } catch {
-        // individual broken nav link never aborts the recon pass
+        // aborted cross-origin redirect or broken link never crashes recon
       }
     }
-    if (queue.length > 0 && Date.now() >= deadline - 1500) cappedByDeadline = true;
+    if (queue.length > 0 && Date.now() >= deadline - 1000) cappedByDeadline = true;
   } finally {
-    await launched.close().catch(() => {});
+    signal?.removeEventListener("abort", onAbort);
+    await launched?.close().catch(() => {});
   }
-  return { pages, cappedByDeadline };
+  return {
+    pages,
+    skippedUnsafeLinks,
+    ...(loginExpiredMidCrawl ? { loginExpiredMidCrawl } : {}),
+    cappedByDeadline,
+  };
 }
 
 /**
@@ -287,6 +454,7 @@ export async function runOnboardingRecon(opts: {
   maxMin?: number;
   maxPages?: number;
   sourcesOnly?: boolean;
+  webSearchAllowed?: boolean;
   signal?: AbortSignal;
   now?: () => number;
   probeFn?: (args: {
@@ -306,12 +474,41 @@ export async function runOnboardingRecon(opts: {
   onProgress?: (msg: string, done: number, total: number) => void;
 }): Promise<ReconReport> {
   const nowFn = opts.now ?? Date.now;
-  const maxMin = Math.min(15, Math.max(0.05, opts.maxMin ?? 5));
+  const maxMin = Math.min(15, Math.max(0.005, opts.maxMin ?? 5));
   const maxMs = Math.round(maxMin * 60_000);
   const maxPages = Math.min(24, Math.max(1, opts.maxPages ?? 12));
+  const webSearchAllowed = opts.webSearchAllowed !== false;
   const startedMs = nowFn();
   const deadline = startedMs + maxMs;
   const savedLogin = hasState(opts.root, opts.app.slug);
+
+  // Single absolute deadline AbortController linked to caller signal.
+  const deadlineAc = new AbortController();
+  const onCallerAbort = () => deadlineAc.abort();
+  if (opts.signal?.aborted) deadlineAc.abort();
+  else opts.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  let hardTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadlineFired = false;
+  const deadlinePromise = new Promise<"deadline">((resolve) => {
+    hardTimer = setTimeout(() => {
+      deadlineFired = true;
+      deadlineAc.abort();
+      resolve("deadline");
+    }, maxMs);
+  });
+  const abortPromise = opts.signal
+    ? new Promise<"aborted">((resolve) => {
+        if (opts.signal?.aborted) return resolve("aborted");
+        opts.signal?.addEventListener("abort", () => resolve("aborted"), { once: true });
+      })
+    : undefined;
+
+  const raceBounded = <T>(work: Promise<T>): Promise<T | "deadline" | "aborted"> => {
+    work.catch(() => {});
+    const racers: Promise<T | "deadline" | "aborted">[] = [work, deadlinePromise];
+    if (abortPromise) racers.push(abortPromise);
+    return Promise.race(racers);
+  };
 
   opts.onProgress?.("inspecting brief & local sources…", 0, maxPages + 2);
   const sources = inspectLocalSources(opts.projectDir);
@@ -321,55 +518,93 @@ export async function runOnboardingRecon(opts: {
     ran: false,
     pagesVisited: 0,
     pages: [],
+    skippedUnsafeLinks: 0,
     cappedByDeadline: false,
   };
   let timedOut = false;
 
-  if (opts.sourcesOnly) {
-    access = {
-      state: "skipped",
-      url: opts.app.baseUrl,
-      reason: "sources-only recon requested",
-      hasSavedLogin: savedLogin,
-    };
-  } else {
-    opts.onProgress?.(`checking access to ${opts.app.baseUrl}…`, 1, maxPages + 2);
-    const probe = opts.probeFn ?? defaultAccessProbe;
-    const probed = await probe({
-      root: opts.root,
-      app: opts.app,
-      remainingMs: Math.max(0, deadline - nowFn()),
-      ...(opts.signal ? { signal: opts.signal } : {}),
-    });
-    access = {
-      state: probed.state,
-      url: probed.url,
-      reason: probed.reason,
-      hasSavedLogin: savedLogin,
-    };
-
-    if (access.state === "ok") {
-      const left = deadline - nowFn();
-      if (left <= 1000) {
-        timedOut = true;
-        crawl.cappedByDeadline = true;
-      } else {
-        const crawlImpl = opts.crawlFn ?? defaultNavCrawl;
-        const crawled = await crawlImpl({
+  try {
+    if (opts.sourcesOnly) {
+      access = {
+        state: "skipped",
+        url: opts.app.baseUrl,
+        reason: "sources-only recon requested",
+        hasSavedLogin: savedLogin,
+      };
+    } else {
+      opts.onProgress?.(`checking access to ${opts.app.baseUrl}…`, 1, maxPages + 2);
+      const probe = opts.probeFn ?? defaultAccessProbe;
+      const probeOutcome = await raceBounded(
+        probe({
           root: opts.root,
           app: opts.app,
-          deadline,
-          maxPages,
-          ...(opts.signal ? { signal: opts.signal } : {}),
-          onProgress: (msg, visited, total) => opts.onProgress?.(msg, visited + 2, total + 2),
-        });
-        crawl.ran = true;
-        crawl.pages = crawled.pages;
-        crawl.pagesVisited = crawled.pages.length;
-        crawl.cappedByDeadline = crawled.cappedByDeadline;
-        if (crawled.cappedByDeadline || nowFn() >= deadline) timedOut = true;
+          remainingMs: Math.max(0, deadline - nowFn()),
+          signal: deadlineAc.signal,
+        }),
+      );
+      if (probeOutcome === "deadline" || probeOutcome === "aborted") {
+        timedOut = probeOutcome === "deadline" || deadlineFired;
+        crawl.cappedByDeadline = timedOut;
+        access = {
+          state: "unreachable",
+          url: opts.app.baseUrl,
+          reason:
+            probeOutcome === "aborted"
+              ? "recon cancelled"
+              : `recon time cap (${maxMin} min) reached during access check`,
+          hasSavedLogin: savedLogin,
+        };
+      } else {
+        access = {
+          state: probeOutcome.state,
+          url: probeOutcome.url,
+          reason: probeOutcome.reason,
+          hasSavedLogin: savedLogin,
+        };
+
+        if (access.state === "ok") {
+          const left = deadline - nowFn();
+          if (left <= 500 || deadlineAc.signal.aborted) {
+            timedOut = true;
+            crawl.cappedByDeadline = true;
+          } else {
+            const crawlImpl = opts.crawlFn ?? defaultNavCrawl;
+            const crawlOutcome = await raceBounded(
+              crawlImpl({
+                root: opts.root,
+                app: opts.app,
+                deadline,
+                maxPages,
+                signal: deadlineAc.signal,
+                onProgress: (msg, visited, total) => opts.onProgress?.(msg, visited + 2, total + 2),
+              }),
+            );
+            crawl.ran = true;
+            if (crawlOutcome === "deadline" || crawlOutcome === "aborted") {
+              timedOut = crawlOutcome === "deadline" || deadlineFired;
+              crawl.cappedByDeadline = true;
+            } else {
+              crawl.pages = crawlOutcome.pages;
+              crawl.pagesVisited = crawlOutcome.pages.length;
+              crawl.skippedUnsafeLinks = crawlOutcome.skippedUnsafeLinks ?? 0;
+              crawl.cappedByDeadline = crawlOutcome.cappedByDeadline;
+              if (crawlOutcome.loginExpiredMidCrawl) {
+                access = {
+                  state: "login-required",
+                  url: opts.app.baseUrl,
+                  reason: `login required during crawl (${crawlOutcome.loginExpiredMidCrawl})`,
+                  hasSavedLogin: savedLogin,
+                };
+              }
+              if (crawlOutcome.cappedByDeadline || nowFn() >= deadline) timedOut = true;
+            }
+          }
+        }
       }
     }
+  } finally {
+    if (hardTimer) clearTimeout(hardTimer);
+    opts.signal?.removeEventListener("abort", onCallerAbort);
   }
 
   const suggestedFocusAreas = crawl.pages
@@ -392,6 +627,11 @@ export async function runOnboardingRecon(opts: {
       "brief.md still contains TODO placeholders — the onboarding grill will fill them.",
     );
   }
+  if (crawl.skippedUnsafeLinks > 0) {
+    warnings.push(
+      `Skipped ${crawl.skippedUnsafeLinks} mutating/blocked nav link(s) to keep recon strictly read-only.`,
+    );
+  }
   if (crawl.cappedByDeadline) {
     warnings.push(`Recon hit its ${maxMin} min time limit after ${crawl.pagesVisited} page(s).`);
   }
@@ -403,6 +643,7 @@ export async function runOnboardingRecon(opts: {
     appName: opts.app.name,
     baseUrl: opts.app.baseUrl,
     mode: opts.sourcesOnly ? "sources-only" : "full",
+    webSearchAllowed,
     startedAt: new Date(startedMs).toISOString(),
     finishedAt: new Date(finishedMs).toISOString(),
     elapsedMs: Math.max(0, finishedMs - startedMs),
@@ -427,12 +668,14 @@ export async function runOnboardingRecon(opts: {
 export function formatReconSummary(r: ReconReport): string {
   const sec = (r.elapsedMs / 1000).toFixed(1);
   const lines = [
-    `Onboarding recon (${r.mode}, ${sec}s / ${Math.round(r.maxMs / 1000)}s cap${r.timedOut ? " · capped" : ""}):`,
+    `Onboarding recon (${r.mode}, ${sec}s / ${Math.round(r.maxMs / 1000)}s cap${r.timedOut ? " · capped" : ""} · webSearch=${r.webSearchAllowed ? "allowed" : "disabled"}):`,
     `- Access: ${r.access.state} (${r.access.url} — ${r.access.reason})`,
-    `- Local sources: brief=${r.sources.briefPresent ? (r.sources.briefHasTodos ? "present (has TODOs)" : "ready") : "missing"}, ${r.sources.files.length} file(s), ${r.sources.urls.length} URL(s), ${r.sources.findingsCount} existing finding(s)`,
+    `- Local sources: brief=${r.sources.briefPresent ? (r.sources.briefHasTodos ? "present (has TODOs)" : "ready") : "missing"}, ${r.sources.files.length} context file(s), ${r.sources.urls.length} URL(s), ${r.sources.inputSources.length} source note(s), ${r.sources.findingsCount} existing finding(s)`,
   ];
   if (r.crawl.ran) {
-    lines.push(`- Crawled ${r.crawl.pagesVisited} page(s):`);
+    lines.push(
+      `- Crawled ${r.crawl.pagesVisited} page(s)${r.crawl.skippedUnsafeLinks ? ` (${r.crawl.skippedUnsafeLinks} unsafe link(s) skipped)` : ""}:`,
+    );
     for (const pg of r.crawl.pages.slice(0, 10)) {
       const h = pg.headings[0] ? ` — "${pg.headings[0]}"` : pg.title ? ` — "${pg.title}"` : "";
       lines.push(`  • ${pg.path}${h} (${pg.navLinks} nav links)`);
@@ -445,7 +688,7 @@ export function formatReconSummary(r: ReconReport): string {
   lines.push(
     r.recommendations.nextAction === "login-or-sources-only"
       ? "Next: run `/demo login` to authenticate and resume recon, OR re-run with `sourcesOnly: true`."
-      : "Next: grill the user on focus areas, audience, stance, tone/voice, length, brand & whether to run in standard mode or Autopilot.",
+      : `Next: ${r.webSearchAllowed ? "optionally run 1–2 bounded public web searches (zero secrets), then " : "(webSearch is disabled — do NOT call web_search) "}grill the user on focus areas, audience, stance, tone/voice, length, brand & whether to run in standard mode or Autopilot.`,
   );
   return lines.join("\n");
 }

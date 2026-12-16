@@ -19,7 +19,7 @@ import {
 } from "../autopilot/lease.ts";
 import { INTERACTIVE_MODES, type InteractiveMode } from "../config.ts";
 import type { Job } from "../jobs.ts";
-import { formatQa, readQa, renderEvent, runQaSafe } from "../qa/run.ts";
+import { formatQa, qaBlocker, readQa, renderEvent, runQaSafe } from "../qa/run.ts";
 import { buildInteractiveForRender } from "../render/interactive.ts";
 import {
   type RenderRequest,
@@ -50,23 +50,30 @@ export function startRender(rt: Runtime, request: RenderRequest): Job<RenderReco
   if (rt.jobs.running("render"))
     throw new Error("a render is already running — wait for it or cancel it");
   planRender(p.dir, cfg, request); // validate (gate, inputs, brands) before starting
+  const apLease =
+    request.by === "agent" && request.autopilotLeaseId
+      ? activeAutopilotLease(p.dir, p.slug, new Date(), request.autopilotLeaseId)
+      : undefined;
+  const leaseSig = apLease ? rt.autopilotSignal(apLease) : undefined;
   return rt.jobs.start<RenderRecord>(
     "render",
     p.slug,
-    (signal) =>
-      runRender({
+    (signal) => {
+      const linked = leaseSig ? AbortSignal.any([signal, leaseSig]) : signal;
+      return runRender({
         projectDir: p.dir,
         appDir: appDir(cfg.root, p.app.slug),
         config: cfg,
         request,
-        signal,
+        signal: linked,
         onProgress: (pr) =>
           rt.bus.publish(
             "render.progress",
             { ...pr, message: `🎞 ${request.kind} ${pr.label}` },
             p.slug,
           ),
-      }),
+      });
+    },
     (j: Job<RenderRecord>) => {
       const rec = j.result;
       rt.bus.publish(
@@ -86,27 +93,23 @@ export function startRender(rt: Runtime, request: RenderRequest): Job<RenderReco
       rt.setStatus(undefined, true);
       const q = rec?.qa ? readQa(p.dir, rec.version) : undefined;
       let autopilotLine = "";
-      if (rec && request.kind === "final") {
-        const ap = activeAutopilotLease(p.dir, p.slug);
+      // Only handle Autopilot transitions for agent renders explicitly bound to an active matching lease!
+      if (request.by === "agent" && request.autopilotLeaseId && request.kind === "final") {
+        const ap = activeAutopilotLease(p.dir, p.slug, new Date(), request.autopilotLeaseId);
         if (ap) {
-          if (rec.qa?.status === "blocked") {
-            const stopped = stopAutopilotLease(p.dir, {
-              status: "blocked",
-              reason: `QA hard stop on final render v${rec.version} (broken file or leaking redaction)`,
-            });
-            rt.bus.publish(
-              "autopilot.stopped",
-              {
-                lease: stopped?.id ?? ap.id,
-                status: "blocked",
-                version: rec.version,
-                message: `autopilot stopped on final v${rec.version}: QA hard stop requires human review`,
-              },
+          const blocker = rec ? qaBlocker(rec) : "final render did not complete";
+          if (j.status !== "done" || !rec || blocker) {
+            rt.blockAutopilot(
+              p.dir,
               p.slug,
+              blocker ?? `final render ${j.status}`,
+              request.autopilotLeaseId,
             );
-            autopilotLine = `\nAutopilot lease ${ap.id} STOPPED (blocked): QA reported a hard stop on final render v${rec.version}. Hand back to the user.`;
-          } else if ((rec.qa?.high ?? 0) > 0 && ap.counters.qaFixPasses < ap.maxQaFixPasses) {
-            const slot = consumeAutopilotQaFix(p.dir, p.slug);
+            autopilotLine = `\nAutopilot lease ${ap.id} STOPPED (blocked): ${blocker ?? `final render ${j.status}`}. Hand back to the user.`;
+          } else if ((rec.qa?.high ?? 0) > 0) {
+            const slot = consumeAutopilotQaFix(p.dir, p.slug, {
+              expectedLeaseId: request.autopilotLeaseId,
+            });
             if (slot.ok) {
               rt.bus.publish(
                 "autopilot.step",
@@ -114,17 +117,32 @@ export function startRender(rt: Runtime, request: RenderRequest): Job<RenderReco
                   lease: ap.id,
                   stage: "render",
                   version: rec.version,
-                  message: `autopilot: QA has ${rec.qa?.high} high warning(s) — QA fix pass ${slot.lease.counters.qaFixPasses}/${slot.lease.maxQaFixPasses}`,
+                  message: `autopilot: QA has ${rec.qa?.high} high warning(s) — starting QA fix pass ${slot.lease.counters.qaFixPasses}/${slot.lease.maxQaFixPasses}`,
                 },
                 p.slug,
               );
-              autopilotLine = `\nAutopilot lease ${ap.id}: ${rec.qa?.high} warning(s) need attention (QA fix pass ${slot.lease.counters.qaFixPasses}/${slot.lease.maxQaFixPasses} allocated). Fix the root cause if straightforward, or present final v${rec.version} as the Autopilot first cut.`;
+              autopilotLine = `\nAutopilot lease ${ap.id}: ${rec.qa?.high} high-priority QA warning(s) found — QA fix pass ${slot.lease.counters.qaFixPasses}/${slot.lease.maxQaFixPasses} allocated. Fix the root cause and re-render a final.`;
+            } else {
+              rt.abortAutopilot(ap.id);
+              rt.bus.publish(
+                "autopilot.stopped",
+                {
+                  lease: ap.id,
+                  status: "blocked",
+                  version: rec.version,
+                  message: `autopilot paused on final v${rec.version}: ${slot.reason}`,
+                },
+                p.slug,
+              );
+              autopilotLine = `\nAutopilot lease ${ap.id} STOPPED (${slot.reason}): present final render v${rec.version} and remaining QA notes to the user.`;
             }
           } else {
             const done = stopAutopilotLease(p.dir, {
               status: "completed",
+              expectedLeaseId: request.autopilotLeaseId,
               reason: `Autopilot first cut ready (final render v${rec.version})`,
             });
+            rt.abortAutopilot(ap.id);
             rt.bus.publish(
               "autopilot.completed",
               {
@@ -418,6 +436,12 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
           );
         }
         case "start": {
+          const apLease = activeAutopilotLease(p.dir, p.slug);
+          if (apLease && params.confirmUnredacted) {
+            throw new Error(
+              "Autopilot cannot bypass enabled privacy redactions (confirmUnredacted requires explicit human action outside Autopilot)",
+            );
+          }
           const job = startRender(rt, {
             kind: params.kind ?? "draft",
             ...(params.annotations === "none"
@@ -435,6 +459,7 @@ export function registerRenderTool(pi: ExtensionAPI, rt: Runtime): void {
               ...(params.interactive !== undefined ? { interactive: params.interactive } : {}),
             },
             ...(params.confirmUnredacted ? { confirmUnredacted: true } : {}),
+            ...(apLease ? { autopilotLeaseId: apLease.id } : {}),
             by: "agent",
           });
           return result(

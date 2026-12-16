@@ -31,7 +31,7 @@ import { typeHuman } from "../browser/cursor/typing.ts";
 import { installObservers } from "../browser/observers.ts";
 import { killMarker, newMarker } from "../browser/processes.ts";
 import { waitForDomQuiet } from "../browser/quiet.ts";
-import { EMPTY_POLICY, type Policy } from "../browser/safety.ts";
+import { EMPTY_POLICY, type Policy, classify } from "../browser/safety.ts";
 import { type BrowserSession, openSession } from "../browser/session.ts";
 import { holdAt, holdPoints } from "../budget/holds.ts";
 import { CallStalledError, withDeadline } from "../discovery/watchdog.ts";
@@ -178,8 +178,10 @@ export interface RecordOptions {
   maxInFlightFixes?: number;
   /** Adaptive post-navigation stability cap in ms (default 2500; 0 = off; Item 30, R3-23). */
   settleMaxMs?: number;
-  /** App safety policy for gating in-flight target replacements (same-or-safer level, never blocked). */
+  /** App safety policy for gating in-flight target replacements (and original steps when `enforceSafety` is true). */
   policy?: Policy;
+  /** Enforce destructive-action & origin safety checks on original storyboard steps before dispatch (enabled under Autopilot). */
+  enforceSafety?: boolean;
   /** Optional fast 1-step model fallback for in-flight target repair when deterministic ARIA matching finds nothing. */
   modelFixer?: ModelFixer;
   /** Cap for one page's JavaScript heap in MB (0 or unset = Chromium's own). */
@@ -247,6 +249,19 @@ export interface TakeResult {
 }
 
 class CancelledError extends Error {}
+
+/** An original storyboard step tripped the app's destructive-action or cross-origin safety policy (never retried or repaired). */
+export class SafetyBlockedError extends Error {
+  readonly scene: string;
+  readonly step: number;
+  readonly reason: string;
+  constructor(scene: string, step: number, reason: string) {
+    super(`safety blocked scene ${scene} step ${step + 1}: ${reason}`);
+    this.scene = scene;
+    this.step = step;
+    this.reason = reason;
+  }
+}
 
 /** An in-flight minor target fix succeeded and the scene is safe to re-shot cleanly (does not consume a retry). */
 class InFlightReshotError extends Error {
@@ -442,6 +457,83 @@ class StepRunner {
     return box;
   }
 
+  private async checkStepSafety(
+    c: RunCtx,
+    step: Step,
+    scene: string,
+    index: number,
+  ): Promise<void> {
+    if (!this.opts.enforceSafety) return;
+    const policy = this.opts.policy ?? EMPTY_POLICY;
+    const baseOrigin = new URL(this.opts.baseUrl).origin;
+    const allowedOrigins = new Set<string>([baseOrigin]);
+    for (const o of policy.allowOrigins) {
+      try {
+        allowedOrigins.add(new URL(o).origin);
+      } catch {
+        // ignore invalid origin
+      }
+    }
+
+    if (step.do === "goto") {
+      const dest = new URL(step.url, this.opts.baseUrl);
+      const sameOrigin = allowedOrigins.has(dest.origin);
+      const v = classify({ action: "goto", name: dest.toString(), sameOrigin }, policy);
+      if (v.level === "blocked") throw new SafetyBlockedError(scene, index, v.reason);
+      return;
+    }
+
+    if (step.do === "click" || step.do === "type" || step.do === "improvise") {
+      const tgt = step.target;
+      const role = tgt && "role" in tgt ? tgt.role : undefined;
+      const descName = tgt
+        ? "name" in tgt && tgt.name
+          ? tgt.name
+          : "text" in tgt && tgt.text
+            ? tgt.text
+            : "label" in tgt && tgt.label
+              ? tgt.label
+              : describeTarget(tgt)
+        : "";
+      // Also inspect the resolved live DOM element's accessible label/text when available
+      let liveName = descName;
+      if (tgt) {
+        try {
+          const loc = locate(c.page, tgt);
+          const extra = await loc
+            .first()
+            .evaluate((el) => {
+              const e = el as unknown as {
+                getAttribute?: (k: string) => string | null;
+                textContent?: string | null;
+              };
+              return [e.getAttribute?.("aria-label"), e.textContent]
+                .filter(Boolean)
+                .join(" ")
+                .trim()
+                .slice(0, 120);
+            })
+            .catch(() => "");
+          if (extra) liveName = `${descName} ${extra}`.trim();
+        } catch {
+          // ignore if locator cannot be read yet; descName still checked
+        }
+      }
+      const action = step.do === "improvise" ? "type" : step.do;
+      const submit = step.do === "improvise" ? step.submit : undefined;
+      const v = classify(
+        {
+          action,
+          ...(role ? { role } : {}),
+          name: liveName,
+          ...(submit !== undefined ? { submit } : {}),
+        },
+        policy,
+      );
+      if (v.level === "blocked") throw new SafetyBlockedError(scene, index, v.reason);
+    }
+  }
+
   async run(
     c: RunCtx,
     step: Step,
@@ -449,6 +541,7 @@ class StepRunner {
     index: number,
     sceneSettle?: false | number,
   ): Promise<void> {
+    await this.checkStepSafety(c, step, scene, index);
     const at = { scene, step: index };
     const mark = step.mark ? { mark: step.mark } : {};
     const urlBefore = c.page.url();
@@ -1125,6 +1218,14 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
                 opts.signal,
               );
             } catch (err) {
+              if (err instanceof SafetyBlockedError) {
+                log.log("safety-blocked", {
+                  scene: scene.id,
+                  step: i,
+                  data: { reason: err.reason },
+                });
+                throw err;
+              }
               if (err instanceof CallStalledError) {
                 if (err.aborted) {
                   // interrupted while a step ran: write down where it was, then stop as a cancel
@@ -1276,7 +1377,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
           report();
           break;
         } catch (err) {
-          if (err instanceof CancelledError) throw err;
+          if (err instanceof CancelledError || err instanceof SafetyBlockedError) throw err;
           const scene = workingStoryboard.scenes[k] as Scene;
           const message = (err as Error).message;
           const stalled = err instanceof StepStalledError;

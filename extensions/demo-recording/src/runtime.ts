@@ -11,6 +11,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  type AutopilotLease,
+  activeAutopilotLease,
+  stopAutopilotLease,
+} from "./autopilot/lease.ts";
 import { closePool } from "./browser/pool.ts";
 import { EventBus } from "./bus.ts";
 import { layerFiles } from "./config-edit.ts";
@@ -134,6 +139,75 @@ export class Runtime {
   private panel: PanelHandle | undefined;
   private panelStarting: Promise<PanelHandle> | undefined;
   private readonly panelToken = crypto.randomBytes(32).toString("hex");
+  private readonly leaseControllers = new Map<
+    string,
+    { ac: AbortController; timer?: ReturnType<typeof setTimeout> }
+  >();
+
+  /** Obtain an AbortSignal bound to a specific Autopilot lease ID that aborts on Stop or wall-time expiry. */
+  autopilotSignal(lease: AutopilotLease): AbortSignal {
+    let entry = this.leaseControllers.get(lease.id);
+    if (!entry) {
+      const ac = new AbortController();
+      const leftMs = Math.max(0, Date.parse(lease.expiresAt) - Date.now());
+      const timer = setTimeout(() => {
+        ac.abort();
+        this.leaseControllers.delete(lease.id);
+      }, leftMs);
+      timer.unref?.();
+      entry = { ac, timer };
+      this.leaseControllers.set(lease.id, entry);
+    }
+    return entry.ac.signal;
+  }
+
+  /** Abort all work bound to `leaseId` (called on `/demo autopilot stop`, hard stop, or shutdown). */
+  abortAutopilot(leaseId?: string): void {
+    if (leaseId) {
+      const entry = this.leaseControllers.get(leaseId);
+      if (entry) {
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.ac.abort();
+        this.leaseControllers.delete(leaseId);
+      }
+      return;
+    }
+    for (const [id, entry] of this.leaseControllers.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.ac.abort();
+      this.leaseControllers.delete(id);
+    }
+  }
+
+  /**
+   * Unconditional hard-stop revocation for Autopilot (login expiry, destructive safety block,
+   * broken file / leaking redaction, cap exhaustion). Never affects normal human-gated mode.
+   */
+  blockAutopilot(
+    projectDir: string,
+    projectSlug: string,
+    reason: string,
+    expectedLeaseId?: string,
+  ): AutopilotLease | undefined {
+    const active = activeAutopilotLease(projectDir, projectSlug, new Date(), expectedLeaseId);
+    if (!active) return undefined;
+    const stopped = stopAutopilotLease(projectDir, {
+      status: "blocked",
+      reason,
+      expectedLeaseId: active.id,
+    });
+    this.abortAutopilot(active.id);
+    this.bus.publish(
+      "autopilot.stopped",
+      {
+        lease: active.id,
+        status: "blocked",
+        message: `autopilot paused: ${reason}`,
+      },
+      projectSlug,
+    );
+    return stopped;
+  }
 
   /** Scoped 128-bit capability token for `/interactive/<cap>/<slug>/...` previews (never the panel bearer token). */
   interactiveCap(slug: string): string {
@@ -735,6 +809,7 @@ export class Runtime {
   }
 
   async shutdown(): Promise<void> {
+    this.abortAutopilot();
     await this.jobs.cancelAll().catch(() => {});
     this.setStatus(undefined, true);
     await this.closeDiscovery().catch(() => {});

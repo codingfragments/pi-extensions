@@ -829,19 +829,38 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
           case "onboard": {
             const p = rt.requireProject();
             const cfg = rt.getConfig();
-            const sourcesOnly = rest.includes("--sources-only");
-            const numArg = rest.find((a) => /^\d+$/.test(a));
-            const maxMin = numArg
-              ? Math.min(15, Math.max(1, Number(numArg)))
-              : cfg.onboarding.reconMaxMin;
-            const note = rest
-              .filter((a) => a !== "--sources-only" && a !== numArg)
-              .join(" ")
-              .trim();
+            let sourcesOnly = false;
+            let maxMin = cfg.onboarding.reconMaxMin;
+            let sawMin = false;
+            const noteParts: string[] = [];
+            for (const tok of rest) {
+              if (tok === "--sources-only") {
+                sourcesOnly = true;
+              } else if (tok.startsWith("--")) {
+                throw new Error(
+                  `unknown flag "${tok}" (usage: /demo onboard [1..15] [--sources-only] [notes…])`,
+                );
+              } else if (!sawMin && noteParts.length === 0 && /^-?\d+(?:\.\d+)?$/.test(tok)) {
+                const n = Number(tok);
+                if (!Number.isInteger(n) || n < 1 || n > 15) {
+                  throw new Error(
+                    `onboarding recon cap must be a whole number 1..15 minutes (got "${tok}")`,
+                  );
+                }
+                maxMin = n;
+                sawMin = true;
+              } else {
+                noteParts.push(tok);
+              }
+            }
+            const note = noteParts.join(" ").trim();
             pi.sendUserMessage(
               [
                 `Run detailed onboarding for active project "${p.slug}" (${p.app.name} at ${p.app.baseUrl}) using the demo-onboard skill.`,
                 `Start with demo_rec_onboard(action="recon", maxMin=${maxMin}${sourcesOnly ? ", sourcesOnly=true" : ""}) — strict ${maxMin}-minute cap.`,
+                cfg.onboarding.webSearch
+                  ? "Public web search is enabled (zero secrets/private URLs)."
+                  : "Public web search is DISABLED in config (onboarding.webSearch=false) — do NOT run web_search.",
                 "Then grill me with concrete opinions via ask_user_question on focus areas, audience, stance, tone/voice, length, brand, output format, and whether to proceed in standard mode or Autopilot.",
                 ...(note ? [`User notes: ${note}`] : []),
               ].join(" "),
@@ -858,14 +877,21 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
             const cfg = rt.getConfig();
             const act = (rest[0] ?? "status").toLowerCase();
             if (act === "status") {
+              if (rest.length > 1) {
+                throw new Error("usage: /demo autopilot status (takes no extra arguments)");
+              }
               return report(ctx, formatAutopilotStatus(readAutopilotLease(p.dir)), "info");
             }
             if (act === "stop") {
+              if (rest.length > 1) {
+                throw new Error("usage: /demo autopilot stop (takes no extra arguments)");
+              }
               const stopped = stopAutopilotLease(p.dir, {
                 status: "stopped",
                 reason: "stopped by user via /demo autopilot stop",
               });
               if (!stopped) return report(ctx, "No Autopilot lease to stop.", "info");
+              rt.abortAutopilot(stopped.id);
               rt.bus.publish(
                 "autopilot.stopped",
                 {
@@ -879,8 +905,25 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
               return report(ctx, formatAutopilotStatus(stopped), "info");
             }
             if (act === "start") {
-              const wallMin = rest[1] ? Number(rest[1]) : cfg.autopilot.defaultWallMin;
-              const maxTtsChars = rest[2] ? Number(rest[2]) : cfg.autopilot.maxTtsChars;
+              if (rest.length > 3) {
+                throw new Error("usage: /demo autopilot start [wall-min] [max-tts-chars]");
+              }
+              const parseStrictInt = (raw: string, name: string) => {
+                if (!/^\d+$/.test(raw))
+                  throw new Error(`${name} must be a whole number (got "${raw}")`);
+                return Number(raw);
+              };
+              const wallMin =
+                rest[1] !== undefined
+                  ? parseStrictInt(rest[1], "wall-min")
+                  : cfg.autopilot.defaultWallMin;
+              const maxTtsChars =
+                rest[2] !== undefined
+                  ? parseStrictInt(rest[2], "max-tts-chars")
+                  : cfg.autopilot.maxTtsChars;
+              // Abort any superseded lease before issuing the new one
+              const prev = readAutopilotLease(p.dir);
+              if (prev?.status === "active") rt.abortAutopilot(prev.id);
               const lease = startAutopilotLease(p.dir, p.slug, {
                 grantedBy: "cli",
                 maxWallMin: wallMin,
@@ -907,10 +950,8 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
               );
               return report(ctx, formatAutopilotStatus(lease), "info");
             }
-            return report(
-              ctx,
-              "usage: /demo autopilot start [wall-min] [max-tts-chars] | status | stop",
-              "warning",
+            throw new Error(
+              `unknown autopilot action "${act}" (usage: /demo autopilot start [wall-min] [max-tts-chars] | status | stop)`,
             );
           }
           case "doctor": {

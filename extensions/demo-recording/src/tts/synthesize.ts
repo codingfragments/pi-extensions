@@ -78,6 +78,8 @@ export interface RenderOptions {
     engine: string;
     cached: boolean;
   }) => void;
+  /** Called right before each uncached provider synthesis call with exact resolved text length (used by Autopilot spend caps). */
+  onBeforeSynthesize?: (info: { chars: number; engine: string; section: string }) => void;
   /** Override for tests: transcribe audio → words. */
   transcribe?: (wav: string, text: string) => Promise<TimedWord[]>;
 }
@@ -197,6 +199,7 @@ async function renderWith(
       }
     }
     if (!cached) {
+      o.onBeforeSynthesize?.({ chars: text.length, engine: engine.id, section: section.key });
       const tmp = `${wav}.${process.pid}.tmp.wav`;
       const res = await engine.synthesize(text, tmp, voice.id, o.signal);
       durationSec = res.durationSec;

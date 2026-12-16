@@ -1,11 +1,13 @@
 /**
  * Item 38 PR 1 — Onboarding Recon & Config tests:
  *   - Config validation for `onboarding.*` and `autopilot.*` + `CONFIG_DOCS`
- *   - Local source inspection (brief TODOs, files, URLs, findings)
- *   - Access failure / login-required clean pause (`nextAction: "login-or-sources-only"`)
- *   - Sources-only mode (`sourcesOnly: true`)
- *   - Hard wall-time deadline enforcement (`timedOut` + `cappedByDeadline`)
- *   - Real Playwright Chromium same-origin nav crawl persisting `onboarding/recon.json`
+ *   - Real project source layout (`context/`, active source inputs, default `_TODO_` brief stub)
+ *   - Access failure / HTTP 401/500 & login-required pause (`nextAction: "login-or-sources-only"`)
+ *   - `webSearchAllowed: false` propagation & sources-only mode
+ *   - Real wall-time hard deadline enforcement on a stalled probe (not just simulated clock)
+ *   - Real Playwright Chromium crawl: pre-request cross-origin 3xx redirect abort (second server
+ *     receives ZERO requests!), pre-navigation unsafe link filtering (Sign Out / Delete skipped),
+ *     and same-origin heading/focus extraction persisted to `onboarding/recon.json`
  */
 
 import assert from "node:assert/strict";
@@ -18,6 +20,7 @@ import { CONFIG_DOCS } from "../src/config-edit.ts";
 import { resolveConfig } from "../src/config.ts";
 import { formatReconSummary, readRecon, runOnboardingRecon } from "../src/onboarding/recon.ts";
 import { recordFinding } from "../src/workdir/findings.ts";
+import { recordInput } from "../src/workdir/inputs.ts";
 import { ensureProject } from "../src/workdir/layout.ts";
 
 async function chromium() {
@@ -88,24 +91,24 @@ test("Item 38 config: onboarding.* and autopilot.* defaults, validation & CONFIG
   );
 });
 
-test("Item 38 recon: auth-required pause, sources-only mode, local source inspection & hard deadline cap", async () => {
+test("Item 38 recon: default _TODO_ stub, real context/ sources, webSearchAllowed=false, login pause & real wall-time stall cutoff", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-recon-"));
   try {
+    // Use ordinary default brief stub from ensureProject() which contains `_TODO_`!
     const proj = ensureProject(root, {
       project: "onboard-test",
       appName: "AcmeDash",
       appUrl: "https://app.acme.example",
-      brief: [
-        "# Demo brief: onboard-test",
-        "",
-        "- **App:** AcmeDash",
-        "- **URL:** https://app.acme.example",
-        "- **Audience:** TODO",
-        "- **Docs:** https://docs.acme.example/guide",
-      ].join("\n"),
     });
-    fs.mkdirSync(path.join(proj.dir, "sources"), { recursive: true });
-    fs.writeFileSync(path.join(proj.dir, "sources", "notes.md"), "Product notes");
+    fs.mkdirSync(path.join(proj.dir, "context", "sub"), { recursive: true });
+    fs.writeFileSync(path.join(proj.dir, "context", "sub", "deck.md"), "Product deck");
+    recordInput(proj.dir, {
+      stage: "brief",
+      source: "chat",
+      kind: "source",
+      text: "Product docs reference",
+      refs: ["https://docs.acme.example/guide"],
+    });
     recordFinding(proj.dir, {
       kind: "value",
       stage: "discovery",
@@ -113,7 +116,7 @@ test("Item 38 recon: auth-required pause, sources-only mode, local source inspec
       evidence: [],
     });
 
-    // 1. Login required -> stops cleanly without crawling, offers login-or-sources-only!
+    // 1. Login required -> stops cleanly without crawling, detects `_TODO_` & `context/sub/deck.md` & input refs!
     let crawlCalled = false;
     const loginRep = await runOnboardingRecon({
       root,
@@ -121,6 +124,7 @@ test("Item 38 recon: auth-required pause, sources-only mode, local source inspec
       projectSlug: proj.slug,
       app: proj.app,
       maxMin: 5,
+      webSearchAllowed: false,
       probeFn: async () => ({
         state: "login-required",
         url: "https://app.acme.example/login",
@@ -133,54 +137,87 @@ test("Item 38 recon: auth-required pause, sources-only mode, local source inspec
     });
     assert.equal(crawlCalled, false, "crawl skipped when login is required");
     assert.equal(loginRep.access.state, "login-required");
+    assert.equal(loginRep.webSearchAllowed, false);
     assert.equal(loginRep.recommendations.nextAction, "login-or-sources-only");
-    assert.equal(loginRep.sources.briefHasTodos, true);
-    assert.deepEqual(loginRep.sources.files, ["sources/notes.md"]);
-    assert.equal(loginRep.sources.findingsCount, 1);
+    assert.equal(
+      loginRep.sources.briefHasTodos,
+      true,
+      "detects default `_TODO_` brief placeholders",
+    );
+    assert.deepEqual(loginRep.sources.files, ["context/sub/deck.md"]);
+    assert.equal(loginRep.sources.inputSources.length, 1);
     assert.ok(loginRep.sources.urls.includes("https://docs.acme.example/guide"));
+    assert.equal(loginRep.sources.findingsCount, 1);
+    assert.match(formatReconSummary(loginRep), /webSearch=disabled/);
     assert.match(formatReconSummary(loginRep), /\/demo login/);
 
-    // 2. Sources-only mode skips app probe & crawl and proceeds straight to grill
+    // 2. Sources-only mode skips probe & crawl and surfaces webSearchAllowed=false in next instruction
     const srcRep = await runOnboardingRecon({
       root,
       projectDir: proj.dir,
       projectSlug: proj.slug,
       app: proj.app,
       sourcesOnly: true,
+      webSearchAllowed: false,
     });
     assert.equal(srcRep.mode, "sources-only");
     assert.equal(srcRep.access.state, "skipped");
     assert.equal(srcRep.recommendations.nextAction, "grill");
+    assert.match(formatReconSummary(srcRep), /do NOT call web_search/);
 
-    // 3. Hard deadline enforcement (simulated clock advances past maxMs during probe -> crawl skipped & timedOut: true)
-    let fakeNow = 1_700_000_000_000;
-    const cappedRep = await runOnboardingRecon({
+    // 3. Real wall-time hard cutoff against a permanently stalled probe (0.005 min = 300ms cap)
+    const t0 = Date.now();
+    const stalledRep = await runOnboardingRecon({
       root,
       projectDir: proj.dir,
       projectSlug: proj.slug,
       app: proj.app,
-      maxMin: 1,
-      now: () => fakeNow,
-      probeFn: async () => {
-        fakeNow += 61_000; // exceeds 1 min cap!
-        return { state: "ok", url: proj.app.baseUrl, reason: "accessible" };
-      },
+      maxMin: 0.005, // 300 ms real wall-time cap
+      probeFn: () => new Promise(() => {}), // hangs forever unless deadline aborts!
     });
-    assert.equal(cappedRep.timedOut, true);
-    assert.equal(cappedRep.crawl.cappedByDeadline, true);
-    assert.equal(cappedRep.crawl.ran, false);
-    assert.deepEqual(readRecon(proj.dir)?.timedOut, true, "persisted recon.json matches");
+    const elapsed = Date.now() - t0;
+    assert.equal(stalledRep.timedOut, true);
+    assert.equal(stalledRep.access.state, "unreachable");
+    assert.ok(elapsed < 1200, `stalled probe cut off promptly near 300ms (got ${elapsed}ms)`);
+    assert.equal(readRecon(proj.dir)?.timedOut, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
 test(
-  "Item 38 recon (Playwright): live read-only nav crawl respects same-origin & extracts headings/focus areas",
+  "Item 38 recon (Playwright): pre-request 3xx cross-origin redirect block, unsafe link skip, HTTP 500 probe & same-origin crawl",
   { skip: !browserType && "needs Playwright Chromium", timeout: 60_000 },
   async () => {
-    const server = http.createServer((req, res) => {
+    // Second external server: MUST receive ZERO requests even when app issues a 302 redirect to it!
+    let externalHits = 0;
+    const extServer = http.createServer((_req, res) => {
+      externalHits += 1;
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html><body><h1>External</h1></body></html>");
+    });
+    await new Promise<void>((resolve) => extServer.listen(0, "127.0.0.1", resolve));
+    const extPort = (extServer.address() as { port: number }).port;
+
+    let deleteHits = 0;
+    const appServer = http.createServer((req, res) => {
       const u = req.url ?? "/";
+      if (u === "/err500") {
+        res.writeHead(500, { "content-type": "text/html" });
+        res.end("<html><body><h1>Server Error</h1></body></html>");
+        return;
+      }
+      if (u === "/redirect-out") {
+        res.writeHead(302, { location: `http://127.0.0.1:${extPort}/steal` });
+        res.end();
+        return;
+      }
+      if (u === "/delete-account") {
+        deleteHits += 1;
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<html><body>Deleted!</body></html>");
+        return;
+      }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       if (u === "/traces") {
         res.end(
@@ -188,29 +225,41 @@ test(
         );
         return;
       }
-      if (u === "/alerts") {
-        res.end(
-          `<!doctype html><html><head><title>Alerts</title></head><body><nav><a href="/">Home</a></nav><h1>Alert Rules</h1></body></html>`,
-        );
-        return;
-      }
       res.end(`<!doctype html><html><head><title>Acme Pulse</title></head><body>
         <nav>
           <a href="/traces">Traces</a>
-          <a href="/alerts">Alerts</a>
-          <a href="https://external.example/evil">External Link</a>
+          <a href="/redirect-out">Partner Portal</a>
+          <a href="/delete-account">Delete Account</a>
         </nav>
         <h1>Service Overview</h1>
       </body></html>`);
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as { port: number }).port;
+    await new Promise<void>((resolve) => appServer.listen(0, "127.0.0.1", resolve));
+    const appPort = (appServer.address() as { port: number }).port;
+
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-recon-pw-"));
     try {
+      // 1. HTTP 500 endpoint reported as "unreachable" (never falsely "ok"!)
+      const errProj = ensureProject(root, {
+        project: "pw-err",
+        appName: "ErrApp",
+        appUrl: `http://127.0.0.1:${appPort}/err500`,
+      });
+      const errRep = await runOnboardingRecon({
+        root,
+        projectDir: errProj.dir,
+        projectSlug: errProj.slug,
+        app: errProj.app,
+        maxMin: 1,
+      });
+      assert.equal(errRep.access.state, "unreachable");
+      assert.match(errRep.access.reason, /500/);
+
+      // 2. Main app crawl: visits / and /traces, skips Delete Account (blocked), and blocks 302 redirect BEFORE hitting extServer!
       const proj = ensureProject(root, {
         project: "pw-recon",
         appName: "Acme Pulse",
-        appUrl: `http://127.0.0.1:${port}/`,
+        appUrl: `http://127.0.0.1:${appPort}/`,
       });
       const report = await runOnboardingRecon({
         root,
@@ -218,18 +267,23 @@ test(
         projectSlug: proj.slug,
         app: proj.app,
         maxMin: 1,
-        maxPages: 6,
+        maxPages: 8,
       });
       assert.equal(report.access.state, "ok");
       assert.equal(report.crawl.ran, true);
-      assert.equal(report.crawl.pagesVisited, 3, "visited /, /traces, /alerts (skipped external)");
+      assert.equal(report.crawl.pagesVisited, 2, "visited only safe same-origin / and /traces");
+      assert.equal(
+        externalHits,
+        0,
+        "cross-origin 302 redirect blocked BEFORE reaching second server",
+      );
+      assert.equal(deleteHits, 0, "blocked Delete Account nav link was NEVER requested");
+      assert.ok(report.crawl.skippedUnsafeLinks >= 1);
       assert.ok(report.recommendations.suggestedFocusAreas.includes("Service Overview"));
       assert.ok(report.recommendations.suggestedFocusAreas.includes("Distributed Traces"));
-      assert.ok(report.recommendations.suggestedFocusAreas.includes("Alert Rules"));
-      assert.equal(report.recommendations.nextAction, "grill");
-      assert.equal(readRecon(proj.dir)?.crawl.pagesVisited, 3);
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => appServer.close(() => resolve()));
+      await new Promise<void>((resolve) => extServer.close(() => resolve()));
       fs.rmSync(root, { recursive: true, force: true });
     }
   },

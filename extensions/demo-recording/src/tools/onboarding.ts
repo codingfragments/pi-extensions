@@ -50,10 +50,10 @@ export function registerOnboardingTools(pi: ExtensionAPI, rt: Runtime): void {
         }
         return result(formatReconSummary(existing), { recon: existing });
       }
-      const maxMin =
-        params.maxMin !== undefined
-          ? Math.min(15, Math.max(1, Math.round(params.maxMin)))
-          : cfg.onboarding.reconMaxMin;
+      const maxMin = params.maxMin !== undefined ? params.maxMin : cfg.onboarding.reconMaxMin;
+      if (typeof maxMin !== "number" || !Number.isFinite(maxMin) || maxMin < 0.05 || maxMin > 15) {
+        throw new Error('"maxMin" must be between 0.05 and 15 minutes');
+      }
       rt.bus.publish(
         "onboarding.progress",
         {
@@ -70,6 +70,7 @@ export function registerOnboardingTools(pi: ExtensionAPI, rt: Runtime): void {
         app: p.app,
         maxMin,
         sourcesOnly: params.sourcesOnly === true,
+        webSearchAllowed: cfg.onboarding.webSearch,
         ...(signal ? { signal } : {}),
         onProgress: (msg, done, total) => {
           rt.bus.publish(
@@ -99,7 +100,7 @@ export function registerOnboardingTools(pi: ExtensionAPI, rt: Runtime): void {
     label: "Demo autopilot status",
     description:
       "Read-only status of the active project's user-granted Autopilot run lease (remaining wall-time, auto-approvals, TTS spend, auto-heal & QA fix counters). " +
-      "You cannot grant, start, or extend an Autopilot lease — only the user can via /demo autopilot start or the panel.",
+      "You cannot grant, start, or extend an Autopilot lease — only the user can via /demo autopilot start.",
     parameters: Type.Object({
       action: StringEnum(["status"] as const),
     }),

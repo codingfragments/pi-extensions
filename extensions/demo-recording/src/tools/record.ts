@@ -12,6 +12,13 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { sessionGuardFor } from "../auth/guard.ts";
 import { checkBeforeStart } from "../auth/session.ts";
+import {
+  activeAutopilotLease,
+  autoAdvanceStage,
+  consumeAutopilotHeal,
+  consumeAutopilotTake,
+  stopAutopilotLease,
+} from "../autopilot/lease.ts";
 import { loadPolicy } from "../browser/safety.ts";
 import { type TakeLength, measureTake } from "../budget/take.ts";
 import type { Job } from "../jobs.ts";
@@ -243,23 +250,43 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       checkWorkers(initialReq?.workers);
       if (rt.jobs.running("record")) throw new Error("a recording is already running");
       const target = spendTarget("take", version);
+      let usedAutopilotLease = false;
       if (!rt.grants.has("take", p.slug, target)) {
-        const improvise = sb.storyboard.scenes.reduce(
-          (n, s) => n + s.steps.filter((st) => st.do === "improvise").length,
-          0,
-        );
-        return askFirst(
-          rt,
-          "take",
-          target,
-          `record a new take of storyboard v${version} (${sb.storyboard.scenes.length} scene(s)${improvise ? `, ${improvise} live input(s) from ${cfg.improvise.models.join(" → ")}` : ""})`,
-        );
+        if (activeAutopilotLease(p.dir, p.slug)) {
+          usedAutopilotLease = true;
+        } else {
+          const improvise = sb.storyboard.scenes.reduce(
+            (n, s) => n + s.steps.filter((st) => st.do === "improvise").length,
+            0,
+          );
+          return askFirst(
+            rt,
+            "take",
+            target,
+            `record a new take of storyboard v${version} (${sb.storyboard.scenes.length} scene(s)${improvise ? `, ${improvise} live input(s) from ${cfg.improvise.models.join(" → ")}` : ""})`,
+          );
+        }
       }
       await rt.closeDiscovery(); // discovery and recording never share a browser
       const statePath = path.join(appDir(cfg.root, p.app.slug), "auth", "state.json");
-      // a saved login that has expired stops the start, with what to do (S7)
+      // a saved login that has expired stops the start, with what to do (S7) — unconditional even under Autopilot!
       const login = await checkBeforeStart({ root: cfg.root, app: p.app });
       if (!login.ok) {
+        if (usedAutopilotLease || activeAutopilotLease(p.dir, p.slug)) {
+          const stopped = stopAutopilotLease(p.dir, {
+            status: "blocked",
+            reason: `login expired: ${login.message}`,
+          });
+          rt.bus.publish(
+            "autopilot.stopped",
+            {
+              lease: stopped?.id,
+              status: "blocked",
+              message: `autopilot paused: ${login.message}`,
+            },
+            p.slug,
+          );
+        }
         rt.bus.publish("auth.expired", { app: p.app.slug, message: login.message }, p.slug);
         throw new Error(login.message);
       }
@@ -298,7 +325,12 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
       if (["brief", "discovery", "storyboard-review"].includes(state.phase))
         setPhase(p.dir, "recording");
 
-      if (!rt.grants.consume("take", p.slug, target)) throw notAllowed("take", target);
+      if (usedAutopilotLease) {
+        const consumed = consumeAutopilotTake(p.dir, p.slug);
+        if (!consumed.ok) throw notAllowed("take", target);
+      } else if (!rt.grants.consume("take", p.slug, target)) {
+        throw notAllowed("take", target);
+      }
       // the Recording tab's "show the browser window" & "workers" reach the take even when the Director does not pass them on
       const headed = params.headed ?? latestReq?.headed ?? false;
       clearTakeRequest(p.dir);
@@ -412,12 +444,63 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
               length = undefined;
             }
             const miss = length?.verdict === "short" || length?.verdict === "long";
-            const msg = `${reportAs("Operator")} ${takeSummary(j.result, effectiveVersion)}${length ? `\n${lengthLine(length)}` : ""}${bugfix ? `\n${bugfix.summary}\nThe user is asked whether to review & approve bugfix storyboard v${bugfix.bugfixVersion} or re-run discovery for a deeper fix. Do NOT propose this take, write its voice-over, or start discovery until they answer.` : ""}${miss ? "\nThe take MISSES the length budget: the user is asked (accept it, extend the storyboard, or record again). Do not propose this take or write its voice-over until they answer." : ""}`;
-            // When in-flight fixes happened, tell the Director quietly so it waits for the user's decision
-            if (bugfix) rt.tellAgent(msg);
+            const apLease = activeAutopilotLease(p.dir, p.slug);
+            let apNote = "";
+            if (apLease) {
+              if (bugfix) {
+                autoAdvanceStage(p.dir, p.slug, "storyboard", bugfix.bugfixVersion);
+              }
+              const takeNum = Number(j.result.takeId.replace(/^take-/, ""));
+              if (Number.isInteger(takeNum) && takeNum >= 1) {
+                const adv = autoAdvanceStage(p.dir, p.slug, "recording", takeNum);
+                if (adv.advanced) {
+                  rt.bus.publish(
+                    "autopilot.step",
+                    {
+                      lease: apLease.id,
+                      stage: "recording",
+                      version: takeNum,
+                      message: `autopilot: auto-approved ${j.result.takeId}${bugfix ? ` (+ bugfix storyboard v${bugfix.bugfixVersion})` : ""}`,
+                    },
+                    p.slug,
+                  );
+                  apNote = `\nAutopilot lease ${apLease.id}: auto-approved ${j.result.takeId}${bugfix ? ` (and bugfix storyboard v${bugfix.bugfixVersion})` : ""}. Proceed directly to take analysis and voice-over.`;
+                }
+              }
+            }
+            const msg = `${reportAs("Operator")} ${takeSummary(j.result, effectiveVersion)}${length ? `\n${lengthLine(length)}` : ""}${apNote || `${bugfix ? `\n${bugfix.summary}\nThe user is asked whether to review & approve bugfix storyboard v${bugfix.bugfixVersion} or re-run discovery for a deeper fix. Do NOT propose this take, write its voice-over, or start discovery until they answer.` : ""}${miss ? "\nThe take MISSES the length budget: the user is asked (accept it, extend the storyboard, or record again). Do not propose this take or write its voice-over until they answer." : ""}`}`;
+            if (apNote) rt.reportToAgent(msg);
+            else if (bugfix) rt.tellAgent(msg);
             else rt.reportToAgent(msg);
-            if (miss && length && !bugfix) askAboutLength(rt, j.result.takeId, length);
-          } else takeEnded(rt, p, version, j.status, j.error);
+            if (!apNote && miss && length && !bugfix) askAboutLength(rt, j.result.takeId, length);
+          } else {
+            const apLease = activeAutopilotLease(p.dir, p.slug);
+            if (apLease && j.status === "failed") {
+              const heal = consumeAutopilotHeal(p.dir, p.slug);
+              if (!heal.ok) {
+                rt.bus.publish(
+                  "autopilot.stopped",
+                  {
+                    lease: apLease.id,
+                    status: "blocked",
+                    message: `autopilot paused: ${heal.reason}`,
+                  },
+                  p.slug,
+                );
+              } else {
+                rt.bus.publish(
+                  "autopilot.step",
+                  {
+                    lease: apLease.id,
+                    stage: "recording",
+                    message: `autopilot: recording failed — heal slot ${heal.lease.counters.autoHeals}/${heal.lease.maxAutoHeals} available`,
+                  },
+                  p.slug,
+                );
+              }
+            }
+            takeEnded(rt, p, version, j.status, j.error);
+          }
         },
       );
       rt.bus.publish(

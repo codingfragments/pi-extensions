@@ -12,6 +12,11 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { ANNOTATION_TYPES } from "../annotations/types.ts";
+import {
+  activeAutopilotLease,
+  consumeAutopilotQaFix,
+  stopAutopilotLease,
+} from "../autopilot/lease.ts";
 import { INTERACTIVE_MODES, type InteractiveMode } from "../config.ts";
 import type { Job } from "../jobs.ts";
 import { formatQa, readQa, renderEvent, runQaSafe } from "../qa/run.ts";
@@ -80,8 +85,61 @@ export function startRender(rt: Runtime, request: RenderRequest): Job<RenderReco
       );
       rt.setStatus(undefined, true);
       const q = rec?.qa ? readQa(p.dir, rec.version) : undefined;
+      let autopilotLine = "";
+      if (rec && request.kind === "final") {
+        const ap = activeAutopilotLease(p.dir, p.slug);
+        if (ap) {
+          if (rec.qa?.status === "blocked") {
+            const stopped = stopAutopilotLease(p.dir, {
+              status: "blocked",
+              reason: `QA hard stop on final render v${rec.version} (broken file or leaking redaction)`,
+            });
+            rt.bus.publish(
+              "autopilot.stopped",
+              {
+                lease: stopped?.id ?? ap.id,
+                status: "blocked",
+                version: rec.version,
+                message: `autopilot stopped on final v${rec.version}: QA hard stop requires human review`,
+              },
+              p.slug,
+            );
+            autopilotLine = `\nAutopilot lease ${ap.id} STOPPED (blocked): QA reported a hard stop on final render v${rec.version}. Hand back to the user.`;
+          } else if ((rec.qa?.high ?? 0) > 0 && ap.counters.qaFixPasses < ap.maxQaFixPasses) {
+            const slot = consumeAutopilotQaFix(p.dir, p.slug);
+            if (slot.ok) {
+              rt.bus.publish(
+                "autopilot.step",
+                {
+                  lease: ap.id,
+                  stage: "render",
+                  version: rec.version,
+                  message: `autopilot: QA has ${rec.qa?.high} high warning(s) — QA fix pass ${slot.lease.counters.qaFixPasses}/${slot.lease.maxQaFixPasses}`,
+                },
+                p.slug,
+              );
+              autopilotLine = `\nAutopilot lease ${ap.id}: ${rec.qa?.high} warning(s) need attention (QA fix pass ${slot.lease.counters.qaFixPasses}/${slot.lease.maxQaFixPasses} allocated). Fix the root cause if straightforward, or present final v${rec.version} as the Autopilot first cut.`;
+            }
+          } else {
+            const done = stopAutopilotLease(p.dir, {
+              status: "completed",
+              reason: `Autopilot first cut ready (final render v${rec.version})`,
+            });
+            rt.bus.publish(
+              "autopilot.completed",
+              {
+                lease: done?.id ?? ap.id,
+                version: rec.version,
+                message: `autopilot first cut ready: final render v${rec.version} (unapproved — review in Render tab)`,
+              },
+              p.slug,
+            );
+            autopilotLine = `\nAutopilot lease ${ap.id} COMPLETED: final render v${rec.version} is ready as an unapproved first cut for user review.`;
+          }
+        }
+      }
       const text = rec
-        ? `${rec?.qa ? reportAs("QA reviewer") : reportAs("Cutter")} ${formatRender(rec)}${q && rec.qa ? `\n${formatQa(q, rec.qa)}` : ""}${request.kind === "final" ? `\n${rec.qa?.status === "blocked" ? "QA blocks accepting it: the user fixes (Apply fixes) or confirms each blocking item in the Render tab." : "The user can accept it as the deliverable in the Render tab."}` : ""}`
+        ? `${rec?.qa ? reportAs("QA reviewer") : reportAs("Cutter")} ${formatRender(rec)}${q && rec.qa ? `\n${formatQa(q, rec.qa)}` : ""}${request.kind === "final" ? `\n${rec.qa?.status === "blocked" ? "QA blocks accepting it: the user fixes (Apply fixes) or confirms each blocking item in the Render tab." : "The user can accept it as the deliverable in the Render tab."}` : ""}${autopilotLine}`
         : `${reportAs("Cutter")} Render ${j.status}: ${j.error ?? "unknown error"}`;
       // The agent asked → it gets the report as a turn; the panel asked → a quiet note (D63). A cancel is always quiet: the user stopped it (item 24).
       if (request.by === "agent" && j.status !== "cancelled") rt.reportToAgent(text);

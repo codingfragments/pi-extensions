@@ -76,6 +76,12 @@ export interface StoryboardReview {
   submittedAt?: string;
 }
 
+export interface AcceptanceProvenance {
+  by: "user" | "autopilot";
+  leaseId?: string;
+  at: string;
+}
+
 export interface ProjectState {
   schema: 3;
   project: string;
@@ -85,6 +91,8 @@ export interface ProjectState {
   updatedAt: string;
   /** Accepted versions per stage with acceptance time (recording = take number). */
   accepted: Accepted;
+  /** Provenance per accepted version: distinguishes explicit human approvals from Autopilot first-cut auto-approvals. */
+  acceptedMeta?: Partial<Record<Stage, Record<string, AcceptanceProvenance>>>;
   /** The working line (D46). */
   line: WorkingLine;
   /** Voice-over reviews keyed by version number (as string). */
@@ -324,15 +332,33 @@ function phaseForLine(s: ProjectState): Phase {
  * storyboard), it becomes the line's selection for its stage — the most
  * recent decision is the default.
  */
-export function acceptStage(projectDir: string, stage: Stage, version: number): ProjectState {
+export function acceptStage(
+  projectDir: string,
+  stage: Stage,
+  version: number,
+  opts: { by?: "user" | "autopilot"; leaseId?: string } = {},
+): ProjectState {
+  const by = opts.by ?? "user";
   return updateState(
     projectDir,
     "accepted",
     (s) => {
       checkAcceptable(projectDir, s.accepted, stage, version);
+      const at = new Date().toISOString();
       s.accepted[stage] = {
         ...(s.accepted[stage] ?? {}),
-        [String(version)]: new Date().toISOString(),
+        [String(version)]: at,
+      };
+      s.acceptedMeta = {
+        ...(s.acceptedMeta ?? {}),
+        [stage]: {
+          ...(s.acceptedMeta?.[stage] ?? {}),
+          [String(version)]: {
+            by,
+            ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
+            at,
+          },
+        },
       };
       const parent = PARENT[stage];
       const onLine =
@@ -344,7 +370,7 @@ export function acceptStage(projectDir: string, stage: Stage, version: number): 
         : normalizeLine(projectDir, s.accepted, s.line);
       s.phase = phaseForLine(s);
     },
-    { artifact: stage, version },
+    { artifact: stage, version, by },
   );
 }
 
@@ -368,6 +394,11 @@ export function unacceptStage(
       const rest = { ...(s.accepted[stage] ?? {}) };
       delete rest[String(version)];
       s.accepted[stage] = rest;
+      if (s.acceptedMeta?.[stage]) {
+        const metaRest = { ...s.acceptedMeta[stage] };
+        delete metaRest[String(version)];
+        s.acceptedMeta[stage] = metaRest;
+      }
       s.line = normalizeLine(projectDir, s.accepted, s.line);
       s.phase = phaseForLine(s);
     },

@@ -8,6 +8,7 @@ import path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { activeAutopilotLease, consumeAutopilotTts } from "../autopilot/lease.ts";
 import { formatFits } from "../edit/fit.ts";
 import { voiceFit } from "../edit/pipeline.ts";
 import type { Job } from "../jobs.ts";
@@ -143,17 +144,43 @@ export function registerTtsTool(pi: ExtensionAPI, rt: Runtime): void {
       const state = readState(p.dir) ?? p.state;
       const version = requireSelected(p.dir, state, "vo", params.version);
       const target = spendTarget("tts", version);
+      let startBy: "agent" | "autopilot" = "agent";
       if (!rt.grants.has("tts", p.slug, target)) {
-        // the cost, before anything is spent (D97); no estimate (no key, no engine) still asks
-        let cost = "";
-        try {
-          cost = ` (${formatEstimate((await voiceEstimate(rt, version)).estimate)})`;
-        } catch {
-          // ask without the number
+        const apLease = activeAutopilotLease(p.dir, p.slug);
+        if (apLease) {
+          const vo = readVo(p.dir, version);
+          const chars = vo
+            ? vo.validated.script.sections.reduce(
+                (acc, s) => acc + s.segments.reduce((n, seg) => n + seg.text.length, 0),
+                0,
+              )
+            : 0;
+          const spent = consumeAutopilotTts(p.dir, p.slug, chars);
+          if (!spent.ok) {
+            rt.bus.publish(
+              "autopilot.stopped",
+              {
+                lease: apLease.id,
+                status: "blocked",
+                message: `autopilot paused: ${spent.reason}`,
+              },
+              p.slug,
+            );
+            throw new Error(spent.reason);
+          }
+          startBy = "autopilot";
+        } else {
+          // the cost, before anything is spent (D97); no estimate (no key, no engine) still asks
+          let cost = "";
+          try {
+            cost = ` (${formatEstimate((await voiceEstimate(rt, version)).estimate)})`;
+          } catch {
+            // ask without the number
+          }
+          return askFirst(rt, "tts", target, `synthesize voice-over v${version}${cost}`);
         }
-        return askFirst(rt, "tts", target, `synthesize voice-over v${version}${cost}`);
       }
-      const job = startTts(rt, version, { by: "agent" });
+      const job = startTts(rt, version, { by: startBy });
       const existing = readManifest(p.dir, version);
       return result(
         `Voice synthesis started (${job.id}) for voice-over v${version}${existing ? " (re-render: unchanged sections come from the cache)" : ""}. Progress is in the panel and the footer; you'll get a [demo-recording] message when it's done — don't poll.`,
@@ -172,13 +199,13 @@ export function startTts(
   rt: Runtime,
   version: number,
   opts: {
-    by: "agent" | "panel";
+    by: "agent" | "panel" | "autopilot";
     afterDone?: (j: Job<VoiceManifest>) => void;
     quietReport?: boolean;
   },
 ): Job<VoiceManifest> {
   const p = rt.requireProject();
-  // the agent only spends what the user allowed (P1a); the panel's start is the user's own click
+  // the agent only spends what the user allowed (P1a); panel clicks and active user-granted autopilot leases are already checked
   if (opts.by === "agent" && !rt.grants.consume("tts", p.slug, spendTarget("tts", version)))
     throw notAllowed("tts", spendTarget("tts", version));
   const cfg = rt.getConfig(true);

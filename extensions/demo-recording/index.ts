@@ -17,6 +17,7 @@ import { registerConfigTool } from "./src/tools/config.ts";
 import { registerDiscoveryReportTool } from "./src/tools/discovery-report.ts";
 import { registerEditTool } from "./src/tools/edit.ts";
 import { registerFeedbackTool } from "./src/tools/feedback.ts";
+import { registerOnboardingTools } from "./src/tools/onboarding.ts";
 import { registerProjectTool } from "./src/tools/project.ts";
 import { registerQaTool } from "./src/tools/qa.ts";
 import { registerRecordTool } from "./src/tools/record.ts";
@@ -82,6 +83,7 @@ export default function (pi: ExtensionAPI) {
 
   registerDemoCommand(pi, rt);
   registerProjectTool(pi, rt);
+  registerOnboardingTools(pi, rt);
   registerBrowserTool(pi, rt);
   registerStoryboardTool(pi, rt);
   registerRecordTool(pi, rt);

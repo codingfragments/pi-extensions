@@ -7,6 +7,7 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { autoAdvanceStage } from "../autopilot/lease.ts";
 import { plannedRecord, projectFacts, savePlannedFor, timingInputs } from "../budget/project.ts";
 import { formatConfidence } from "../confidence/level.ts";
 import { storyboardConfidence, writeStoryboardChecks } from "../confidence/storyboard.ts";
@@ -224,6 +225,19 @@ export function registerStoryboardTool(pi: ExtensionAPI, rt: Runtime): void {
         },
         p.slug,
       );
+      const auto = autoAdvanceStage(p.dir, p.slug, "storyboard", written.version);
+      if (auto.advanced && auto.lease) {
+        rt.bus.publish(
+          "autopilot.step",
+          {
+            lease: auto.lease.id,
+            stage: "storyboard",
+            version: written.version,
+            message: `autopilot: auto-approved storyboard v${written.version}`,
+          },
+          p.slug,
+        );
+      }
       const panel = await rt.ensurePanel();
       return result(
         [
@@ -232,9 +246,11 @@ export function registerStoryboardTool(pi: ExtensionAPI, rt: Runtime): void {
           warnings.length ? `Warnings:\n- ${warnings.join("\n- ")}` : "No warnings.",
           lengthNote,
           ...(conf ? [formatConfidence(conf, "scene")] : []),
-          `The user reviews it in the panel (Review tab): ${panel.url}. Wait for their [demo-panel] feedback; do not record before approval.`,
+          auto.advanced && auto.lease
+            ? `Autopilot lease ${auto.lease.id}: auto-approved storyboard v${written.version} (tagged autopilot draft). Proceed directly to recording.`
+            : `The user reviews it in the panel (Review tab): ${panel.url}. Wait for their [demo-panel] feedback; do not record before approval.`,
         ].join("\n") + pendingReminder(p.dir, "storyboard", written.version),
-        { version: written.version, warnings },
+        { version: written.version, warnings, autopilotApproved: auto.advanced },
       );
     },
   });

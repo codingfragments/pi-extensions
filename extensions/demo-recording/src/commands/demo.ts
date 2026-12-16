@@ -18,6 +18,12 @@ import {
   probeSession,
   readMeta,
 } from "../auth/session.ts";
+import {
+  formatAutopilotStatus,
+  readAutopilotLease,
+  startAutopilotLease,
+  stopAutopilotLease,
+} from "../autopilot/lease.ts";
 import { listBrands, resolveBrand } from "../brand/brand.ts";
 import {
   type Scope,
@@ -53,6 +59,8 @@ export const SUBCOMMANDS = [
   "new",
   "open",
   "archive",
+  "onboard",
+  "autopilot",
   "login",
   "logout",
   "session",
@@ -75,6 +83,8 @@ const USAGE = [
   "/demo new [<project> <app-url> [app name…]]   create a demo project",
   "/demo open [<project>]                          set the active project",
   "/demo archive [<project>] [--delete] [--no-drafts]  zip a project into <root>/archive; --delete then removes it (name required)",
+  "/demo onboard [max-min] [--sources-only]        5-min recon pass + opinionated onboarding grill (works standalone or before Autopilot)",
+  "/demo autopilot start [min] [max-tts-chars] | status | stop  grant, inspect, or stop a time-bounded Autopilot first-cut run",
   "/demo login                                     log in by hand in a browser window; the session is saved for the app and reused (S7)",
   "/demo logout                                    forget the saved login of the app",
   "/demo session [check]                           the state of the saved login (check: look again now)",
@@ -815,6 +825,93 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
               );
             }
             return report(ctx, res.text, res.level ?? "info");
+          }
+          case "onboard": {
+            const p = rt.requireProject();
+            const cfg = rt.getConfig();
+            const sourcesOnly = rest.includes("--sources-only");
+            const numArg = rest.find((a) => /^\d+$/.test(a));
+            const maxMin = numArg
+              ? Math.min(15, Math.max(1, Number(numArg)))
+              : cfg.onboarding.reconMaxMin;
+            const note = rest
+              .filter((a) => a !== "--sources-only" && a !== numArg)
+              .join(" ")
+              .trim();
+            pi.sendUserMessage(
+              [
+                `Run detailed onboarding for active project "${p.slug}" (${p.app.name} at ${p.app.baseUrl}) using the demo-onboard skill.`,
+                `Start with demo_rec_onboard(action="recon", maxMin=${maxMin}${sourcesOnly ? ", sourcesOnly=true" : ""}) — strict ${maxMin}-minute cap.`,
+                "Then grill me with concrete opinions via ask_user_question on focus areas, audience, stance, tone/voice, length, brand, output format, and whether to proceed in standard mode or Autopilot.",
+                ...(note ? [`User notes: ${note}`] : []),
+              ].join(" "),
+              { deliverAs: "followUp" },
+            );
+            return report(
+              ctx,
+              `Detailed onboarding started for "${p.slug}" (hard recon cap: ${maxMin} min${sourcesOnly ? ", sources-only" : ""}).`,
+              "info",
+            );
+          }
+          case "autopilot": {
+            const p = rt.requireProject();
+            const cfg = rt.getConfig();
+            const act = (rest[0] ?? "status").toLowerCase();
+            if (act === "status") {
+              return report(ctx, formatAutopilotStatus(readAutopilotLease(p.dir)), "info");
+            }
+            if (act === "stop") {
+              const stopped = stopAutopilotLease(p.dir, {
+                status: "stopped",
+                reason: "stopped by user via /demo autopilot stop",
+              });
+              if (!stopped) return report(ctx, "No Autopilot lease to stop.", "info");
+              rt.bus.publish(
+                "autopilot.stopped",
+                {
+                  lease: stopped.id,
+                  status: stopped.status,
+                  by: "cli",
+                  message: `autopilot stopped (${stopped.id})`,
+                },
+                p.slug,
+              );
+              return report(ctx, formatAutopilotStatus(stopped), "info");
+            }
+            if (act === "start") {
+              const wallMin = rest[1] ? Number(rest[1]) : cfg.autopilot.defaultWallMin;
+              const maxTtsChars = rest[2] ? Number(rest[2]) : cfg.autopilot.maxTtsChars;
+              const lease = startAutopilotLease(p.dir, p.slug, {
+                grantedBy: "cli",
+                maxWallMin: wallMin,
+                maxTtsChars,
+                maxAutoHeals: cfg.autopilot.maxAutoHeals,
+                maxQaFixPasses: cfg.autopilot.maxQaFixPasses,
+              });
+              rt.bus.publish(
+                "autopilot.started",
+                {
+                  lease: lease.id,
+                  maxWallMin: lease.maxWallMin,
+                  maxTtsChars: lease.maxTtsChars,
+                  maxAutoHeals: lease.maxAutoHeals,
+                  maxQaFixPasses: lease.maxQaFixPasses,
+                  by: "cli",
+                  message: `autopilot granted (${lease.maxWallMin} min cap, max ${lease.maxTtsChars} TTS chars)`,
+                },
+                p.slug,
+              );
+              pi.sendUserMessage(
+                `[demo-autopilot] The user GRANTED Autopilot lease ${lease.id} for "${p.slug}" (${lease.maxWallMin} min cap, max ${lease.maxTtsChars} TTS chars, max ${lease.maxAutoHeals} auto-heals, max ${lease.maxQaFixPasses} QA fix passes). Run a clean end-to-end first-cut demo through final render (leaving final render unapproved for review). Stop immediately on login expiry, destructive safety blocks, QA hard stops, or cap exhaustion.`,
+                { deliverAs: "followUp" },
+              );
+              return report(ctx, formatAutopilotStatus(lease), "info");
+            }
+            return report(
+              ctx,
+              "usage: /demo autopilot start [wall-min] [max-tts-chars] | status | stop",
+              "warning",
+            );
           }
           case "doctor": {
             const results = await runDoctor(rt.getConfig(true), {

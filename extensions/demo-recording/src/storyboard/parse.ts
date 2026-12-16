@@ -4,6 +4,7 @@
  */
 
 import { parse as parseYaml } from "yaml";
+import { MAX_SETTLE_MS } from "../recorder/settle.ts";
 import { parseDuration } from "../util/duration.ts";
 /** The most a scene's why / so_what / contrast may say (one line each, item 23). */
 export const NARRATIVE_MAX = 200;
@@ -66,6 +67,19 @@ const STEP_KINDS = [
   "improvise",
 ] as const;
 
+function parseSettleOption(v: unknown, path: string): false | number {
+  if (v === false) return false;
+  if (v === true) {
+    fail(path, 'use a duration like "3s" or "500ms", or false to disable (not true)');
+  }
+  const ms = parseDuration(v, path);
+  if (ms === 0) return false;
+  if (ms > MAX_SETTLE_MS) {
+    fail(path, `must be at most ${MAX_SETTLE_MS / 1000}s (${MAX_SETTLE_MS}ms)`);
+  }
+  return ms;
+}
+
 function parseStep(v: unknown, path: string): Step {
   if (!isObj(v)) return fail(path, "step must be an object");
   const kind = v.do;
@@ -79,6 +93,7 @@ function parseStep(v: unknown, path: string): Step {
     mark?: string;
     dwell?: number;
     hold?: number;
+    settle?: false | number;
     emphasis?: string;
     zoom?: boolean;
     callout?: string;
@@ -98,6 +113,7 @@ function parseStep(v: unknown, path: string): Step {
         `a hold is at most ${HOLD_MAX_MS / 1000} s (longer reads as a stalled video): add depth to the scene instead`,
       );
   }
+  if (v.settle !== undefined) base.settle = parseSettleOption(v.settle, `${path}.settle`);
   if (v.zoom !== undefined) {
     if (typeof v.zoom !== "boolean") fail(`${path}.zoom`, "must be true or false");
     if (v.zoom) base.zoom = true;
@@ -244,6 +260,7 @@ function parseScene(v: unknown, path: string): Scene {
         'must be between "1s" and "1800s" (the time this scene should take in the take)',
       );
   }
+  if (v.settle !== undefined) scene.settle = parseSettleOption(v.settle, `${path}.settle`);
   const screen = str(v, "screen", path, false);
   if (screen) {
     if (!/^\d{8}-\d{6}\/(?:l\d+-)?s\d{3,}$/.test(screen))

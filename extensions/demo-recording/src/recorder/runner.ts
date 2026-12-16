@@ -64,6 +64,13 @@ import {
   estimateStepMs,
 } from "./progress.ts";
 import { replayHazards } from "./replay-guard.ts";
+import {
+  DEFAULT_SETTLE_MAX_MS,
+  effectiveStepSettleMs,
+  isNavigationCapableStep,
+  trackMainFrameNav,
+  waitForStability,
+} from "./settle.ts";
 import { describeTarget, locate, resolveBox } from "./targets.ts";
 
 export interface FaultInjection {
@@ -169,6 +176,8 @@ export interface RecordOptions {
   maxStalls?: number;
   /** Minor target/nav mismatches repaired in-flight per take (default 3; 0 = off). */
   maxInFlightFixes?: number;
+  /** Adaptive post-navigation stability cap in ms (default 2500; 0 = off; Item 30, R3-23). */
+  settleMaxMs?: number;
   /** App safety policy for gating in-flight target replacements (same-or-safer level, never blocked). */
   policy?: Policy;
   /** Optional fast 1-step model fallback for in-flight target repair when deterministic ARIA matching finds nothing. */
@@ -259,11 +268,12 @@ class StepStalledError extends Error {
   }
 }
 
-/** How long a step may run before the browser is judged frozen: three times what it should take plus 30 s, an explicit wait timeout plus 15 s, never less than `minMs`. */
-export function stepDeadlineMs(step: Step, minMs: number, slackMs = 30_000): number {
+/** How long a step may run before the browser is judged frozen: three times what it should take plus 30 s, an explicit wait timeout plus 15 s, never less than `minMs`, plus any effective post-step stability budget. */
+export function stepDeadlineMs(step: Step, minMs: number, slackMs = 30_000, settleMs = 0): number {
   if (!(minMs > 0)) return 0;
-  const own = step.do === "wait" && step.timeout ? step.timeout + 15_000 : 0;
-  return Math.max(minMs, estimateStepMs(step) * 3 + slackMs, own);
+  const margin = Math.max(0, settleMs);
+  const own = step.do === "wait" && step.timeout ? step.timeout + 15_000 + margin : 0;
+  return Math.max(minMs + margin, estimateStepMs(step) * 3 + slackMs + margin, own);
 }
 
 function boxOf(
@@ -432,124 +442,168 @@ class StepRunner {
     return box;
   }
 
-  async run(c: RunCtx, step: Step, scene: string, index: number): Promise<void> {
+  async run(
+    c: RunCtx,
+    step: Step,
+    scene: string,
+    index: number,
+    sceneSettle?: false | number,
+  ): Promise<void> {
     const at = { scene, step: index };
     const mark = step.mark ? { mark: step.mark } : {};
+    const urlBefore = c.page.url();
     // For the settled-box check after the step (steps that act on a target).
     let target: Target | undefined;
     let actedBox: TakeEvent["box"] | undefined;
-    switch (step.do) {
-      case "goto": {
-        await c.page.goto(new URL(step.url, this.opts.baseUrl).toString(), { waitUntil: "load" });
-        if (!c.fast) await waitForDomQuiet(c.page, 300, 3000);
-        this.emit(c, "navigate", { ...at, ...mark, data: { url: c.page.url() } });
-        break;
-      }
-      case "move":
-      case "hover": {
-        const box = await this.moveTo(c, step.target);
-        target = step.target;
-        actedBox = box;
-        this.emit(c, step.do, {
-          ...at,
-          ...mark,
-          box,
-          data: { target: describeTarget(step.target) },
-        });
-        break;
-      }
-      case "click": {
-        const box = await this.moveTo(c, step.target);
-        target = step.target;
-        actedBox = box;
-        this.emit(c, "click", {
-          ...at,
-          ...mark,
-          box,
-          data: { target: describeTarget(step.target) },
-        });
-        await c.cursor.click();
-        break;
-      }
-      case "type": {
-        let box: TakeEvent["box"];
-        if (step.target) {
-          box = await this.moveTo(c, step.target);
+    const settleMs = effectiveStepSettleMs(
+      step,
+      sceneSettle,
+      this.opts.settleMaxMs ?? DEFAULT_SETTLE_MAX_MS,
+    );
+    // Track main-frame document navigations started by click/press/type/improvise BEFORE dispatch
+    // so slow response headers never fool waitForStability() into returning "unchanged" on the old page.
+    const navTracker =
+      !c.fast && step.do !== "goto" && settleMs > 0 && isNavigationCapableStep(step)
+        ? trackMainFrameNav(c.page)
+        : undefined;
+    try {
+      switch (step.do) {
+        case "goto": {
+          await c.page.goto(new URL(step.url, this.opts.baseUrl).toString(), { waitUntil: "load" });
+          if (!c.fast && settleMs > 0) {
+            const res = await waitForStability(c.page, {
+              maxMs: settleMs,
+              urlBefore,
+              forceCheck: true,
+              ...(this.opts.signal ? { signal: this.opts.signal } : {}),
+            });
+            this.emit(c, "settled", { ...at, data: { ...res } });
+            if (res.reason === "aborted") return;
+          }
+          this.emit(c, "navigate", { ...at, ...mark, data: { url: c.page.url() } });
+          break;
+        }
+        case "move":
+        case "hover": {
+          const box = await this.moveTo(c, step.target);
+          target = step.target;
+          actedBox = box;
+          this.emit(c, step.do, {
+            ...at,
+            ...mark,
+            box,
+            data: { target: describeTarget(step.target) },
+          });
+          break;
+        }
+        case "click": {
+          const box = await this.moveTo(c, step.target);
           target = step.target;
           actedBox = box;
           this.emit(c, "click", {
             ...at,
+            ...mark,
             box,
-            data: { target: describeTarget(step.target), for: "focus" },
+            data: { target: describeTarget(step.target) },
           });
           await c.cursor.click();
-          if (!c.fast) await sleep(c.rng.range(180, 320));
-        }
-        if (step.clear) {
-          await c.page.keyboard.press("ControlOrMeta+A");
-          await c.page.keyboard.press("Backspace");
-        }
-        this.emit(c, "type-start", {
-          ...at,
-          ...mark,
-          ...(box ? { box } : {}),
-          data: { text: step.text },
-        });
-        await typeHuman(c.page, step.text, c.rng, { typoRate: this.opts.typoRate ?? 0 }, c.fast);
-        this.emit(c, "type-end", { ...at });
-        break;
-      }
-      case "improvise": {
-        await this.improvise(c, step, scene, index);
-        break;
-      }
-      case "press": {
-        this.emit(c, "press", { ...at, ...mark, data: { key: step.key } });
-        await c.page.keyboard.press(step.key);
-        break;
-      }
-      case "wait": {
-        if ("ms" in step.for) {
-          if (!c.fast) await sleep(step.for.ms);
-          this.emit(c, "wait-satisfied", { ...at, ...mark });
           break;
         }
-        const locator = locate(c.page, step.for);
-        try {
-          await locator.waitFor({ state: "visible", timeout: step.timeout });
-        } catch {
-          throw new Error(
-            `wait timed out after ${step.timeout} ms for ${describeTarget(step.for)}`,
-          );
+        case "type": {
+          let box: TakeEvent["box"];
+          if (step.target) {
+            box = await this.moveTo(c, step.target);
+            target = step.target;
+            actedBox = box;
+            this.emit(c, "click", {
+              ...at,
+              box,
+              data: { target: describeTarget(step.target), for: "focus" },
+            });
+            await c.cursor.click();
+            if (!c.fast) await sleep(c.rng.range(180, 320));
+          }
+          if (step.clear) {
+            await c.page.keyboard.press("ControlOrMeta+A");
+            await c.page.keyboard.press("Backspace");
+          }
+          this.emit(c, "type-start", {
+            ...at,
+            ...mark,
+            ...(box ? { box } : {}),
+            data: { text: step.text },
+          });
+          await typeHuman(c.page, step.text, c.rng, { typoRate: this.opts.typoRate ?? 0 }, c.fast);
+          this.emit(c, "type-end", { ...at });
+          break;
         }
-        const box = boxOf(await locator.boundingBox());
-        target = step.for;
-        actedBox = box;
-        this.emit(c, "wait-satisfied", {
-          ...at,
-          ...mark,
-          ...(box ? { box } : {}),
-          data: { for: describeTarget(step.for) },
+        case "improvise": {
+          await this.improvise(c, step, scene, index);
+          break;
+        }
+        case "press": {
+          this.emit(c, "press", { ...at, ...mark, data: { key: step.key } });
+          await c.page.keyboard.press(step.key);
+          break;
+        }
+        case "wait": {
+          if ("ms" in step.for) {
+            if (!c.fast) await sleep(step.for.ms);
+            this.emit(c, "wait-satisfied", { ...at, ...mark });
+            break;
+          }
+          const locator = locate(c.page, step.for);
+          try {
+            await locator.waitFor({ state: "visible", timeout: step.timeout });
+          } catch {
+            throw new Error(
+              `wait timed out after ${step.timeout} ms for ${describeTarget(step.for)}`,
+            );
+          }
+          const box = boxOf(await locator.boundingBox());
+          target = step.for;
+          actedBox = box;
+          this.emit(c, "wait-satisfied", {
+            ...at,
+            ...mark,
+            ...(box ? { box } : {}),
+            data: { for: describeTarget(step.for) },
+          });
+          break;
+        }
+        case "pause":
+          if (!c.fast) await sleep(step.ms);
+          break;
+        case "scroll": {
+          let dy = step.dy ?? 0;
+          if (step.target) {
+            const locator = locate(c.page, step.target);
+            await locator.waitFor({ state: "attached", timeout: 10000 });
+            const bb = await locator.boundingBox();
+            const vh = c.page.viewportSize()?.height ?? 900;
+            if (bb) dy = Math.round(bb.y + bb.height / 2 - vh * 0.45);
+          }
+          this.emit(c, "scroll-start", { ...at, ...mark, data: { dy } });
+          await c.cursor.scrollBy(dy);
+          this.emit(c, "scroll-end", { ...at });
+          break;
+        }
+      }
+      // Adaptive post-step stability check (Item 30, R3-23) for eligible steps.
+      const explicitStepSettle = typeof step.settle === "number" && step.settle > 0;
+      if (!c.fast && step.do !== "goto" && settleMs > 0) {
+        const res = await waitForStability(c.page, {
+          maxMs: settleMs,
+          urlBefore,
+          forceCheck: explicitStepSettle,
+          ...(navTracker ? { navTracker } : {}),
+          ...(this.opts.signal ? { signal: this.opts.signal } : {}),
         });
-        break;
+        this.emit(c, "settled", { ...at, data: { ...res } });
+        if (res.reason === "aborted") return;
       }
-      case "pause":
-        if (!c.fast) await sleep(step.ms);
-        break;
-      case "scroll": {
-        let dy = step.dy ?? 0;
-        if (step.target) {
-          const locator = locate(c.page, step.target);
-          await locator.waitFor({ state: "attached", timeout: 10000 });
-          const bb = await locator.boundingBox();
-          const vh = c.page.viewportSize()?.height ?? 900;
-          if (bb) dy = Math.round(bb.y + bb.height / 2 - vh * 0.45);
-        }
-        this.emit(c, "scroll-start", { ...at, ...mark, data: { dy } });
-        await c.cursor.scrollBy(dy);
-        this.emit(c, "scroll-end", { ...at });
-        break;
-      }
+    } finally {
+      navTracker?.dispose();
     }
     this.afterStep(c, scene, index, target, actedBox, step.mark);
     await this.dwell(c, step.dwell ?? DEFAULT_DWELL[step.do]);
@@ -886,7 +940,13 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
         definition: step,
         expectedMs: ran?.expectedMs ?? estimateStepMs(step),
         allowedMs:
-          ran?.allowedMs ?? stepDeadlineMs(step, stepDeadlineMinMs, opts.stepDeadlineSlackMs),
+          ran?.allowedMs ??
+          stepDeadlineMs(
+            step,
+            stepDeadlineMinMs,
+            opts.stepDeadlineSlackMs,
+            effectiveStepSettleMs(step, scene?.settle, opts.settleMaxMs ?? DEFAULT_SETTLE_MAX_MS),
+          ),
         ranMs: ran ? Date.now() - ran.startedAt : 0,
       };
     }
@@ -1039,7 +1099,17 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
                 for (const r of processesOf(marker)) process.kill(r.pid, "SIGSTOP");
               } else throw new Error("injected fault");
             }
-            const allowedMs = stepDeadlineMs(step, stepDeadlineMinMs, opts.stepDeadlineSlackMs);
+            const stepSettleMs = effectiveStepSettleMs(
+              step,
+              scene.settle,
+              opts.settleMaxMs ?? DEFAULT_SETTLE_MAX_MS,
+            );
+            const allowedMs = stepDeadlineMs(
+              step,
+              stepDeadlineMinMs,
+              opts.stepDeadlineSlackMs,
+              stepSettleMs,
+            );
             stepRun = {
               scene: k,
               step: i,
@@ -1051,7 +1121,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
               await withDeadline(
                 `scene ${scene.id} step ${i + 1} (${step.do})`,
                 allowedMs,
-                () => runner.run(c, step, scene.id, i),
+                () => runner.run(c, step, scene.id, i, scene.settle),
                 opts.signal,
               );
             } catch (err) {
@@ -1115,16 +1185,21 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
                   // Replay hazard prevents clean re-shot: apply the fix in place and keep rolling
                   log.log("inflight-fix", { scene: scene.id, step: i, data: { ...record } });
                   if (proposed.prepClick) {
+                    const prepStep: Step = { do: "click", target: proposed.prepClick as Target };
+                    const prepAllowedMs = stepDeadlineMs(
+                      prepStep,
+                      stepDeadlineMinMs,
+                      opts.stepDeadlineSlackMs,
+                      effectiveStepSettleMs(
+                        prepStep,
+                        scene.settle,
+                        opts.settleMaxMs ?? DEFAULT_SETTLE_MAX_MS,
+                      ),
+                    );
                     await withDeadline(
                       `scene ${scene.id} step ${i + 1} (prep click)`,
-                      allowedMs,
-                      () =>
-                        runner.run(
-                          c,
-                          { do: "click", target: proposed.prepClick as Target },
-                          scene.id,
-                          i,
-                        ),
+                      prepAllowedMs,
+                      () => runner.run(c, prepStep, scene.id, i, scene.settle),
                       opts.signal,
                     );
                   }
@@ -1132,7 +1207,7 @@ export async function recordTakeSerial(opts: RecordOptions): Promise<TakeResult>
                   await withDeadline(
                     `scene ${scene.id} step ${i + 1} (${step.do})`,
                     allowedMs,
-                    () => runner.run(c, repairedStep, scene.id, i),
+                    () => runner.run(c, repairedStep, scene.id, i, scene.settle),
                     opts.signal,
                   );
                 } else {

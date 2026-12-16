@@ -172,7 +172,13 @@ export class Runtime {
       let watcher: ReturnType<typeof setInterval> | undefined;
       if (projectDir) {
         watcher = setInterval(() => {
-          if (!activeAutopilotLease(projectDir, lease.project, new Date(), lease.id)) {
+          try {
+            if (!activeAutopilotLease(projectDir, lease.project, undefined, lease.id)) {
+              ac.abort();
+              cleanup();
+            }
+          } catch {
+            // Fail closed on lock/filesystem errors — never throw unhandled out of an interval timer.
             ac.abort();
             cleanup();
           }
@@ -217,7 +223,7 @@ export class Runtime {
     expectedLeaseId: string,
   ): AutopilotLease | undefined {
     if (!expectedLeaseId) return undefined;
-    const active = activeAutopilotLease(projectDir, projectSlug, new Date(), expectedLeaseId);
+    const active = activeAutopilotLease(projectDir, projectSlug, undefined, expectedLeaseId);
     if (!active) return undefined;
     const stopped = stopAutopilotLease(projectDir, {
       status: "blocked",

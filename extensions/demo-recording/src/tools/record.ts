@@ -437,7 +437,7 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
           if (j.result) {
             // Only apply Autopilot auto-approval if THIS job was authorized by that exact still-active lease!
             const matchingLease = autopilotLeaseId
-              ? activeAutopilotLease(p.dir, p.slug, new Date(), autopilotLeaseId)
+              ? activeAutopilotLease(p.dir, p.slug, undefined, autopilotLeaseId)
               : undefined;
             const bugfix = finalizeInFlightFixes(rt, p, version, j.result, {
               askUser: !matchingLease,
@@ -484,7 +484,7 @@ export function registerRecordTool(pi: ExtensionAPI, rt: Runtime): void {
             if (!apNote && miss && length && !bugfix) askAboutLength(rt, j.result.takeId, length);
           } else {
             const matchingLease = autopilotLeaseId
-              ? activeAutopilotLease(p.dir, p.slug, new Date(), autopilotLeaseId)
+              ? activeAutopilotLease(p.dir, p.slug, undefined, autopilotLeaseId)
               : undefined;
             const errStr = String(j.error ?? "");
             const isSafetyOrAuth = /safety blocked|login|session expired|logged out/i.test(errStr);

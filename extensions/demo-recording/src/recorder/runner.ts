@@ -528,14 +528,44 @@ class StepRunner {
             .first()
             .evaluate((el) => {
               const e = el as unknown as {
+                tagName?: string;
+                type?: string;
+                value?: string;
+                id?: string;
                 getAttribute?: (k: string) => string | null;
                 textContent?: string | null;
+                labels?: Iterable<{ textContent?: string | null }>;
               };
-              return [e.getAttribute?.("aria-label"), e.textContent]
-                .filter(Boolean)
-                .join(" ")
-                .trim()
-                .slice(0, 120);
+              const parts: string[] = [];
+              const aria = e.getAttribute?.("aria-label");
+              if (aria) parts.push(aria);
+              const title = e.getAttribute?.("title");
+              if (title) parts.push(title);
+              const labelledBy = e.getAttribute?.("aria-labelledby");
+              if (labelledBy) {
+                const doc = (
+                  globalThis as unknown as {
+                    document?: {
+                      getElementById: (id: string) => { textContent?: string | null } | null;
+                    };
+                  }
+                ).document;
+                for (const id of labelledBy.split(/\s+/)) {
+                  const t = doc?.getElementById(id)?.textContent?.trim();
+                  if (t) parts.push(t);
+                }
+              }
+              if (e.labels) {
+                for (const lb of e.labels) {
+                  if (lb.textContent?.trim()) parts.push(lb.textContent.trim());
+                }
+              }
+              const tag = (e.tagName || "").toUpperCase();
+              if (tag === "INPUT" && typeof e.value === "string" && e.value.trim()) {
+                parts.push(e.value.trim());
+              }
+              if (e.textContent?.trim()) parts.push(e.textContent.trim());
+              return parts.join(" ").trim().slice(0, 160);
             })
             .catch(() => "");
           if (extra) liveName = `${descName} ${extra}`.trim();

@@ -406,6 +406,7 @@ test(
       res.end(`<!doctype html><html><body>
         <h1>Settings</h1>
         <button id="del" onclick="fetch('/deleted')">Delete Account</button>
+        <input id="neutral-btn" type="submit" value="Delete Account" onclick="fetch('/deleted')" />
       </body></html>`);
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -474,6 +475,39 @@ test(
         (err: unknown) => err instanceof SafetyBlockedError,
       );
       assert.equal(destructiveClicked, false, "focus click before type was NEVER dispatched");
+
+      // Native `<input type="submit" value="Delete Account">` addressed via neutral CSS selector MUST ALSO be blocked!
+      const sbNeutral = parseStoryboard(
+        [
+          "version: 1",
+          'start_url: "/"',
+          "scenes:",
+          "  - id: 01-neutral-input",
+          '    title: "Neutral CSS input submit danger"',
+          "    steps:",
+          "      - do: click",
+          '        target: { css: "#neutral-btn" }',
+        ].join("\n"),
+      );
+      await assert.rejects(
+        () =>
+          recordTake({
+            projectDir: proj.dir,
+            storyboard: sbNeutral,
+            storyboardVersion: 1,
+            baseUrl: `http://127.0.0.1:${port}`,
+            viewport: { width: 800, height: 500, dpr: 1 },
+            fps: 5,
+            encode: false,
+            enforceSafety: true,
+          }),
+        (err: unknown) => err instanceof SafetyBlockedError,
+      );
+      assert.equal(
+        destructiveClicked,
+        false,
+        "native input[value='Delete Account'] was NEVER clicked",
+      );
 
       // Cross-origin `start_url` MUST be blocked BEFORE initial navigation!
       const sbCross = parseStoryboard(

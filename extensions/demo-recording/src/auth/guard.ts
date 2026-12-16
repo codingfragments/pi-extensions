@@ -30,7 +30,7 @@ export function sessionGuardFor(
       // Unconditional hard stop ONLY when THIS recording was authorized by that specific Autopilot lease!
       if (
         opts.autopilotLeaseId &&
-        activeAutopilotLease(p.dir, p.slug, new Date(), opts.autopilotLeaseId)
+        activeAutopilotLease(p.dir, p.slug, undefined, opts.autopilotLeaseId)
       ) {
         rt.blockAutopilot(
           p.dir,

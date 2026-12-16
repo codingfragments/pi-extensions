@@ -200,6 +200,7 @@ test(
     const extPort = (extServer.address() as { port: number }).port;
 
     let deleteHits = 0;
+    let mutHits = 0;
     const appServer = http.createServer((req, res) => {
       const u = req.url ?? "/";
       if (u === "/err500") {
@@ -215,6 +216,29 @@ test(
       if (u === "/redirect-del") {
         res.writeHead(302, { location: "/delete-account" });
         res.end();
+        return;
+      }
+      if (u === "/redirect-mut") {
+        res.writeHead(302, { location: "/create-workspace" });
+        res.end();
+        return;
+      }
+      if (u === "/create-workspace") {
+        mutHits += 1;
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<html><body>Created!</body></html>");
+        return;
+      }
+      if (u === "/redirect-sso") {
+        res.writeHead(302, { location: "/login" });
+        res.end();
+        return;
+      }
+      if (u === "/login") {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(
+          "<html><body><h1>Continue with SSO</h1><button>Sign in with Okta</button></body></html>",
+        );
         return;
       }
       if (u === "/delete-account") {
@@ -235,6 +259,7 @@ test(
           <a href="/traces">Traces</a>
           <a href="/redirect-out">Partner Portal</a>
           <a href="/redirect-del">Quick Action</a>
+          <a href="/redirect-mut">Workspace Link</a>
           <a href="/delete-account">Delete Account</a>
         </nav>
         <h1>Service Overview</h1>
@@ -281,6 +306,26 @@ test(
         "initial access probe blocked 302 cross-origin redirect before hitting second server",
       );
 
+      // 1c. Same-origin redirect to passwordless `/login` preserves effective URL and reports `login-required`!
+      const ssoProj = ensureProject(root, {
+        project: "pw-sso-redir",
+        appName: "SsoApp",
+        appUrl: `http://127.0.0.1:${appPort}/redirect-sso`,
+      });
+      const ssoRep = await runOnboardingRecon({
+        root,
+        projectDir: ssoProj.dir,
+        projectSlug: ssoProj.slug,
+        app: ssoProj.app,
+        maxMin: 1,
+      });
+      assert.equal(
+        ssoRep.access.state,
+        "login-required",
+        "passwordless /login redirect detected via effectiveUrl",
+      );
+      assert.match(ssoRep.access.url, /\/login$/);
+
       // 2. Main app crawl: visits / and /traces, skips Delete Account AND aborts benign link redirecting to /delete-account!
       const proj = ensureProject(root, {
         project: "pw-recon",
@@ -304,6 +349,11 @@ test(
         "cross-origin 302 redirect blocked BEFORE reaching second server",
       );
       assert.equal(deleteHits, 0, "blocked Delete Account nav link was NEVER requested");
+      assert.equal(
+        mutHits,
+        0,
+        "mutating 302 redirect target /create-workspace was NEVER requested",
+      );
       assert.ok(report.crawl.skippedUnsafeLinks >= 1);
       assert.ok(report.recommendations.suggestedFocusAreas.includes("Service Overview"));
       assert.ok(report.recommendations.suggestedFocusAreas.includes("Distributed Traces"));

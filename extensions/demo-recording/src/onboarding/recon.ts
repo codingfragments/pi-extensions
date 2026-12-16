@@ -154,7 +154,10 @@ async function installReadOnlyReconRoute(
   context: import("playwright").BrowserContext,
   allowedOrigins: Set<string>,
   policy: ReturnType<typeof loadPolicy>,
-): Promise<void> {
+  initialStartUrl?: string,
+): Promise<{ getEffectiveUrl: () => string | undefined; resetEffectiveUrl: () => void }> {
+  let effectiveUrl: string | undefined;
+  const startNorm = initialStartUrl ? new URL(initialStartUrl).toString() : undefined;
   await context.route("**/*", async (route) => {
     const req = route.request();
     const method = req.method().toUpperCase();
@@ -171,6 +174,16 @@ async function installReadOnlyReconRoute(
       } catch {
         return route.abort("blockedbyclient");
       }
+      // Enforce read-only safety classification on initial non-start document requests too (reject BOTH blocked & mutating).
+      if (curUrl.toString() !== startNorm) {
+        const initVerdict = classify(
+          { action: "click", name: `${curUrl.pathname}${curUrl.search}`, sameOrigin: true },
+          policy,
+        );
+        if (initVerdict.level !== "safe") {
+          return route.abort("blockedbyclient");
+        }
+      }
       try {
         let hopUrl = curUrl.toString();
         for (let hop = 0; hop < 6; hop++) {
@@ -186,12 +199,13 @@ async function installReadOnlyReconRoute(
               { action: "click", name: `${next.pathname}${next.search}`, sameOrigin: true },
               policy,
             );
-            if (hopVerdict.level === "blocked") {
+            if (hopVerdict.level !== "safe") {
               return route.abort("blockedbyclient");
             }
             hopUrl = next.toString();
             continue;
           }
+          effectiveUrl = hopUrl;
           return route.fulfill({ response: resp });
         }
         return route.abort("blockedbyclient");
@@ -201,6 +215,12 @@ async function installReadOnlyReconRoute(
     }
     return route.continue();
   });
+  return {
+    getEffectiveUrl: () => effectiveUrl,
+    resetEffectiveUrl: () => {
+      effectiveUrl = undefined;
+    },
+  };
 }
 
 async function defaultAccessProbe(opts: {
@@ -233,7 +253,12 @@ async function defaultAccessProbe(opts: {
       serviceWorkers: "block",
       ...(authFile ? { storageState: authFile } : {}),
     });
-    await installReadOnlyReconRoute(context, allowedOrigins, policy);
+    const routeGuard = await installReadOnlyReconRoute(
+      context,
+      allowedOrigins,
+      policy,
+      app.baseUrl,
+    );
     const page = await context.newPage();
     const resp = await page.goto(app.baseUrl, {
       waitUntil: "domcontentloaded",
@@ -242,18 +267,19 @@ async function defaultAccessProbe(opts: {
     if (!signal?.aborted) {
       await page.waitForLoadState("load", { timeout: Math.min(3000, timeoutMs) }).catch(() => {});
     }
+    const effectiveUrl = routeGuard.getEffectiveUrl() ?? page.url();
     const status = resp?.status() ?? 0;
     if (status === 401 || status === 403) {
       return {
         state: "login-required",
-        url: page.url(),
+        url: effectiveUrl,
         reason: `HTTP ${status} (${resp?.statusText() || "authentication required"})`,
       };
     }
     if (status >= 400) {
       return {
         state: "unreachable",
-        url: page.url(),
+        url: effectiveUrl,
         reason: `HTTP ${status} (${resp?.statusText() || "error"})`,
       };
     }
@@ -262,13 +288,13 @@ async function defaultAccessProbe(opts: {
       .count()
       .then((n) => n > 0)
       .catch(() => false);
-    const check = looksLoggedOut({ url: page.url(), hasPassword });
+    const check = looksLoggedOut({ url: effectiveUrl, hasPassword });
     if (check.out) {
-      return { state: "login-required", url: page.url(), reason: check.reason };
+      return { state: "login-required", url: effectiveUrl, reason: check.reason };
     }
     return {
       state: "ok",
-      url: page.url(),
+      url: effectiveUrl,
       reason: authFile ? "saved login valid" : "accessible without login",
     };
   } catch (err) {
@@ -323,11 +349,18 @@ async function defaultNavCrawl(opts: {
       ...(authFile ? { storageState: authFile } : {}),
     });
 
-    await installReadOnlyReconRoute(context, allowedOrigins, policy);
+    const routeGuard = await installReadOnlyReconRoute(
+      context,
+      allowedOrigins,
+      policy,
+      app.baseUrl,
+    );
 
     const page = await context.newPage();
 
-    const extractPage = async (): Promise<{
+    const extractPage = async (
+      effectiveHref: string,
+    ): Promise<{
       info: ReconPage;
       links: { path: string; label: string }[];
     }> => {
@@ -347,7 +380,7 @@ async function defaultNavCrawl(opts: {
         return { title, headings, rawLinks };
       })()`)) as { title: string; headings: string[]; rawLinks: { href: string; label: string }[] };
 
-      const u = new URL(page.url());
+      const u = new URL(effectiveHref);
       const resolvedLinks: { path: string; label: string }[] = [];
       const seenHere = new Set<string>();
       for (const item of snap.rawLinks) {
@@ -402,6 +435,7 @@ async function defaultNavCrawl(opts: {
 
       const targetUrl = new URL(next.path, baseOrigin).toString();
       onProgress?.(`crawling ${next.path}`, pages.length, maxPages);
+      routeGuard.resetEffectiveUrl();
       try {
         const resp = await page.goto(targetUrl, {
           waitUntil: "domcontentloaded",
@@ -417,23 +451,24 @@ async function defaultNavCrawl(opts: {
           cappedByDeadline = true;
           break;
         }
-        const curUrl = new URL(page.url());
+        const effectiveHref = routeGuard.getEffectiveUrl() ?? page.url();
+        const curUrl = new URL(effectiveHref);
         if (!allowedOrigins.has(curUrl.origin)) continue;
-        // Re-check auth status on every traversed page
+        // Re-check auth status on every traversed page using the true post-redirect URL
         const status = resp?.status() ?? 0;
         const hasPassword = await page
           .locator('input[type="password"]:visible')
           .count()
           .then((n) => n > 0)
           .catch(() => false);
-        const authCheck = looksLoggedOut({ url: page.url(), hasPassword });
+        const authCheck = looksLoggedOut({ url: effectiveHref, hasPassword });
         if (status === 401 || status === 403 || authCheck.out) {
           loginExpiredMidCrawl =
             status === 401 || status === 403 ? `HTTP ${status} at ${next.path}` : authCheck.reason;
           break;
         }
         if (status >= 400) continue; // do not count HTTP 4xx/5xx error pages as valid crawled routes
-        const { info, links } = await extractPage();
+        const { info, links } = await extractPage(effectiveHref);
         pages.push(info);
         for (const l of links) {
           if (!seen.has(l.path) && queue.length < maxPages * 2) queue.push(l);

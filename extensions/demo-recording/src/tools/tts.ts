@@ -197,7 +197,7 @@ export function startTts(
     throw notAllowed("tts", spendTarget("tts", version));
   const lease =
     opts.by === "autopilot" && opts.autopilotLeaseId
-      ? activeAutopilotLease(p.dir, p.slug, new Date(), opts.autopilotLeaseId)
+      ? activeAutopilotLease(p.dir, p.slug, undefined, opts.autopilotLeaseId)
       : undefined;
   if (opts.by === "autopilot" && !lease) {
     throw notAllowed("tts", spendTarget("tts", version));

@@ -115,7 +115,7 @@ function validateLease(raw: unknown, nowMs?: number): AutopilotLease | undefined
   if (!isNonNegInt(r.maxWallMin) || r.maxWallMin < 5 || r.maxWallMin > 120) return undefined;
   // Wall-time expiry must match the granted duration (prevents forged extended expiry timestamps).
   if (expMs - startMs !== r.maxWallMin * 60_000) return undefined;
-  if (nowMs !== undefined && r.status === "active" && startMs > nowMs + 5_000) return undefined;
+  if (nowMs !== undefined && r.status === "active" && startMs > nowMs) return undefined;
   if (!isNonNegInt(r.maxTtsChars) || r.maxTtsChars > 200_000) return undefined;
   if (!isNonNegInt(r.maxAutoHeals) || r.maxAutoHeals > 5) return undefined;
   if (!isNonNegInt(r.maxQaFixPasses) || r.maxQaFixPasses > 5) return undefined;
@@ -244,24 +244,21 @@ export function startAutopilotLease(
  * Read `<project>/autopilot.json` with full validation. If an active lease has passed `expiresAt`,
  * transitions it atomically under lock to `status: "expired"` before returning.
  */
-export function readAutopilotLease(
-  projectDir: string,
-  now = new Date(),
-): AutopilotLease | undefined {
+export function readAutopilotLease(projectDir: string, now?: Date): AutopilotLease | undefined {
   if (!fs.existsSync(autopilotPath(projectDir))) return undefined;
-  return withLeaseLock(projectDir, () => readLeaseUnlocked(projectDir, now));
+  return withLeaseLock(projectDir, () => readLeaseUnlocked(projectDir, now ?? new Date()));
 }
 
 /** Returns the lease ONLY when valid, active, unexpired, and bound to `projectSlug` (and optional `expectedLeaseId`). */
 export function activeAutopilotLease(
   projectDir: string,
   projectSlug: string,
-  now = new Date(),
+  now?: Date,
   expectedLeaseId?: string,
 ): AutopilotLease | undefined {
   if (!fs.existsSync(autopilotPath(projectDir))) return undefined;
   return withLeaseLock(projectDir, () =>
-    matchActiveUnlocked(projectDir, projectSlug, now, expectedLeaseId),
+    matchActiveUnlocked(projectDir, projectSlug, now ?? new Date(), expectedLeaseId),
   );
 }
 
@@ -282,8 +279,8 @@ export function stopAutopilotLease(
   } = {},
 ): AutopilotLease | undefined {
   if (!fs.existsSync(autopilotPath(projectDir))) return undefined;
-  const now = opts.now ?? new Date();
   return withLeaseLock(projectDir, () => {
+    const now = opts.now ?? new Date();
     const lease = readLeaseUnlocked(projectDir, now);
     if (!lease) return undefined;
     if (opts.expectedLeaseId !== undefined && lease.id !== opts.expectedLeaseId) return undefined;

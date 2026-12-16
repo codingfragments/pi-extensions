@@ -185,14 +185,14 @@ export function registerBrowserTool(pi: ExtensionAPI, rt: Runtime): void {
       switch (params.action) {
         case "open": {
           const p = rt.requireProject();
+          // Capture the active Autopilot lease BEFORE any async cleanup so a newly granted lease
+          // arriving during browser shutdown can never be hijacked or revoked by this call!
+          const openLease = activeAutopilotLease(p.dir, p.slug);
+          const openLeaseId = openLease?.id;
           await rt.closeDiscovery();
           await rt.closeKeptWindows(); // a window kept open from the last session goes now: one at a time
           const cfg = rt.getConfig();
           const statePath = path.join(appDir(cfg.root, p.app.slug), "auth", "state.json");
-          // Capture the active Autopilot lease (if any) once when opening discovery so unrelated manual
-          // sessions or later replacement leases are never affected by this session's hard stops.
-          const openLease = activeAutopilotLease(p.dir, p.slug);
-          const openLeaseId = openLease?.id;
           const login = await checkBeforeStart({ root: cfg.root, app: p.app });
           if (!login.ok) {
             if (openLeaseId) {

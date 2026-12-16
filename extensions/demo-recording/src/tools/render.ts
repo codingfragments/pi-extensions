@@ -52,7 +52,7 @@ export function startRender(rt: Runtime, request: RenderRequest): Job<RenderReco
   planRender(p.dir, cfg, request); // validate (gate, inputs, brands) before starting
   let apLease: ReturnType<typeof activeAutopilotLease>;
   if (request.by === "agent" && request.autopilotLeaseId) {
-    apLease = activeAutopilotLease(p.dir, p.slug, new Date(), request.autopilotLeaseId);
+    apLease = activeAutopilotLease(p.dir, p.slug, undefined, request.autopilotLeaseId);
     if (!apLease) {
       throw new Error(
         `Autopilot lease "${request.autopilotLeaseId}" is no longer active — render refused`,
@@ -100,7 +100,7 @@ export function startRender(rt: Runtime, request: RenderRequest): Job<RenderReco
       let autopilotLine = "";
       // Only handle Autopilot transitions for agent renders explicitly bound to an active matching lease!
       if (request.by === "agent" && request.autopilotLeaseId && request.kind === "final") {
-        const ap = activeAutopilotLease(p.dir, p.slug, new Date(), request.autopilotLeaseId);
+        const ap = activeAutopilotLease(p.dir, p.slug, undefined, request.autopilotLeaseId);
         if (ap) {
           const blocker = rec ? qaBlocker(rec) : "final render did not complete";
           if (j.status !== "done" || !rec || blocker) {

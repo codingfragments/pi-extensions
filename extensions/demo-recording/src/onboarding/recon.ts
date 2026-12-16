@@ -205,7 +205,13 @@ async function installReadOnlyReconRoute(
             hopUrl = next.toString();
             continue;
           }
-          effectiveUrl = hopUrl;
+          let isMainFrame = false;
+          try {
+            isMainFrame = req.isNavigationRequest() && req.frame().parentFrame() === null;
+          } catch {
+            isMainFrame = false;
+          }
+          if (isMainFrame) effectiveUrl = hopUrl;
           return route.fulfill({ response: resp });
         }
         return route.abort("blockedbyclient");

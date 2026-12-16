@@ -237,8 +237,13 @@ test(
       if (u === "/login") {
         res.writeHead(200, { "content-type": "text/html" });
         res.end(
-          "<html><body><h1>Continue with SSO</h1><button>Sign in with Okta</button></body></html>",
+          '<html><body><h1>Continue with SSO</h1><button>Sign in with Okta</button><iframe src="/widget"></iframe></body></html>',
         );
+        return;
+      }
+      if (u === "/widget") {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<html><body>Embedded status widget</body></html>");
         return;
       }
       if (u === "/delete-account") {

@@ -406,7 +406,7 @@ test(
       res.end(`<!doctype html><html><body>
         <h1>Settings</h1>
         <button id="del" onclick="fetch('/deleted')">Delete Account</button>
-        <input id="neutral-btn" type="submit" value="Delete Account" onclick="fetch('/deleted')" />
+        <input id="neutral-btn" type="submit" title="${"Neutral descriptive button helper text ".repeat(8)}" value="Delete Account" onclick="fetch('/deleted')" />
       </body></html>`);
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

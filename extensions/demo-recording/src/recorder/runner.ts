@@ -565,7 +565,7 @@ class StepRunner {
                 parts.push(e.value.trim());
               }
               if (e.textContent?.trim()) parts.push(e.textContent.trim());
-              return parts.join(" ").trim().slice(0, 160);
+              return parts.join(" ").trim();
             })
             .catch(() => "");
           if (extra) liveName = `${descName} ${extra}`.trim();

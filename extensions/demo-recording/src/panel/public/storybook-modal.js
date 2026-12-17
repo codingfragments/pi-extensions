@@ -1,7 +1,8 @@
 // Manual Storybook Export & Cue-Polish modal (Item 36, R4-7).
 // Opened from Storyboard and Render tabs so top-level control counts stay minimal.
-import { html, useEffect, useState } from "/vendor/preact-htm.module.js";
+import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
 import { Modal, api, post } from "./core.js";
+import { confirmCost } from "./cost.js";
 import { confirmAsk, errorToast, toast } from "./dialog.js";
 
 const fmtBytes = (b) =>
@@ -22,17 +23,42 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
   const [busy, setBusy] = useState(false);
   const [polishing, setPolishing] = useState(false);
 
+  const loadGenRef = useRef(0);
+  const loadCtrlRef = useRef(null);
+  const polishCtrlRef = useRef(null);
+  const mountedRef = useRef(true);
+  const currentSbRef = useRef(sbV);
+  currentSbRef.current = sbV;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadCtrlRef.current?.abort();
+      polishCtrlRef.current?.abort();
+    };
+  }, []);
+
   const load = async (qSb = sbV, qVo = voV, qCue = cueV) => {
-    setState((prev) => ({ ...prev, loading: true, error: null }));
+    const gen = ++loadGenRef.current;
+    loadCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    loadCtrlRef.current = ctrl;
+    // Clear stale deck whenever selection changes so actions stay disabled until exact deck loads!
+    setState((prev) => ({ loading: true, data: prev.data, error: null }));
     const qs = new URLSearchParams();
     if (qSb) qs.set("version", qSb);
-    if (qVo) qs.set("vo", qVo);
+    if (qVo !== "") qs.set("vo", qVo);
     if (qCue !== "") qs.set("cues", qCue);
     try {
-      const data = await api(`/api/presenter-deck${qs.toString() ? `?${qs.toString()}` : ""}`);
+      const data = await api(`/api/presenter-deck${qs.toString() ? `?${qs.toString()}` : ""}`, {
+        signal: ctrl.signal,
+      });
+      if (!mountedRef.current || gen !== loadGenRef.current) return;
       setState({ loading: false, data, error: null });
       if (data.deck && !qSb) setSbV(String(data.deck.storyboardVersion));
     } catch (e) {
+      if (e.name === "AbortError" || !mountedRef.current || gen !== loadGenRef.current) return;
       setState({ loading: false, data: null, error: e.message });
     }
   };
@@ -43,14 +69,27 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
 
   const data = state.data;
   const deck = data?.deck;
+  // Actions are strictly locked until the loaded deck matches the exact current selection!
+  const deckMatchesSelection = Boolean(
+    !state.loading &&
+      deck &&
+      (!sbV || String(deck.storyboardVersion) === sbV) &&
+      (voV === "" ||
+        (voV === "0" ? deck.voVersion === undefined : String(deck.voVersion) === voV)) &&
+      (cueV === "" ||
+        (cueV === "0"
+          ? deck.polishedCueVersion === undefined
+          : String(deck.polishedCueVersion) === cueV)),
+  );
 
   const runExport = async () => {
+    if (!deckMatchesSelection || !deck || !data) return;
     const formats = [wantHtml ? "html" : null, wantMd ? "md" : null].filter(Boolean);
     if (!formats.length) {
       toast("Select at least one export format (HTML or Markdown)", { kind: "warn" });
       return;
     }
-    if (deck?.piiWarnings?.length) {
+    if (deck.piiWarnings?.length) {
       const ok = await confirmAsk({
         title: `Export storybook with ${deck.piiWarnings.length} privacy warning(s)?`,
         text: "Typed inputs or prompts contain values that look like emails, IDs, or tokens. Double-check before sharing the exported file.",
@@ -61,40 +100,61 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
     setBusy(true);
     try {
       const res = await post("/api/presenter-export", {
-        ...(sbV ? { storyboardVersion: Number(sbV) } : {}),
-        ...(voV ? { voVersion: Number(voV) } : {}),
-        ...(cueV !== "" ? { polishedCueVersion: Number(cueV) } : {}),
+        project: data.project,
+        storyboardVersion: deck.storyboardVersion,
+        voVersion: deck.voVersion ?? 0,
+        polishedCueVersion: deck.polishedCueVersion ?? 0,
         formats,
       });
       toast(`Manual storybook ${res.export.id} exported`, { kind: "ok" });
-      await load();
+      await load(sbV, voV, cueV);
     } catch (e) {
       errorToast(e, "export storybook");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const runPolish = async () => {
-    const ok = await confirmAsk({
-      title: "Polish cue cards with the fast model?",
-      text: "This runs one lightweight model call to tighten each cue's talk track into crisp 2–4 spoken bullets and saves a new versioned cue sheet.",
-      confirmLabel: "Polish cues",
+    if (!deckMatchesSelection || !deck || !data) return;
+    const targetSb = deck.storyboardVersion;
+    const ok = await confirmCost("presenter-polish", {
+      storyboardVersion: targetSb,
     });
     if (!ok) return;
+    polishCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    polishCtrlRef.current = ctrl;
     setPolishing(true);
     try {
-      const res = await post("/api/presenter-polish", {
-        ...(sbV ? { storyboardVersion: Number(sbV) } : {}),
-        ...(voV ? { voVersion: Number(voV) } : {}),
-      });
+      const res = await post(
+        "/api/presenter-polish",
+        {
+          project: data.project,
+          storyboardVersion: targetSb,
+          voVersion: deck.voVersion ?? 0,
+        },
+        { signal: ctrl.signal },
+      );
+      if (!mountedRef.current || ctrl.signal.aborted) return;
       toast(`Saved polished cue sheet v${res.sheet.version} (${res.sheet.model})`, { kind: "ok" });
-      setCueV(String(res.sheet.version));
+      // Only select the newly saved cue sheet if the user hasn't switched to another storyboard!
+      if (!currentSbRef.current || Number(currentSbRef.current) === targetSb) {
+        setCueV(String(res.sheet.version));
+      }
     } catch (e) {
+      if (e.name === "AbortError" || !mountedRef.current) return;
       errorToast(e, "polish cue cards");
     } finally {
-      setPolishing(false);
+      if (mountedRef.current) setPolishing(false);
     }
+  };
+
+  const onStoryboardChange = (nextSb) => {
+    polishCtrlRef.current?.abort();
+    setSbV(nextSb);
+    setVoV("");
+    setCueV("");
   };
 
   return html`<${Modal} title="Manual storybook & cue cards" size="large" onClose=${onClose}>
@@ -102,7 +162,7 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
       ${state.loading && !data ? html`<p class="ds-small ds-muted">Compiling presenter deck…</p>` : null}
       ${state.error ? html`<p class="ds-notice" data-tone="err">${state.error}</p>` : null}
       ${
-        data && !deck
+        data && !deck && !state.loading
           ? html`<p class="ds-small ds-muted">No storyboard exists yet. Draft a storyboard first to build a manual storybook.</p>`
           : null
       }
@@ -113,17 +173,13 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
                 <span class="ds-badge" data-tone="accent">${deck.scenes.length} scenes · ${deck.totalCues} cues</span>
                 <span class="ds-badge" data-tone="neutral">Target ~${fmtClock(deck.totalEstimatedMs)}</span>
                 ${deck.polishedCueVersion ? html`<span class="ds-badge" data-tone="ok">Polished cues v${deck.polishedCueVersion}</span>` : html`<span class="ds-badge" data-tone="neutral">Deterministic beats</span>`}
+                ${state.loading ? html`<span class="ds-small ds-muted">Updating…</span>` : null}
               </div>
 
               <div class="ds-row-flex" style="flex-wrap:wrap;gap:var(--space-3);align-items:flex-end">
                 <label class="ds-stack" style="gap:var(--space-1)">
                   <span class="ds-small ds-muted">Storyboard</span>
-                  <select class="ds-input" data-sb-select value=${sbV || String(deck.storyboardVersion)} onChange=${(
-                    e,
-                  ) => {
-                    setSbV(e.target.value);
-                    setCueV("");
-                  }}>
+                  <select class="ds-input" data-sb-select value=${sbV || String(deck.storyboardVersion)} onChange=${(e) => onStoryboardChange(e.target.value)}>
                     ${(data.storyboardVersions ?? []).map((v) => html`<option key=${v} value=${String(v)}>v${v}</option>`)}
                   </select>
                 </label>
@@ -131,8 +187,12 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
                   data.voVersions?.length
                     ? html`<label class="ds-stack" style="gap:var(--space-1)">
                         <span class="ds-small ds-muted">Voice-over (optional)</span>
-                        <select class="ds-input" data-vo-select value=${voV || String(deck.voVersion ?? "")} onChange=${(e) => setVoV(e.target.value)}>
-                          ${data.voVersions.map((v) => html`<option key=${v} value=${String(v)}>v${v}</option>`)}
+                        <select class="ds-input" data-vo-select value=${voV !== "" ? voV : String(deck.voVersion ?? 0)} onChange=${(e) => setVoV(e.target.value)}>
+                          <option value="0">None (abstract cues only)</option>
+                          ${data.voVersions.map((v) => {
+                            const compat = (data.compatibleVoVersions ?? []).includes(v);
+                            return html`<option key=${v} value=${String(v)}>v${v}${compat ? "" : " (other storyboard)"}</option>`;
+                          })}
                         </select>
                       </label>`
                     : null
@@ -145,13 +205,13 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
                   </select>
                 </label>
                 <span class="ds-grow"></span>
-                <button class="ds-btn" type="button" data-act="polish-cues" disabled=${polishing || !data.canPolish} title=${data.canPolish ? "Tighten cue bullets with the fast model" : "No model configured in this session"} onClick=${runPolish}>
+                <button class="ds-btn" type="button" data-act="polish-cues" disabled=${polishing || !data.canPolish || !deckMatchesSelection} title=${data.canPolish ? "Tighten cue bullets with the configured fast model chain" : "No model configured in this session"} onClick=${runPolish}>
                   ${polishing ? "Polishing…" : "Polish cue cards (LLM)"}
                 </button>
               </div>
 
               ${
-                deck.piiWarnings?.length
+                deckMatchesSelection && deck.piiWarnings?.length
                   ? html`<div class="ds-notice ds-stack" data-tone="warn" data-pii-warnings role="alert">
                       <strong>Privacy check (${deck.piiWarnings.length} item${deck.piiWarnings.length === 1 ? "" : "s"} in typed inputs / prompts):</strong>
                       <ul class="ds-small" style="margin:0;padding-inline-start:var(--space-5)">
@@ -165,7 +225,7 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
                 <label class="ds-row-flex ds-small"><input type="checkbox" checked=${wantHtml} onChange=${(e) => setWantHtml(e.target.checked)} /> Self-contained HTML (printable + inline screenshots)</label>
                 <label class="ds-row-flex ds-small"><input type="checkbox" checked=${wantMd} onChange=${(e) => setWantMd(e.target.checked)} /> Markdown + assets zip (Notion / Obsidian / Git)</label>
                 <span class="ds-grow"></span>
-                <button class="ds-btn ds-btn--primary" type="button" data-act="run-storybook-export" disabled=${busy} onClick=${runExport}>
+                <button class="ds-btn ds-btn--primary" type="button" data-act="run-storybook-export" disabled=${busy || !deckMatchesSelection} onClick=${runExport}>
                   ${busy ? "Exporting…" : "Export storybook"}
                 </button>
               </div>

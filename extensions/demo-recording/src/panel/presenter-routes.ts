@@ -7,7 +7,7 @@
  */
 
 import { resolveBrand } from "../brand/brand.ts";
-import { buildPresenterDeck } from "../presenter/model.ts";
+import { buildPresenterDeck, compatibleVoVersions } from "../presenter/model.ts";
 import { listPolishedCueVersions, polishPresenterDeck } from "../presenter/polish.ts";
 import {
   type StorybookExportMeta,
@@ -18,19 +18,37 @@ import {
 import type { Runtime } from "../runtime.ts";
 import { storyboardVersions } from "../storyboard/store.ts";
 import { voVersions } from "../vo/store.ts";
+import { appDir } from "../workdir/layout.ts";
 import type { GetRoute, PostRoute } from "./server.ts";
 
-function parseOptionalPosInt(v: unknown, name: string): number | undefined {
-  if (v === undefined || v === null || v === "") return undefined;
-  const n = typeof v === "number" ? v : Number(v);
-  if (!Number.isInteger(n) || n < 1) throw new Error(`"${name}" must be a positive integer`);
-  return n;
-}
+const POS_INT_RE = /^[1-9]\d*$/;
+const NON_NEG_INT_RE = /^(?:0|[1-9]\d*)$/;
 
-function parseOptionalCueVersion(v: unknown): number | undefined {
+function parseStrictInt(
+  v: unknown,
+  name: string,
+  opts: { allowZero?: boolean } = {},
+): number | undefined {
   if (v === undefined || v === null || v === "") return undefined;
-  const n = typeof v === "number" ? v : Number(v);
-  if (!Number.isInteger(n) || n < 0) throw new Error('"cues" must be a non-negative integer');
+  let n: number;
+  if (typeof v === "number") {
+    n = v;
+  } else if (typeof v === "string") {
+    const s = v.trim();
+    const re = opts.allowZero ? NON_NEG_INT_RE : POS_INT_RE;
+    if (!re.test(s)) {
+      throw new Error(
+        `"${name}" must be a ${opts.allowZero ? "non-negative" : "positive"} integer`,
+      );
+    }
+    n = Number(s);
+  } else {
+    throw new Error(`"${name}" must be a ${opts.allowZero ? "non-negative" : "positive"} integer`);
+  }
+  const min = opts.allowZero ? 0 : 1;
+  if (!Number.isSafeInteger(n) || n < min) {
+    throw new Error(`"${name}" must be a ${opts.allowZero ? "non-negative" : "positive"} integer`);
+  }
   return n;
 }
 
@@ -66,16 +84,24 @@ export function presenterRoutes(rt: Runtime): {
   get: Record<string, GetRoute>;
   post: Record<string, PostRoute>;
 } {
-  const requireProject = () => {
+  const requireProject = (expectedProject?: unknown) => {
     const p = rt.activeProject();
     if (!p) throw new Error("no active project");
+    if (expectedProject !== undefined && expectedProject !== null && expectedProject !== "") {
+      if (typeof expectedProject !== "string") {
+        throw new Error('"project" must be a string');
+      }
+      if (expectedProject.trim() !== p.slug) {
+        throw new Error(`active project changed to "${p.slug}" — refresh and retry`);
+      }
+    }
     return p;
   };
 
   return {
     get: {
       "presenter-deck": (q) => {
-        const p = requireProject();
+        const p = requireProject(q.get("project"));
         const sbVersions = storyboardVersions(p.dir);
         if (!sbVersions.length) {
           return {
@@ -83,15 +109,19 @@ export function presenterRoutes(rt: Runtime): {
             deck: null,
             storyboardVersions: [],
             voVersions: voVersions(p.dir),
+            compatibleVoVersions: [],
             polishedCueVersions: [],
             exports: [],
             canPolish: Boolean(rt.modelAccess),
           };
         }
-        const sbV = parseOptionalPosInt(q.get("version"), "version");
-        const voV = parseOptionalPosInt(q.get("vo"), "vo");
-        const cueV = parseOptionalCueVersion(q.get("cues"));
+        const sbV = parseStrictInt(q.get("version"), "version");
+        const voV = parseStrictInt(q.get("vo"), "vo", { allowZero: true });
+        const cueV = parseStrictInt(q.get("cues"), "cues", { allowZero: true });
+        const cfg = rt.getConfig();
+        const aDir = appDir(cfg.root, p.app.slug);
         const deck = buildPresenterDeck(p.dir, {
+          appDir: aDir,
           storyboardVersion: sbV,
           voVersion: voV,
           polishedCueVersion: cueV,
@@ -104,6 +134,7 @@ export function presenterRoutes(rt: Runtime): {
           deck,
           storyboardVersions: sbVersions,
           voVersions: voVersions(p.dir),
+          compatibleVoVersions: compatibleVoVersions(p.dir, deck.storyboardVersion),
           polishedCueVersions: listPolishedCueVersions(p.dir, deck.storyboardVersion).map((c) => ({
             version: c.version,
             model: c.model,
@@ -117,19 +148,21 @@ export function presenterRoutes(rt: Runtime): {
     },
     post: {
       "presenter-polish": async (body, ctx) => {
-        const p = requireProject();
+        const p = requireProject(body.project);
         if (!rt.modelAccess) {
           throw new Error("no model access available in this session for cue-card polishing");
         }
-        const sbV = parseOptionalPosInt(body.storyboardVersion, "storyboardVersion");
-        const voV = parseOptionalPosInt(body.voVersion, "voVersion");
+        const sbV = parseStrictInt(body.storyboardVersion, "storyboardVersion");
+        const voV = parseStrictInt(body.voVersion, "voVersion", { allowZero: true });
+        const cfg = rt.getConfig();
+        const aDir = appDir(cfg.root, p.app.slug);
         const deck = buildPresenterDeck(p.dir, {
+          appDir: aDir,
           storyboardVersion: sbV,
           voVersion: voV,
           polishedCueVersion: 0,
           projectSlug: p.slug,
         });
-        const cfg = rt.getConfig();
         const sheet = await polishPresenterDeck(
           p.dir,
           deck,
@@ -151,12 +184,17 @@ export function presenterRoutes(rt: Runtime): {
         return { ok: true, sheet };
       },
       "presenter-export": async (body) => {
-        const p = requireProject();
-        const sbV = parseOptionalPosInt(body.storyboardVersion, "storyboardVersion");
-        const voV = parseOptionalPosInt(body.voVersion, "voVersion");
-        const cueV = parseOptionalCueVersion(body.polishedCueVersion);
+        const p = requireProject(body.project);
+        const sbV = parseStrictInt(body.storyboardVersion, "storyboardVersion");
+        const voV = parseStrictInt(body.voVersion, "voVersion", { allowZero: true });
+        const cueV = parseStrictInt(body.polishedCueVersion, "polishedCueVersion", {
+          allowZero: true,
+        });
         let formats: StorybookFormat[] = ["html", "md"];
-        if (Array.isArray(body.formats) && body.formats.length) {
+        if (body.formats !== undefined) {
+          if (!Array.isArray(body.formats) || body.formats.length === 0) {
+            throw new Error('"formats" must be a non-empty array of "html" and/or "md"');
+          }
           const valid: StorybookFormat[] = [];
           for (const f of body.formats) {
             if (f !== "html" && f !== "md") {
@@ -164,15 +202,17 @@ export function presenterRoutes(rt: Runtime): {
             }
             valid.push(f);
           }
-          formats = valid;
+          formats = [...new Set(valid)];
         }
+        const cfg = rt.getConfig();
+        const aDir = appDir(cfg.root, p.app.slug);
         const deck = buildPresenterDeck(p.dir, {
+          appDir: aDir,
           storyboardVersion: sbV,
           voVersion: voV,
           polishedCueVersion: cueV,
           projectSlug: p.slug,
         });
-        const cfg = rt.getConfig();
         let accentColor: string | undefined;
         try {
           const loaded = resolveBrand(cfg.root, cfg.brand);
@@ -180,7 +220,11 @@ export function presenterRoutes(rt: Runtime): {
         } catch {
           // fallback to default accent
         }
-        const meta = await exportStorybook(p.dir, deck, { formats, accentColor });
+        const meta = await exportStorybook(p.dir, deck, {
+          formats,
+          appDir: aDir,
+          accentColor,
+        });
         const cap = rt.presenterCap(p.slug);
         const enriched = exportWithUrls(meta, p.slug, cap);
         rt.bus.publish(

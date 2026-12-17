@@ -1,16 +1,15 @@
 /**
  * Manual Storybook & Live Presenter IR (Item 36, R4-7).
  *
- * Compiles a stored Storyboard (+ optional Voice-over, Discovery screens / Take keyframes,
- * and optional versioned LLM-polished cue sheets) into one deterministic `PresenterDeck`
- * consumed by:
- *   1. Self-contained printable HTML storybook export (`export-html.ts`)
- *   2. Markdown + assets zip runbook export (`export-md.ts`)
- *   3. Live Presenter Companion (`/#/presenter`, PR 2 & PR 3)
+ * Compiles a stored Storyboard (+ optional lineage-compatible Voice-over,
+ * production Discovery screenshots under `<appDir>/discovery/<session>/screens/<id>.*`
+ * or matching-storyboard analyzed Take keyframes under `<projectDir>/takes/<take>/analysis/keyframes/<scene>/`,
+ * and optional versioned LLM-polished cue sheets) into one deterministic `PresenterDeck`.
  */
 
 import fs from "node:fs";
 import path from "node:path";
+import { readTakeStoryboardVersion } from "../annotations/design.ts";
 import { type PrivacyKind, detect, mask } from "../annotations/privacy.ts";
 import { readStoryboard, storyboardVersions } from "../storyboard/store.ts";
 import { storyboardTiming } from "../storyboard/timing.ts";
@@ -19,7 +18,9 @@ import { listTakes } from "../tools/take.ts";
 import { parseVo } from "../vo/script.ts";
 import { voDir, voVersions } from "../vo/store.ts";
 import { readBriefFacts } from "../workdir/brief.ts";
+import { parentOf } from "../workdir/stages.ts";
 import { readState } from "../workdir/state.ts";
+import { resolveCanonicalFileUnder } from "./paths.ts";
 import { latestPolishedCuesForStoryboard, readPolishedCues } from "./polish.ts";
 
 export interface PresenterAction {
@@ -31,6 +32,8 @@ export interface PresenterAction {
   copyKind?: "input" | "prompt" | "url";
   url?: string;
   mark?: string;
+  clear?: boolean;
+  submit?: boolean;
   isImprovise?: boolean;
   emphasis?: string;
 }
@@ -53,6 +56,12 @@ export interface PresenterCue {
   estimatedMs: number;
 }
 
+export interface ScreenAssetRef {
+  /** Which trusted root owns `relPath`: `"app"` (`<root>/apps/<appSlug>`) or `"project"` (`<projectDir>`). */
+  root: "app" | "project";
+  relPath: string;
+}
+
 export interface PresenterScene {
   id: string;
   index: number;
@@ -67,7 +76,8 @@ export interface PresenterScene {
   findings: string[];
   voText?: string;
   screenId?: string;
-  screenRelPath?: string;
+  /** Verified reference screenshot location (app discovery screen or analyzed take keyframe). */
+  screenAsset?: ScreenAssetRef;
   startUrl?: string;
   cues: PresenterCue[];
 }
@@ -99,9 +109,12 @@ export interface PresenterDeck {
 }
 
 export interface BuildDeckOptions {
+  /** Canonical `<root>/apps/<appSlug>` directory for resolving production discovery screenshots. */
+  appDir?: string;
   storyboardVersion?: number;
+  /** Explicit VO version; `0` explicitly disables VO; omit to auto-pick a VO matching `storyboardVersion`. */
   voVersion?: number;
-  /** Polished cue sheet version; omit for latest matching storyboard, `0` for raw deterministic beats. */
+  /** Explicit polished cue sheet version; `0` forces raw deterministic beats; omit for latest matching storyboard. */
   polishedCueVersion?: number;
   projectSlug?: string;
 }
@@ -152,10 +165,12 @@ export function formatAction(step: Step, stepIndex: number): PresenterAction {
     }
     case "type": {
       const tl = step.target ? formatTargetLabel(step.target) : undefined;
+      const verb = step.clear ? "Clear and type" : "Type";
       return {
         ...base,
-        label: tl ? `Type into ${tl}` : "Type text",
+        label: tl ? `${verb} into ${tl}` : `${verb} text`,
         ...(tl ? { targetLabel: tl } : {}),
+        ...(step.clear ? { clear: true } : {}),
         copyText: step.text,
         copyKind: "input",
       };
@@ -181,10 +196,12 @@ export function formatAction(step: Step, stepIndex: number): PresenterAction {
       return { ...base, label: `Hold ${Math.max(0.5, Math.round(step.ms / 100) / 10)} s` };
     case "improvise": {
       const tl = formatTargetLabel(step.target);
+      const submitSuffix = step.submit ? " (then press Enter)" : "";
       return {
         ...base,
-        label: `Enter live prompt in ${tl}: ${step.prompt}`,
+        label: `Enter live prompt in ${tl}: ${step.prompt}${submitSuffix}`,
         targetLabel: tl,
+        ...(step.submit ? { submit: true } : {}),
         copyText: step.fallback || step.prompt,
         copyKind: step.fallback ? "input" : "prompt",
         isImprovise: true,
@@ -226,58 +243,101 @@ export function buildSceneBeats(scene: Scene): string[] {
   return dedupeBeats(lines);
 }
 
-/** Resolve a scene's reference screenshot safely inside `<project>/discovery/` or `<project>/takes/`. */
-export function resolveSceneScreenshot(projectDir: string, scene: Scene): string | undefined {
-  let projectReal: string;
-  try {
-    projectReal = fs.realpathSync(projectDir);
-  } catch {
-    return undefined;
-  }
-  const allowUnder = (subdir: string, relCandidate: string): string | undefined => {
-    const rootDir = path.join(projectReal, subdir);
-    if (!fs.existsSync(rootDir)) return undefined;
-    try {
-      const rootReal = fs.realpathSync(rootDir);
-      if (rootReal !== rootDir) return undefined;
-      const abs = path.resolve(projectReal, relCandidate);
-      if (!abs.startsWith(rootReal + path.sep) || !fs.existsSync(abs)) return undefined;
-      const real = fs.realpathSync(abs);
-      if (!real.startsWith(rootReal + path.sep) || !fs.statSync(real).isFile()) return undefined;
-      return path.relative(projectReal, real).replace(/\\/g, "/");
-    } catch {
-      return undefined;
+/**
+ * Resolve a scene's reference screenshot using production storage layouts:
+ *   1. Discovery screen: `<appDir>/discovery/<session>/screens/<screen>.{jpg,jpeg,png,webp}`
+ *   2. Fallback: latest completed take of `storyboardVersion`'s analyzed scene keyframe under
+ *      `<projectDir>/takes/<take>/analysis/keyframes/<scene.id>/*.{jpg,jpeg,png,webp}`
+ */
+export function resolveSceneScreenshot(
+  projectDir: string,
+  appDirPath: string | undefined,
+  scene: Scene,
+  storyboardVersion: number,
+): ScreenAssetRef | undefined {
+  // 1. Production discovery screenshot under `<appDir>/discovery/<session>/screens/<id>.*`
+  if (appDirPath && scene.screen) {
+    const m = /^([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/.exec(scene.screen.trim());
+    if (m?.[1] && m[2]) {
+      const session = m[1];
+      const screenId = m[2];
+      try {
+        const appReal = fs.realpathSync(appDirPath);
+        const discDir = path.join(appReal, "discovery");
+        if (fs.existsSync(discDir) && fs.realpathSync(discDir) === discDir) {
+          for (const ext of [".jpg", ".jpeg", ".png", ".webp"]) {
+            const relUnderDisc = `${session}/screens/${screenId}${ext}`;
+            const hit = resolveCanonicalFileUnder(discDir, relUnderDisc);
+            if (hit) {
+              return {
+                root: "app",
+                relPath: path.relative(appReal, hit).replace(/\\/g, "/"),
+              };
+            }
+          }
+        }
+      } catch {
+        // ignore missing app discovery dir
+      }
     }
-  };
-
-  if (scene.screen && /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(scene.screen.trim())) {
-    const id = scene.screen.trim();
-    for (const ext of [".png", ".jpg", ".jpeg", ".webp"]) {
-      const hit = allowUnder("discovery", `discovery/${id}${ext}`);
-      if (hit) return hit;
-    }
   }
 
+  // 2. Fallback: analyzed keyframe from the latest completed take of THIS storyboard version
   try {
+    const projectReal = fs.realpathSync(projectDir);
+    const takesRoot = path.join(projectReal, "takes");
+    if (!fs.existsSync(takesRoot) || fs.realpathSync(takesRoot) !== takesRoot) return undefined;
     const takes = listTakes(projectDir)
-      .filter((t) => t.status === "ok")
+      .filter((t) => {
+        if (t.status !== "ok") return false;
+        const sbV = readTakeStoryboardVersion(projectDir, t.id);
+        return sbV === storyboardVersion;
+      })
       .reverse();
     for (const t of takes) {
-      const framesDir = path.join(projectReal, "takes", t.id, "frames");
-      if (!fs.existsSync(framesDir)) continue;
-      const entries = fs.readdirSync(framesDir).sort();
-      const match = entries.find(
-        (f) => f.startsWith(`${scene.id}-`) && /\.(?:png|jpe?g|webp)$/i.test(f),
-      );
-      if (match) {
-        const hit = allowUnder("takes", `takes/${t.id}/frames/${match}`);
-        if (hit) return hit;
+      const kfDir = path.join(takesRoot, t.id, "analysis", "keyframes", scene.id);
+      if (!fs.existsSync(kfDir)) continue;
+      const kfReal = fs.realpathSync(kfDir);
+      if (!kfReal.startsWith(takesRoot + path.sep) || !fs.statSync(kfReal).isDirectory()) continue;
+      const entries = fs
+        .readdirSync(kfReal)
+        .filter((f) => /\.(?:jpe?g|png|webp)$/i.test(f))
+        .sort();
+      const first = entries[0];
+      if (first) {
+        const hit = resolveCanonicalFileUnder(kfReal, first);
+        if (hit) {
+          return {
+            root: "project",
+            relPath: path.relative(projectReal, hit).replace(/\\/g, "/"),
+          };
+        }
       }
     }
   } catch {
     // ignore take fallback errors
   }
   return undefined;
+}
+
+/** Resolve a verified `ScreenAssetRef` back to its canonical absolute file path. */
+export function resolveScreenAssetFile(
+  asset: ScreenAssetRef | undefined,
+  roots: { projectDir: string; appDir?: string },
+): string | undefined {
+  if (!asset) return undefined;
+  const base = asset.root === "app" ? roots.appDir : roots.projectDir;
+  if (!base) return undefined;
+  try {
+    const baseReal = fs.realpathSync(base);
+    const allowedSubdir = asset.root === "app" ? "discovery" : "takes";
+    const subDir = path.join(baseReal, allowedSubdir);
+    if (!fs.existsSync(subDir) || fs.realpathSync(subDir) !== subDir) return undefined;
+    if (!asset.relPath.startsWith(`${allowedSubdir}/`)) return undefined;
+    return resolveCanonicalFileUnder(subDir, asset.relPath.slice(allowedSubdir.length + 1));
+  } catch {
+    return undefined;
+  }
 }
 
 function stepTarget(step: Step): Target | undefined {
@@ -324,6 +384,15 @@ function distributeSceneBeats(sceneBeats: string[], cueCount: number, scene: Sce
     }
   }
   return buckets;
+}
+
+/** Partition `totalMs` across `count` cues so their exact sum ALWAYS equals `totalMs`. */
+function partitionMs(totalMs: number, count: number): number[] {
+  const safeTotal = Math.max(0, Math.round(totalMs));
+  if (count <= 1) return [safeTotal];
+  const base = Math.floor(safeTotal / count);
+  const rem = safeTotal - base * count;
+  return Array.from({ length: count }, (_, i) => base + (i < rem ? 1 : 0));
 }
 
 function scanDeckPrivacy(scenes: PresenterScene[], sb: Storyboard): PresenterPiiWarning[] {
@@ -387,6 +456,23 @@ function scanDeckPrivacy(scenes: PresenterScene[], sb: Storyboard): PresenterPii
   return out;
 }
 
+/** Return the storyboard version a VO script belongs to (via take lineage), if determinable. */
+export function voStoryboardVersion(projectDir: string, voVersion: number): number | undefined {
+  const takeNum = parentOf(projectDir, "vo", voVersion);
+  if (typeof takeNum === "number") {
+    return parentOf(projectDir, "recording", takeNum);
+  }
+  return undefined;
+}
+
+/** All VO versions compatible with `storyboardVersion` (matching lineage, or lineage-unknown legacy VO). */
+export function compatibleVoVersions(projectDir: string, storyboardVersion: number): number[] {
+  return voVersions(projectDir).filter((v) => {
+    const linkedSb = voStoryboardVersion(projectDir, v);
+    return linkedSb === storyboardVersion;
+  });
+}
+
 /** Resolve which storyboard version to compile (explicit -> working line -> latest). */
 export function resolvePresenterStoryboardVersion(projectDir: string, requested?: number): number {
   const all = storyboardVersions(projectDir);
@@ -409,39 +495,74 @@ export function buildPresenterDeck(projectDir: string, opts: BuildDeckOptions = 
   if (!stored) throw new Error(`could not read storyboard v${sbVersion}`);
   const sb = stored.storyboard;
 
+  // Strict VO resolution:
+  // - voVersion === 0 -> explicitly disabled
+  // - voVersion > 0   -> MUST exist & parse cleanly (throws on missing/malformed!)
+  // - omitted         -> pick working-line or newest VO strictly matching `sbVersion`
   const allVo = voVersions(projectDir);
   const state = readState(projectDir);
   let voVersion: number | undefined;
-  if (opts.voVersion !== undefined) {
-    if (allVo.includes(opts.voVersion)) voVersion = opts.voVersion;
-  } else if (allVo.length) {
-    const lineVo = state?.line?.vo;
-    voVersion = typeof lineVo === "number" && allVo.includes(lineVo) ? lineVo : allVo.at(-1);
-  }
   const voByScene = new Map<string, string>();
-  if (voVersion !== undefined) {
-    const voFile = path.join(voDir(projectDir), `script.v${voVersion}.md`);
-    if (fs.existsSync(voFile)) {
-      try {
-        const parsed = parseVo(fs.readFileSync(voFile, "utf8"));
-        for (const sec of parsed.sections) {
-          if (sec.scene && sec.kind === "scene") {
-            voByScene.set(sec.scene, sec.body.trim());
+  if (opts.voVersion === 0) {
+    voVersion = undefined;
+  } else if (opts.voVersion !== undefined) {
+    if (!allVo.includes(opts.voVersion)) {
+      throw new Error(`voice-over v${opts.voVersion} does not exist`);
+    }
+    const voFile = path.join(voDir(projectDir), `script.v${opts.voVersion}.md`);
+    let parsed: ReturnType<typeof parseVo>;
+    try {
+      parsed = parseVo(fs.readFileSync(voFile, "utf8"));
+    } catch (err) {
+      throw new Error(`voice-over v${opts.voVersion} is malformed: ${(err as Error).message}`);
+    }
+    voVersion = opts.voVersion;
+    for (const sec of parsed.sections) {
+      if (sec.scene && sec.kind === "scene") voByScene.set(sec.scene, sec.body.trim());
+    }
+  } else if (allVo.length) {
+    const compat = compatibleVoVersions(projectDir, sbVersion);
+    const lineVo = state?.line?.vo;
+    const candidate =
+      typeof lineVo === "number" && compat.includes(lineVo) ? lineVo : compat.at(-1);
+    if (candidate !== undefined) {
+      const voFile = path.join(voDir(projectDir), `script.v${candidate}.md`);
+      if (fs.existsSync(voFile)) {
+        try {
+          const parsed = parseVo(fs.readFileSync(voFile, "utf8"));
+          voVersion = candidate;
+          for (const sec of parsed.sections) {
+            if (sec.scene && sec.kind === "scene") voByScene.set(sec.scene, sec.body.trim());
           }
+        } catch {
+          // auto-selected malformed VO is omitted rather than falsely advertised
+          voVersion = undefined;
         }
-      } catch {
-        // ignore malformed VO file
       }
     }
   }
 
-  const polished =
-    opts.polishedCueVersion === 0
-      ? undefined
-      : opts.polishedCueVersion !== undefined
-        ? readPolishedCues(projectDir, opts.polishedCueVersion)
-        : latestPolishedCuesForStoryboard(projectDir, sbVersion);
-  const polishedCues = polished && polished.storyboardVersion === sbVersion ? polished : undefined;
+  // Strict polished cue sheet resolution:
+  // - polishedCueVersion === 0 -> deterministic raw beats
+  // - polishedCueVersion > 0   -> MUST exist & belong to `sbVersion` (throws otherwise!)
+  // - omitted                  -> latest polished sheet matching `sbVersion`
+  let polishedCues: ReturnType<typeof readPolishedCues>;
+  if (opts.polishedCueVersion === 0) {
+    polishedCues = undefined;
+  } else if (opts.polishedCueVersion !== undefined) {
+    const sheet = readPolishedCues(projectDir, opts.polishedCueVersion);
+    if (!sheet) {
+      throw new Error(`polished cue sheet v${opts.polishedCueVersion} does not exist`);
+    }
+    if (sheet.storyboardVersion !== sbVersion) {
+      throw new Error(
+        `polished cue sheet v${opts.polishedCueVersion} belongs to storyboard v${sheet.storyboardVersion}, not v${sbVersion}`,
+      );
+    }
+    polishedCues = sheet;
+  } else {
+    polishedCues = latestPolishedCuesForStoryboard(projectDir, sbVersion);
+  }
 
   const timing = storyboardTiming(sb);
   const timingByScene = new Map(timing.scenes.map((s) => [s.id, s]));
@@ -473,11 +594,13 @@ export function buildPresenterDeck(projectDir: string, opts: BuildDeckOptions = 
     const clusters = groupStepsIntoClusters(scene.steps);
     const cueCount = Math.max(1, clusters.length);
     const beatBuckets = distributeSceneBeats(rawSceneBeats, cueCount, scene);
+    const cueTimes = partitionMs(sceneEstimatedMs, cueCount);
 
-    const firstGoto = scene.steps.find((st) => st.do === "goto");
+    // Only treat an INITIAL `goto` (step 0) as the scene's starting URL — never a later mid-scene `goto`!
+    const initialStep = scene.steps[0];
     const sceneStartUrl =
       scene.deep_link ??
-      (firstGoto && firstGoto.do === "goto" ? firstGoto.url : undefined) ??
+      (initialStep && initialStep.do === "goto" ? initialStep.url : undefined) ??
       (si === 0 ? startUrl : undefined);
 
     const cues: PresenterCue[] = [];
@@ -497,10 +620,9 @@ export function buildPresenterDeck(projectDir: string, opts: BuildDeckOptions = 
         actions: [],
         ...(sceneStartUrl ? { expectedUrl: sceneStartUrl } : {}),
         ...(scene.emphasis ? { emphasis: scene.emphasis } : {}),
-        estimatedMs: sceneEstimatedMs,
+        estimatedMs: cueTimes[0] ?? sceneEstimatedMs,
       });
     } else {
-      const perCueMs = Math.max(2000, Math.round(sceneEstimatedMs / clusters.length));
       for (let ci = 0; ci < clusters.length; ci++) {
         const cluster = clusters[ci];
         if (!cluster) continue;
@@ -547,12 +669,12 @@ export function buildPresenterDeck(projectDir: string, opts: BuildDeckOptions = 
           ...(expectedUrl ? { expectedUrl } : {}),
           ...(targetExpectedText(target) ? { expectedText: targetExpectedText(target) } : {}),
           ...(emphasis ? { emphasis } : {}),
-          estimatedMs: perCueMs,
+          estimatedMs: cueTimes[ci] ?? 0,
         });
       }
     }
 
-    const screenRelPath = resolveSceneScreenshot(projectDir, scene);
+    const screenAsset = resolveSceneScreenshot(projectDir, opts.appDir, scene, sbVersion);
     scenes.push({
       id: scene.id,
       index: si,
@@ -567,7 +689,7 @@ export function buildPresenterDeck(projectDir: string, opts: BuildDeckOptions = 
       findings: [...(scene.findings ?? [])],
       ...(voByScene.get(scene.id) ? { voText: voByScene.get(scene.id) } : {}),
       ...(scene.screen ? { screenId: scene.screen } : {}),
-      ...(screenRelPath ? { screenRelPath } : {}),
+      ...(screenAsset ? { screenAsset } : {}),
       ...(sceneStartUrl ? { startUrl: sceneStartUrl } : {}),
       cues,
     });

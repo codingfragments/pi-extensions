@@ -2,14 +2,14 @@
  * Markdown + Assets Bundle Exporter (Item 36, R4-7).
  *
  * Emits a clean GitHub/Notion/Obsidian-ready `storybook.md` alongside relative
- * `assets/<scene>.png` screenshots, packaged atomically as `storybook-md.zip`
- * via `src/util/zip.ts` (zero external zip binary required).
+ * `assets/<scene>.<ext>` screenshots resolved strictly from canonical `app` or `project`
+ * roots, packaged atomically as `storybook-md.zip` via `src/util/zip.ts`.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { type ZipEntry, writeZip } from "../util/zip.ts";
-import type { PresenterDeck } from "./model.ts";
+import { type PresenterDeck, resolveScreenAssetFile } from "./model.ts";
 
 function fmtClock(ms: number): string {
   const sec = Math.max(0, Math.round(ms / 1000));
@@ -21,7 +21,6 @@ function safeFileSlug(id: string): string {
 }
 
 function inlineCode(s: string): string {
-  // Choose a backtick fence longer than any run inside `s`
   const runs = s.match(/`+/g) ?? [];
   const max = runs.reduce((m, r) => Math.max(m, r.length), 0);
   const fence = "`".repeat(max + 1);
@@ -31,7 +30,6 @@ function inlineCode(s: string): string {
 
 export interface MarkdownExportResult {
   markdown: string;
-  /** Mapping from archive relative path (`assets/...`) to verified absolute source file on disk. */
   assets: { archiveName: string; absFile: string }[];
 }
 
@@ -39,8 +37,9 @@ export interface MarkdownExportResult {
 export function renderStorybookMarkdown(
   deck: PresenterDeck,
   projectDir: string,
+  opts: { appDir?: string } = {},
 ): MarkdownExportResult {
-  const projectReal = fs.realpathSync(projectDir);
+  const roots = { projectDir, appDir: opts.appDir };
   const assets: { archiveName: string; absFile: string }[] = [];
   const lines: string[] = [];
 
@@ -78,20 +77,13 @@ export function renderStorybookMarkdown(
       lines.push("");
     }
 
-    if (scene.screenRelPath) {
-      try {
-        const abs = path.resolve(projectReal, scene.screenRelPath);
-        const real = fs.realpathSync(abs);
-        if (real.startsWith(projectReal + path.sep) && fs.statSync(real).isFile()) {
-          const ext = path.extname(real).toLowerCase() || ".png";
-          const archiveName = `assets/${String(scene.index + 1).padStart(2, "0")}-${safeFileSlug(scene.id)}${ext}`;
-          assets.push({ archiveName, absFile: real });
-          lines.push(`![${scene.title}](${archiveName})`);
-          lines.push("");
-        }
-      } catch {
-        // skip unreadable image
-      }
+    const realShot = resolveScreenAssetFile(scene.screenAsset, roots);
+    if (realShot) {
+      const ext = path.extname(realShot).toLowerCase() || ".jpg";
+      const archiveName = `assets/${String(scene.index + 1).padStart(2, "0")}-${safeFileSlug(scene.id)}${ext}`;
+      assets.push({ archiveName, absFile: realShot });
+      lines.push(`![${scene.title}](${archiveName})`);
+      lines.push("");
     }
 
     for (let ci = 0; ci < scene.cues.length; ci++) {
@@ -139,9 +131,10 @@ export async function writeStorybookMarkdownBundle(
   deck: PresenterDeck,
   projectDir: string,
   outDir: string,
+  opts: { appDir?: string } = {},
 ): Promise<{ mdFile: string; zipFile: string; mdBytes: number; zipBytes: number }> {
   fs.mkdirSync(outDir, { recursive: true });
-  const { markdown, assets } = renderStorybookMarkdown(deck, projectDir);
+  const { markdown, assets } = renderStorybookMarkdown(deck, projectDir, opts);
   const mdFile = path.join(outDir, "storybook.md");
   fs.writeFileSync(mdFile, markdown, "utf8");
   const mdBytes = fs.statSync(mdFile).size;

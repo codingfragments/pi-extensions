@@ -1,17 +1,21 @@
 /**
  * Self-Contained Printable HTML Storybook Exporter (Item 36, R4-7).
  *
- * Produces a single offline HTML document with:
- * - Strict HTML/attribute escaping (zero XSS from app titles, prompts, or URLs)
- * - Base64-embedded reference screenshots from verified canonical project files
- * - One-click Copy pills for every typed input / prompt / URL
+ * - Strict HTML/attribute escaping (zero XSS)
+ * - Base64-embedded reference screenshots from verified canonical `app` or `project` roots
+ * - Full visible, wrapping typed values (stays visible on screen AND in `@media print`!)
+ * - Separate interactive Copy control with real clipboard fallback + visible failure state
  * - Abstract talk-track cue cards primary; optional full Voice-over script collapsible
- * - Clean `@media print` page breaks per scene for PDF / tablet delivery
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import type { PresenterDeck, PresenterScene } from "./model.ts";
+import {
+  type PresenterDeck,
+  type PresenterScene,
+  type ScreenAssetRef,
+  resolveScreenAssetFile,
+} from "./model.ts";
 
 const MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024;
 
@@ -40,14 +44,13 @@ function safeAccent(color?: string): string {
   return color && /^#[0-9a-fA-F]{3,8}$/.test(color.trim()) ? color.trim() : "#6366f1";
 }
 
-function inlineImageDataUri(projectDir: string, relPath: string | undefined): string | undefined {
-  if (!relPath) return undefined;
+function inlineImageDataUri(
+  asset: ScreenAssetRef | undefined,
+  roots: { projectDir: string; appDir?: string },
+): string | undefined {
+  const real = resolveScreenAssetFile(asset, roots);
+  if (!real) return undefined;
   try {
-    const projectReal = fs.realpathSync(projectDir);
-    const abs = path.resolve(projectReal, relPath);
-    if (!abs.startsWith(projectReal + path.sep) || !fs.existsSync(abs)) return undefined;
-    const real = fs.realpathSync(abs);
-    if (!real.startsWith(projectReal + path.sep)) return undefined;
     const st = fs.statSync(real);
     if (!st.isFile() || st.size > MAX_INLINE_IMAGE_BYTES) return undefined;
     const mime = IMG_MIME[path.extname(real).toLowerCase()];
@@ -59,8 +62,11 @@ function inlineImageDataUri(projectDir: string, relPath: string | undefined): st
   }
 }
 
-function renderScene(scene: PresenterScene, projectDir: string): string {
-  const imgUri = inlineImageDataUri(projectDir, scene.screenRelPath);
+function renderScene(
+  scene: PresenterScene,
+  roots: { projectDir: string; appDir?: string },
+): string {
+  const imgUri = inlineImageDataUri(scene.screenAsset, roots);
   const metaParts = [
     `<span class="pill">${escHtml(fmtClock(scene.estimatedMs))}</span>`,
     scene.startUrl ? `<span class="pill mono">${escHtml(scene.startUrl)}</span>` : "",
@@ -77,11 +83,12 @@ function renderScene(scene: PresenterScene, projectDir: string): string {
       const actionsHtml = cue.actions.length
         ? `<ol class="actions">${cue.actions
             .map((a) => {
-              const copyBtn = a.copyText
-                ? `<button type="button" class="copy-btn" data-copy="${escHtml(a.copyText)}" title="Copy to clipboard">Copy ${escHtml(a.copyKind ?? "value")}: <code>${escHtml(a.copyText.length > 64 ? `${a.copyText.slice(0, 61)}...` : a.copyText)}</code></button>`
+              // Full value is ALWAYS rendered visibly & prints cleanly; only the interactive Copy button hides in print!
+              const valueBlock = a.copyText
+                ? `<div class="value-wrap"><pre class="input-val" data-input-value>${escHtml(a.copyText)}</pre><button type="button" class="copy-btn" data-copy="${escHtml(a.copyText)}" title="Copy ${escHtml(a.copyKind ?? "value")} to clipboard">Copy ${escHtml(a.copyKind ?? "value")}</button></div>`
                 : "";
               const markPill = a.mark ? `<span class="mark-pill">@${escHtml(a.mark)}</span>` : "";
-              return `<li><label class="step-row"><input type="checkbox" /> <span>${escHtml(a.label)}</span> ${markPill}</label>${copyBtn}</li>`;
+              return `<li><label class="step-row"><input type="checkbox" /> <span>${escHtml(a.label)}</span> ${markPill}</label>${valueBlock}</li>`;
             })
             .join("")}</ol>`
         : `<p class="muted">Talk-only cue (no browser input required).</p>`;
@@ -128,9 +135,10 @@ function renderScene(scene: PresenterScene, projectDir: string): string {
 export function renderStorybookHtml(
   deck: PresenterDeck,
   projectDir: string,
-  opts: { accentColor?: string } = {},
+  opts: { appDir?: string; accentColor?: string } = {},
 ): string {
   const accent = safeAccent(opts.accentColor);
+  const roots = { projectDir, appDir: opts.appDir };
   const toc = deck.scenes
     .map(
       (s) =>
@@ -150,7 +158,7 @@ export function renderStorybookHtml(
       </aside>`
     : "";
 
-  const scenesHtml = deck.scenes.map((s) => renderScene(s, projectDir)).join("\n");
+  const scenesHtml = deck.scenes.map((s) => renderScene(s, roots)).join("\n");
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -195,7 +203,7 @@ export function renderStorybookHtml(
       font-size: 12px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
     }
     .mark-pill { border-color: var(--accent); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .mono, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+    .mono, code, pre.input-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
     .muted { color: var(--muted); font-size: 13px; }
     .btn {
       cursor: pointer; border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
@@ -239,14 +247,23 @@ export function renderStorybookHtml(
     .talk-box ul { margin: 0; padding-left: 18px; }
     .talk-box li { margin-bottom: 6px; font-size: 15px; }
     .actions { margin: 0; padding-left: 18px; }
-    .actions li { margin-bottom: 8px; font-size: 14px; }
+    .actions li { margin-bottom: 10px; font-size: 14px; }
     .step-row { display: inline-flex; gap: 6px; align-items: baseline; cursor: pointer; }
+    .value-wrap {
+      margin-top: 6px; display: flex; gap: 8px; align-items: flex-start; flex-wrap: wrap;
+    }
+    pre.input-val {
+      margin: 0; padding: 6px 9px; flex: 1 1 200px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+      white-space: pre-wrap; word-break: break-word; color: var(--text); user-select: all;
+    }
     .copy-btn {
-      display: block; margin-top: 5px; cursor: pointer; max-width: 100%; text-align: left;
+      flex: 0 0 auto; cursor: pointer;
       background: var(--surface); color: var(--text); border: 1px dashed var(--accent);
-      border-radius: 7px; padding: 4px 8px; font-size: 12px; overflow: hidden; text-overflow: ellipsis;
+      border-radius: 7px; padding: 5px 10px; font-size: 12px; font-weight: 600;
     }
     .copy-btn.copied { border-style: solid; background: var(--accent); color: #fff; }
+    .copy-btn.copy-failed { border-style: solid; border-color: var(--warn-border); background: var(--warn-bg); }
     details.vo-script {
       margin-top: 14px; padding: 10px 14px; border-radius: 10px;
       border: 1px solid var(--border); background: var(--surface-2); font-size: 14px;
@@ -255,7 +272,7 @@ export function renderStorybookHtml(
     @media print {
       body { background: #fff; color: #111; }
       section.scene { break-inside: avoid; page-break-after: always; border-color: #ccc; background: #fff; }
-      .talk-box, .do-box, .toc, details.vo-script { background: #f8f9fb; border-color: #d0d7e2; }
+      .talk-box, .do-box, .toc, details.vo-script, pre.input-val { background: #f8f9fb; border-color: #d0d7e2; color: #111; }
       .btn, .copy-btn { display: none; }
       .muted { color: #555; }
     }
@@ -286,22 +303,51 @@ export function renderStorybookHtml(
   </div>
   <script>
     (function () {
+      function fallbackCopy(val) {
+        var ta = document.createElement("textarea");
+        ta.value = val;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = false;
+        try { ok = document.execCommand("copy") === true; } catch (e) { ok = false; }
+        document.body.removeChild(ta);
+        return ok;
+      }
+      function selectSiblingValue(btn) {
+        var pre = btn.parentElement && btn.parentElement.querySelector("[data-input-value]");
+        if (!pre || !window.getSelection) return;
+        var range = document.createRange();
+        range.selectNodeContents(pre);
+        var sel = window.getSelection();
+        if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+      }
       document.querySelectorAll(".copy-btn").forEach(function (btn) {
+        var origLabel = btn.textContent;
         btn.addEventListener("click", function () {
           var val = btn.getAttribute("data-copy") || "";
-          var mark = function () {
+          var showOk = function () {
+            btn.classList.remove("copy-failed");
             btn.classList.add("copied");
-            setTimeout(function () { btn.classList.remove("copied"); }, 1200);
+            btn.textContent = "Copied";
+            setTimeout(function () { btn.classList.remove("copied"); btn.textContent = origLabel; }, 1200);
+          };
+          var showFail = function () {
+            btn.classList.remove("copied");
+            btn.classList.add("copy-failed");
+            btn.textContent = "Select & copy";
+            selectSiblingValue(btn);
+          };
+          var tryFallback = function () {
+            if (fallbackCopy(val)) showOk();
+            else showFail();
           };
           if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(val).then(mark).catch(function () {});
+            navigator.clipboard.writeText(val).then(showOk, tryFallback);
           } else {
-            var ta = document.createElement("textarea");
-            ta.value = val;
-            document.body.appendChild(ta);
-            ta.select();
-            try { document.execCommand("copy"); mark(); } catch (e) {}
-            document.body.removeChild(ta);
+            tryFallback();
           }
         });
       });

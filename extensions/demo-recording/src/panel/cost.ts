@@ -320,6 +320,36 @@ export async function estimate(
     });
   }
 
+  if (action === "presenter-polish") {
+    const cfg = rt.getConfig();
+    const models = cfg.improvise.models;
+    const status = rt.registry ? improviseModelStatus(models, rt.registry) : undefined;
+    const p = rt.activeProject();
+    const sbV =
+      typeof body.storyboardVersion === "number"
+        ? body.storyboardVersion
+        : readStoryboard(p?.dir ?? "")?.version;
+    return base(action, ["designer"], {
+      title: "Polish presenter cue cards?",
+      confirmLabel: "Polish cues",
+      what: `Tightens cue talk-track bullets using ${models.length > 1 ? `up to ${models.length} fallback models` : "1 configured fast model"}`,
+      facts: [
+        ["Storyboard", sbV ? `v${sbV}` : "active storyboard"],
+        ["Model chain", modelLine(models, status)],
+        [
+          "Calls",
+          models.length > 1
+            ? `1 call on the first available model (up to ${models.length} attempts if earlier models fail)`
+            : "1 model call",
+        ],
+        ["Output", "New immutable versioned cue sheet (deterministic beats stay available)"],
+      ],
+      warnings: (status ?? [])
+        .filter((s) => !s.ok)
+        .map((s) => `${s.spec}: ${s.reason} — skipped in favor of the next configured model`),
+    });
+  }
+
   // everything else: a turn gets a hint, the rest nothing
   if (declared.includes("turn"))
     return base(action, ["turn"], { what: `Starts the Director on ${sessionName(rt)}` });

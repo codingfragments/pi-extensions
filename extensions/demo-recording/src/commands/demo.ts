@@ -803,27 +803,75 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
             if (action !== "export") {
               return report(ctx, "usage: /demo presenter export [html|md|both] [vN]", "warning");
             }
-            const fmtArg = (rest[1] ?? "both").toLowerCase();
-            let formats: StorybookFormat[] = ["html", "md"];
-            let verArg = rest[2];
-            if (fmtArg === "html") formats = ["html"];
-            else if (fmtArg === "md" || fmtArg === "markdown") formats = ["md"];
-            else if (fmtArg === "both") formats = ["html", "md"];
-            else if (/^v?\d+$/.test(fmtArg)) {
-              verArg = fmtArg;
-            } else {
-              return report(ctx, `unknown format "${fmtArg}" — use html, md, or both`, "warning");
+            if (rest.length > 3) {
+              return report(
+                ctx,
+                "too many arguments — usage: /demo presenter export [html|md|both] [vN]",
+                "warning",
+              );
             }
-            const sbV = verArg ? Number(verArg.replace(/^v/i, "")) : undefined;
-            const deck = buildPresenterDeck(p.dir, { storyboardVersion: sbV, projectSlug: p.slug });
+            const arg1 = rest[1]?.toLowerCase();
+            const arg2 = rest[2];
+            let formats: StorybookFormat[] = ["html", "md"];
+            let verRaw: string | undefined;
+            if (!arg1) {
+              formats = ["html", "md"];
+            } else if (arg1 === "html") {
+              formats = ["html"];
+              verRaw = arg2;
+            } else if (arg1 === "md" || arg1 === "markdown") {
+              formats = ["md"];
+              verRaw = arg2;
+            } else if (arg1 === "both") {
+              formats = ["html", "md"];
+              verRaw = arg2;
+            } else if (/^v?[1-9]\d*$/i.test(arg1)) {
+              if (arg2 !== undefined) {
+                return report(
+                  ctx,
+                  `unexpected argument "${arg2}" after version "${arg1}" — usage: /demo presenter export [html|md|both] [vN]`,
+                  "warning",
+                );
+              }
+              verRaw = arg1;
+            } else {
+              return report(
+                ctx,
+                `unknown format "${arg1}" — use html, md, or both (or a version like v2)`,
+                "warning",
+              );
+            }
+            let sbV: number | undefined;
+            if (verRaw !== undefined) {
+              const m = /^v?([1-9]\d*)$/i.exec(verRaw);
+              const parsed = m ? Number(m[1]) : Number.NaN;
+              if (!Number.isSafeInteger(parsed) || parsed < 1) {
+                return report(
+                  ctx,
+                  `invalid storyboard version "${verRaw}" — expected positive integer like v1`,
+                  "warning",
+                );
+              }
+              sbV = parsed;
+            }
+            const cfg = rt.getConfig();
+            const aDir = appDir(cfg.root, p.app.slug);
+            const deck = buildPresenterDeck(p.dir, {
+              appDir: aDir,
+              storyboardVersion: sbV,
+              projectSlug: p.slug,
+            });
             let accentColor: string | undefined;
             try {
-              accentColor = resolveBrand(rt.getConfig().root, rt.getConfig().brand).brand.colors
-                .accent;
+              accentColor = resolveBrand(cfg.root, cfg.brand).brand.colors.accent;
             } catch {
               // fallback accent
             }
-            const meta = await exportStorybook(p.dir, deck, { formats, accentColor });
+            const meta = await exportStorybook(p.dir, deck, {
+              formats,
+              appDir: aDir,
+              accentColor,
+            });
             rt.bus.publish(
               "presenter.exported",
               {

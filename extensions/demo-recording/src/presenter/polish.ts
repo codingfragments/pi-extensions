@@ -2,9 +2,9 @@
  * Optional LLM Cue Card Polish (Item 36, R4-7).
  *
  * Refines deterministic storyboard outlines into punchy, spoken teleprompter beats
- * (3–5 short bullets per cue) and persists immutable versioned cue sheets under
- * `<project>/presenter/cues/v<N>.json` so the user can switch back to raw beats
- * or compare versions anytime.
+ * (2–4 short bullets per cue) and persists immutable versioned cue sheets under
+ * `<project>/presenter/cues/v<N>.json` using exclusive file creation (`wx`) with
+ * bounded collision retry so concurrent writers NEVER overwrite an existing version.
  */
 
 import fs from "node:fs";
@@ -16,6 +16,7 @@ import {
 } from "../recorder/improvise.ts";
 import { latestVersion } from "../workdir/versioning.ts";
 import type { PresenterDeck } from "./model.ts";
+import { resolveCanonicalPresenterDir } from "./paths.ts";
 
 export interface PolishedCueSheet {
   schema: 1;
@@ -27,16 +28,20 @@ export interface PolishedCueSheet {
   cues: Record<string, string[]>;
 }
 
-const CUES_DIR = (projectDir: string) => path.join(projectDir, "presenter", "cues");
 const MAX_BEATS_PER_CUE = 5;
 const MAX_BEAT_CHARS = 160;
+const MAX_ALLOC_RETRIES = 50;
+
+function cuesDir(projectDir: string, create: boolean): string | undefined {
+  return resolveCanonicalPresenterDir(projectDir, ["presenter", "cues"], { create });
+}
 
 export function listPolishedCueVersions(
   projectDir: string,
   storyboardVersion?: number,
 ): PolishedCueSheet[] {
-  const dir = CUES_DIR(projectDir);
-  if (!fs.existsSync(dir)) return [];
+  const dir = cuesDir(projectDir, false);
+  if (!dir) return [];
   const out: PolishedCueSheet[] = [];
   for (const name of fs.readdirSync(dir)) {
     const m = /^v(\d+)\.json$/.exec(name);
@@ -54,13 +59,20 @@ export function readPolishedCues(
   version: number,
 ): PolishedCueSheet | undefined {
   if (!Number.isInteger(version) || version < 1) return undefined;
-  const file = path.join(CUES_DIR(projectDir), `v${version}.json`);
+  const dir = cuesDir(projectDir, false);
+  if (!dir) return undefined;
+  const file = path.join(dir, `v${version}.json`);
   if (!fs.existsSync(file)) return undefined;
   try {
-    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<PolishedCueSheet>;
+    const st = fs.lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile()) return undefined;
+    const real = fs.realpathSync(file);
+    if (!real.startsWith(dir + path.sep)) return undefined;
+    const raw = JSON.parse(fs.readFileSync(real, "utf8")) as Partial<PolishedCueSheet>;
     if (
       raw.schema !== 1 ||
       typeof raw.version !== "number" ||
+      raw.version !== version ||
       typeof raw.storyboardVersion !== "number" ||
       typeof raw.model !== "string" ||
       !raw.cues ||
@@ -99,26 +111,51 @@ export function latestPolishedCuesForStoryboard(
   return list[list.length - 1];
 }
 
+/**
+ * Atomically allocate & write the next immutable cue sheet `v<N>.json` via exclusive create (`wx`).
+ * Guarantees `sheet.version === N` and concurrent writers never clobber each other!
+ */
 export function writePolishedCues(
   projectDir: string,
   input: Omit<PolishedCueSheet, "schema" | "version" | "createdAt">,
 ): PolishedCueSheet {
-  const dir = CUES_DIR(projectDir);
-  fs.mkdirSync(dir, { recursive: true });
-  const version = (latestVersion(dir, "v", ".json") ?? 0) + 1;
-  const sheet: PolishedCueSheet = {
-    schema: 1,
-    version,
-    storyboardVersion: input.storyboardVersion,
-    model: input.model,
-    createdAt: new Date().toISOString(),
-    cues: input.cues,
-  };
-  const target = path.join(dir, `v${version}.json`);
-  const tmp = `${target}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(sheet, null, 2)}\n`, "utf8");
-  fs.renameSync(tmp, target);
-  return sheet;
+  const dir = cuesDir(projectDir, true);
+  if (!dir) throw new Error("could not initialize canonical presenter/cues directory");
+  let version = (latestVersion(dir, "v", ".json") ?? 0) + 1;
+  for (let attempt = 0; attempt < MAX_ALLOC_RETRIES; attempt++) {
+    const target = path.join(dir, `v${version}.json`);
+    const sheet: PolishedCueSheet = {
+      schema: 1,
+      version,
+      storyboardVersion: input.storyboardVersion,
+      model: input.model,
+      createdAt: new Date().toISOString(),
+      cues: input.cues,
+    };
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(target, "wx");
+      fs.writeFileSync(fd, `${JSON.stringify(sheet, null, 2)}\n`, "utf8");
+      fs.closeSync(fd);
+      fd = undefined;
+      return sheet;
+    } catch (err) {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+        fs.rmSync(target, { force: true });
+      }
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        version = Math.max(version + 1, (latestVersion(dir, "v", ".json") ?? version) + 1);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error("could not allocate an immutable cue sheet version after concurrent retries");
 }
 
 const SYSTEM_PROMPT = [
@@ -142,7 +179,12 @@ function extractJsonObject(raw: string): Record<string, unknown> {
   return JSON.parse(unfenced.slice(start, end + 1)) as Record<string, unknown>;
 }
 
-/** Run an explicit LLM cue-polish pass over `deck` and store a new versioned cue sheet. */
+function sanitizeErr(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/\s+/g, " ").trim().slice(0, 120) || "unknown error";
+}
+
+/** Run an explicit LLM cue-polish pass over `deck` and store a new immutable versioned cue sheet. */
 export async function polishPresenterDeck(
   projectDir: string,
   deck: PresenterDeck,
@@ -150,6 +192,9 @@ export async function polishPresenterDeck(
   specs: string[] = DEFAULT_IMPROVISE_MODELS,
   signal?: AbortSignal,
 ): Promise<PolishedCueSheet> {
+  // Validate canonical presenter root BEFORE spending any model tokens!
+  resolveCanonicalPresenterDir(projectDir, ["presenter", "cues"], { create: true });
+
   const validCueIds = new Set<string>();
   const payload = {
     title: deck.title,
@@ -179,23 +224,18 @@ export async function polishPresenterDeck(
     throw new Error("deck has no cues to polish");
   }
 
+  let winner: { model: string; cues: Record<string, string[]> } | undefined;
   const errors: string[] = [];
+
   for (const spec of specs) {
     if (signal?.aborted) throw new Error("cue polish cancelled");
-    let provider: string;
-    let id: string;
     try {
-      ({ provider, id } = parseModelSpec(spec));
-    } catch (err) {
-      errors.push(`${spec}: ${(err as Error).message}`);
-      continue;
-    }
-    const model = access.find(provider, id);
-    if (!model) {
-      errors.push(`${spec}: model not available`);
-      continue;
-    }
-    try {
+      const { provider, id } = parseModelSpec(spec);
+      const model = access.find(provider, id);
+      if (!model) {
+        errors.push(`${spec}: unavailable`);
+        continue;
+      }
       const resp = await access.complete(
         model,
         {
@@ -210,8 +250,11 @@ export async function polishPresenterDeck(
         },
         { maxTokens: 2400, signal },
       );
+      if (signal?.aborted || resp.stopReason === "aborted") {
+        throw new Error("cue polish cancelled");
+      }
       if (resp.stopReason === "error") {
-        errors.push(`${spec}: ${resp.errorMessage ?? "model error"}`);
+        errors.push(`${spec}: ${sanitizeErr(resp.errorMessage ?? "model error")}`);
         continue;
       }
       const text = resp.content
@@ -221,7 +264,7 @@ export async function polishPresenterDeck(
       const parsed = extractJsonObject(text);
       const rawCues = parsed.cues;
       if (!rawCues || typeof rawCues !== "object" || Array.isArray(rawCues)) {
-        errors.push(`${spec}: response missing "cues" map`);
+        errors.push(`${spec}: missing cues map`);
         continue;
       }
       const cues: Record<string, string[]> = {};
@@ -241,17 +284,29 @@ export async function polishPresenterDeck(
         if (clean.length) cues[cid] = clean;
       }
       if (!Object.keys(cues).length) {
-        errors.push(`${spec}: returned zero valid cue entries`);
+        errors.push(`${spec}: zero valid cues`);
         continue;
       }
-      return writePolishedCues(projectDir, {
-        storyboardVersion: deck.storyboardVersion,
-        model: spec,
-        cues,
-      });
+      winner = { model: spec, cues };
+      break;
     } catch (err) {
-      errors.push(`${spec}: ${(err as Error).message}`);
+      if (signal?.aborted || (err instanceof Error && err.message === "cue polish cancelled")) {
+        throw new Error("cue polish cancelled");
+      }
+      errors.push(`${spec}: ${sanitizeErr(err)}`);
     }
   }
-  throw new Error(`could not polish cue cards (${errors.join("; ") || "no models configured"})`);
+
+  if (!winner) {
+    throw new Error(`could not polish cue cards (${errors.join("; ") || "no models configured"})`);
+  }
+  if (signal?.aborted) {
+    throw new Error("cue polish cancelled");
+  }
+  // Persistence runs strictly OUTSIDE the model loop — a filesystem error NEVER triggers another paid model call!
+  return writePolishedCues(projectDir, {
+    storyboardVersion: deck.storyboardVersion,
+    model: winner.model,
+    cues: winner.cues,
+  });
 }

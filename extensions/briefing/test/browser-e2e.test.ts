@@ -676,15 +676,34 @@ describe("Browser SPA end-to-end (Playwright)", () => {
           () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 4,
         );
 
-        // 13d. Revisit the FIRST branch's node (canary-gate) -> reload -> submit ->
-        // verify Branch 1's immutable historical root choice ("Fastest safe canary") was NOT corrupted by the fork!
+        // 13d. Revisit branch 1 (canary-gate), test save-only with delayed POST + newer typing surviving autosave & reload!
         await treePage.click(".tree-graph-svg g.tree-node[data-tree-node-id='canary-gate']");
         await treePage.waitForFunction(
           () => document.getElementById("sync-status")?.textContent === "Saved",
         );
+        await treePage.route(/\/tree\/expand$/, async (route) => {
+          await new Promise((r) => setTimeout(r, 200));
+          await route.continue();
+        });
+        await treePage.click(".tree-active-card button:has-text('Save answer only')");
+        await treePage.fill(".tree-answer-textarea", "Typed while save-only POST was in flight");
+        await treePage.waitForFunction(
+          () => document.getElementById("sync-status")?.textContent === "Saved",
+        );
+        await treePage.unroute(/\/tree\/expand$/);
         await treePage.reload({ waitUntil: "networkidle" });
         await treePage.waitForSelector(".tree-graph-svg g.tree-node");
         assert.equal(await treePage.locator(".tree-graph-svg g.tree-node").count(), 4);
+        const survivedSaveOnly = await treePage.evaluate(
+          () =>
+            (document.querySelector(".tree-answer-textarea") as HTMLTextAreaElement | null)
+              ?.value ?? "",
+        );
+        assert.equal(
+          survivedSaveOnly,
+          "Typed while save-only POST was in flight",
+          "Newer text typed during delayed save-only POST must survive autosave and reload",
+        );
 
         // 13e. Advance to Review & Submit -> Decision Tree summary renders and submits cleanly!
         await treePage.click("#btn-next");

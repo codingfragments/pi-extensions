@@ -112,14 +112,20 @@
           const hasNewerLocalEdits =
             typeof dispatchedVersion === "number" && state.localVersion > dispatchedVersion;
           if (hasNewerLocalEdits) {
-            // Preserve edits typed while a non-blocking save-only request was in flight!
+            // Preserve edits typed while a non-blocking save-only request was in flight,
+            // advancing updatedAt past the server's save-only response so the subsequent
+            // autosave PUT wins timestamp merge cleanly.
             const liveEdited =
               editedNodeId && state.draft.decisionTree?.nodes?.[editedNodeId]
                 ? { ...state.draft.decisionTree.nodes[editedNodeId] }
                 : null;
             const merged = mergeDecisionTreesClient(tree, state.draft.decisionTree);
             if (liveEdited && merged?.nodes?.[editedNodeId]) {
+              const serverNodeTs = tree.nodes?.[editedNodeId]?.updatedAt || 0;
+              const bumpedTs = Math.max(Date.now(), liveEdited.updatedAt || 0, serverNodeTs + 1);
+              liveEdited.updatedAt = bumpedTs;
               merged.nodes[editedNodeId] = liveEdited;
+              merged.updatedAt = Math.max(merged.updatedAt || 0, bumpedTs);
             }
             state.draft.decisionTree = merged;
             persistLocalCache();

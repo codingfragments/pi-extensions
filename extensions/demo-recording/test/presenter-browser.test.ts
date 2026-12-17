@@ -61,6 +61,8 @@ const FIXTURE_SPA_HTML = `<!DOCTYPE html>
     <button id="btn-policy-deny" type="button">Custom Secret Action</button>
     <button id="btn-delete" type="button">Delete account</button>
     <button id="btn-opaque" type="button" aria-label="Delete workspace permanently">Action</button>
+    <button id="btn-switch-danger" role="switch" aria-checked="false">Delete billing profile</button>
+    <span id="delayed-slot"></span>
   </nav>
   <label for="subtitle">Planner subtitle</label>
   <input id="subtitle" type="text" value="Old draft" />
@@ -76,6 +78,8 @@ const FIXTURE_SPA_HTML = `<!DOCTYPE html>
     window.__deleted = false;
     window.__policyDenied = false;
     window.__opaqueDeleted = false;
+    window.__switchDeleted = false;
+    window.__delayedDeleted = false;
     document.getElementById("btn-preset").addEventListener("click", () => {
       window.__presetClicks += 1;
       document.getElementById("status").textContent = "preset-" + window.__presetClicks;
@@ -93,6 +97,20 @@ const FIXTURE_SPA_HTML = `<!DOCTYPE html>
     document.getElementById("btn-opaque").addEventListener("click", () => {
       window.__opaqueDeleted = true;
     });
+    document.getElementById("btn-switch-danger").addEventListener("click", () => {
+      window.__switchDeleted = true;
+    });
+    window.__spawnDelayedOpaque = () => {
+      setTimeout(() => {
+        const b = document.createElement("button");
+        b.id = "btn-delayed-opaque";
+        b.type = "button";
+        b.setAttribute("aria-label", "Delete workspace permanently");
+        b.textContent = "Go";
+        b.addEventListener("click", () => { window.__delayedDeleted = true; });
+        document.getElementById("delayed-slot").appendChild(b);
+      }, 350);
+    };
     const sync = () => {
       document.getElementById("export-panel").style.display =
         location.hash === "#export" ? "block" : "none";
@@ -279,12 +297,35 @@ test("Item 36 PR 3 API (CI-always): presenter-drive refuses without browser / in
       headers: auth,
       body: JSON.stringify({ project: proj.slug, mode: "follow" }),
     });
-    const drvRes = await fetch(`${base}/api/presenter-drive`, {
+    // 1. Missing browser check
+    const noBrowserRes = await fetch(`${base}/api/presenter-drive`, {
       method: "POST",
       headers: auth,
       body: JSON.stringify({ project: proj.slug }),
     });
-    assert.equal(drvRes.status, 400);
+    assert.equal(noBrowserRes.status, 400);
+    const noBrowserBody = (await noBrowserRes.json()) as { error?: string };
+    assert.match(noBrowserBody.error ?? "", /launch the presenter browser/i);
+
+    // 2. Simulated open browser in Follow mode -> specifically exercises the Drive-mode refusal guard on CI!
+    const origIsOpen = rt.presenterBrowser.isOpen.bind(rt.presenterBrowser);
+    rt.presenterBrowser.isOpen = () => true;
+    try {
+      const followRes = await fetch(`${base}/api/presenter-drive`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ project: proj.slug }),
+      });
+      assert.equal(followRes.status, 400);
+      const followBody = (await followRes.json()) as { error?: string };
+      assert.match(
+        followBody.error ?? "",
+        /switch to Drive mode/i,
+        "CI-always assertion verifies the exact Follow-mode refusal message",
+      );
+    } finally {
+      rt.presenterBrowser.isOpen = origIsOpen;
+    }
   } finally {
     await rt.shutdown().catch(() => {});
     fs.rmSync(root, { recursive: true, force: true });
@@ -363,6 +404,11 @@ test(
           "    time: 10s",
           "    steps:",
           '      - { do: type, text: "Targetless Replaced", clear: true, mark: tclear }',
+          "  - id: 09-delayed-opaque",
+          '    title: "Delayed Opaque Target Safety"',
+          "    time: 10s",
+          "    steps:",
+          '      - { do: click, target: { css: "#btn-delayed-opaque" }, mark: delayed-opaque }',
         ].join("\n"),
       );
 
@@ -569,6 +615,19 @@ test(
       assert.match(pressRes.driveResult?.blockedReason ?? "", /keyboard activation/i);
       assert.equal(await followPage.evaluate("window.__deleted"), false);
 
+      // P0-1 KEYBOARD ACTIVATION on native `<button role="switch">` (alternate ARIA role!) -> blocked!
+      await followPage.locator("#btn-switch-danger").focus();
+      const pressSwitchRes = (await (
+        await fetch(`${base}/api/presenter-drive`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ project: proj.slug }),
+        })
+      ).json()) as { driveResult?: { status: string; blockedReason?: string } };
+      assert.equal(pressSwitchRes.driveResult?.status, "blocked");
+      assert.match(pressSwitchRes.driveResult?.blockedReason ?? "", /keyboard activation/i);
+      assert.equal(await followPage.evaluate("window.__switchDeleted"), false);
+
       // P1-10 TARGETLESS CLEAR+TYPE: focus `#subtitle`, drive targetless `type` with `clear: true` -> replaces cleanly!
       await followPage.locator("#subtitle").focus();
       const tclearRes = (await (
@@ -580,6 +639,18 @@ test(
       ).json()) as { driveResult?: { status: string } };
       assert.equal(tclearRes.driveResult?.status, "ok");
       assert.equal(await followPage.locator("#subtitle").inputValue(), "Targetless Replaced");
+
+      // P0-1 DELAYED OPAQUE TARGET: appears 350 ms later -> live inspection waits & blocks BEFORE click!
+      await followPage.evaluate("window.__spawnDelayedOpaque()");
+      const delayedRes = (await (
+        await fetch(`${base}/api/presenter-nav`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ project: proj.slug, action: "goto_scene", sceneIndex: 8 }),
+        })
+      ).json()) as { driveResult?: { status: string; blockedReason?: string } };
+      assert.equal(delayedRes.driveResult?.status, "blocked");
+      assert.equal(await followPage.evaluate("window.__delayedDeleted"), false);
 
       // Re-trigger blocked status and assert it survives `GET /api/presenter-state`!
       await fetch(`${base}/api/presenter-nav`, {

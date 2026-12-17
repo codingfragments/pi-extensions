@@ -35,6 +35,8 @@ export interface ElementSafetyMeta {
   inForm?: boolean;
   searchForm?: boolean;
   multiline?: boolean;
+  /** True for native keyboard-activatable elements (`<button>`, `<a>`, `<summary>`, submit/button `<input>`) regardless of explicit ARIA role! */
+  nativeActionable?: boolean;
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -104,6 +106,17 @@ function extractBrowserElementMeta(rawEl: unknown): ElementSafetyMeta {
         : tag === "TEXTAREA" || tag === "INPUT"
           ? "textbox"
           : undefined);
+  const nativeActionable =
+    tag === "BUTTON" ||
+    tag === "A" ||
+    tag === "SUMMARY" ||
+    (tag === "INPUT" &&
+      (inputType === "button" ||
+        inputType === "submit" ||
+        inputType === "reset" ||
+        inputType === "image" ||
+        inputType === "checkbox" ||
+        inputType === "radio"));
   return {
     name: parts.join(" ").replace(/\s+/g, " ").trim().slice(0, 300),
     ...(role ? { role } : {}),
@@ -111,10 +124,19 @@ function extractBrowserElementMeta(rawEl: unknown): ElementSafetyMeta {
     inForm: Boolean(form),
     searchForm,
     multiline,
+    nativeActionable,
   };
 }
 
-async function inspectTarget(page: Page, target: Target): Promise<ElementSafetyMeta> {
+/**
+ * Inspect the live matched DOM element before any physical click/type/improvise.
+ * Fail-closed: returns `{ ok: false }` if the element cannot be inspected so an opaque
+ * delayed target is NEVER dispatched without live label classification!
+ */
+async function inspectTarget(
+  page: Page,
+  target: Target,
+): Promise<{ ok: true; meta: ElementSafetyMeta } | { ok: false; error: string }> {
   const descName =
     "name" in target && target.name
       ? target.name
@@ -126,17 +148,20 @@ async function inspectTarget(page: Page, target: Target): Promise<ElementSafetyM
   const explicitRole = "role" in target ? target.role : undefined;
   try {
     const loc = locate(page, target);
-    const meta = await loc
-      .evaluate(extractBrowserElementMeta, undefined, { timeout: 2000 })
-      .catch(() => null);
-    if (!meta) return { name: descName, ...(explicitRole ? { role: explicitRole } : {}) };
+    const meta = await loc.evaluate(extractBrowserElementMeta, undefined, { timeout: 8000 });
     return {
-      ...meta,
-      role: explicitRole ?? meta.role,
-      name: meta.name ? `${descName} ${meta.name}`.trim() : descName,
+      ok: true,
+      meta: {
+        ...meta,
+        role: explicitRole ?? meta.role,
+        name: meta.name ? `${descName} ${meta.name}`.trim() : descName,
+      },
     };
-  } catch {
-    return { name: descName, ...(explicitRole ? { role: explicitRole } : {}) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `could not inspect target ${describeTarget(target)} before dispatch: ${(err as Error).message}`,
+    };
   }
 }
 
@@ -206,31 +231,46 @@ export async function checkPresenterStepSafety(
   step: Step,
   appBaseUrl: string,
   policy: Policy = EMPTY_POLICY,
-): Promise<{ ok: true; resolvedUrl?: string } | { ok: false; reason: string }> {
+): Promise<
+  { ok: true; resolvedUrl?: string } | { ok: false; kind: "blocked" | "error"; reason: string }
+> {
   if (step.do === "goto") {
     const r = evaluatePresenterNavSafety(step.url, appBaseUrl, policy);
-    return r.ok ? { ok: true, resolvedUrl: r.resolvedUrl } : r;
+    return r.ok
+      ? { ok: true, resolvedUrl: r.resolvedUrl }
+      : { ok: false, kind: "blocked", reason: r.reason };
   }
 
   if (step.do === "click") {
-    const meta = await inspectTarget(page, step.target);
-    const v = classify({ action: "click", ...meta }, policy);
+    const inspected = await inspectTarget(page, step.target);
+    if (!inspected.ok) return { ok: false, kind: "error", reason: inspected.error };
+    const v = classify({ action: "click", ...inspected.meta }, policy);
     return v.level === "blocked"
-      ? { ok: false, reason: `Blocked click on ${describeTarget(step.target)}: ${v.reason}` }
+      ? {
+          ok: false,
+          kind: "blocked",
+          reason: `Blocked click on ${describeTarget(step.target)}: ${v.reason}`,
+        }
       : { ok: true };
   }
 
   if (step.do === "type" || step.do === "improvise") {
-    const meta = step.target ? await inspectTarget(page, step.target) : await inspectFocused(page);
-    // Physical focus click on target must pass click safety!
+    let meta: ElementSafetyMeta;
     if (step.target) {
+      const inspected = await inspectTarget(page, step.target);
+      if (!inspected.ok) return { ok: false, kind: "error", reason: inspected.error };
+      meta = inspected.meta;
+      // Physical focus click on target must pass click safety!
       const clickV = classify({ action: "click", ...meta }, policy);
       if (clickV.level === "blocked") {
         return {
           ok: false,
+          kind: "blocked",
           reason: `Blocked click on ${describeTarget(step.target)}: ${clickV.reason}`,
         };
       }
+    } else {
+      meta = await inspectFocused(page);
     }
     const submit = step.do === "improvise" ? step.submit : undefined;
     const typeV = classify(
@@ -238,7 +278,7 @@ export async function checkPresenterStepSafety(
       policy,
     );
     if (typeV.level === "blocked") {
-      return { ok: false, reason: `Blocked input: ${typeV.reason}` };
+      return { ok: false, kind: "blocked", reason: `Blocked input: ${typeV.reason}` };
     }
     return { ok: true };
   }
@@ -247,14 +287,18 @@ export async function checkPresenterStepSafety(
     const meta = await inspectFocused(page);
     const v = classify({ action: "press", key: step.key, ...meta }, policy);
     if (v.level === "blocked") {
-      return { ok: false, reason: `Blocked key "${step.key}": ${v.reason}` };
+      return { ok: false, kind: "blocked", reason: `Blocked key "${step.key}": ${v.reason}` };
     }
-    // Keyboard activation (Enter / Space) on an actionable control must ALSO pass the click denylist!
+    // Keyboard activation (Enter / Space) on any native or ARIA actionable control must ALSO pass the click denylist!
     const isActivationKey = step.key === "Enter" || step.key === " " || step.key === "Space";
     const isActionable =
+      Boolean(meta.nativeActionable) ||
       meta.role === "button" ||
       meta.role === "link" ||
       meta.role === "menuitem" ||
+      meta.role === "switch" ||
+      meta.role === "checkbox" ||
+      meta.role === "radio" ||
       meta.inputType === "submit" ||
       meta.inputType === "button" ||
       Boolean(meta.inForm && !meta.multiline);
@@ -263,6 +307,7 @@ export async function checkPresenterStepSafety(
       if (clickV.level === "blocked") {
         return {
           ok: false,
+          kind: "blocked",
           reason: `Blocked keyboard activation ("${step.key}" on "${meta.name}"): ${clickV.reason}`,
         };
       }
@@ -300,6 +345,14 @@ export async function driveCueSteps(
     try {
       const safety = await checkPresenterStepSafety(page, step, opts.appBaseUrl, policy);
       if (!safety.ok) {
+        if (safety.kind === "error") {
+          return {
+            status: "error",
+            stepsExecuted,
+            error: safety.reason,
+            ...(lastBox ? { lastBox } : {}),
+          };
+        }
         return {
           status: "blocked",
           stepsExecuted,

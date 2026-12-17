@@ -181,6 +181,7 @@ export function presenterRoutes(rt: Runtime): {
           };
         }
         session.setHotkeysActive(rt.presenterHotkeys.isRunning());
+        session.setBrowserStatus(rt.presenterBrowser.isOpen());
         return {
           ...session.snapshot(),
           hotkeySupport: support,
@@ -235,7 +236,7 @@ export function presenterRoutes(rt: Runtime): {
         const res = await rt.presenter.stop("ui");
         return { ok: true, ...res };
       },
-      "presenter-nav": (body) => {
+      "presenter-nav": async (body) => {
         const p = requireProject(body.project);
         const session = rt.presenter.active();
         if (!session || session.deck.project !== p.slug) {
@@ -261,6 +262,10 @@ export function presenterRoutes(rt: Runtime): {
           body.globalCueIndex !== undefined
             ? parseStrictInt(body.globalCueIndex, "globalCueIndex", { allowZero: true })
             : undefined;
+        if (body.autoDrive !== undefined && typeof body.autoDrive !== "boolean") {
+          throw new Error('"autoDrive" must be a boolean');
+        }
+        const prevGlobalCueIdx = session.snapshot().globalCueIdx;
         const snap = rt.presenter.navigate(action as PresenterNavAction, {
           source,
           ...(sceneIndex !== undefined ? { sceneIndex } : {}),
@@ -270,7 +275,144 @@ export function presenterRoutes(rt: Runtime): {
           ...(body.autoProceed !== undefined ? { autoProceed: body.autoProceed as boolean } : {}),
           ...(typeof body.note === "string" ? { note: body.note } : {}),
         });
-        return { ok: true, state: snap };
+        let driveResult:
+          | Awaited<ReturnType<typeof rt.presenterBrowser.driveCurrentCue>>
+          | undefined;
+        if (rt.presenterBrowser.isOpen()) {
+          const movedForward = snap.globalCueIdx !== prevGlobalCueIdx;
+          const shouldDrive =
+            snap.mode === "drive" &&
+            movedForward &&
+            body.autoDrive !== false &&
+            (action === "next" ||
+              action === "next_scene" ||
+              action === "goto_scene" ||
+              action === "goto_cue");
+          if (shouldDrive && !rt.presenterBrowser.isDriving()) {
+            driveResult = await rt.presenterBrowser.driveCurrentCue();
+            rt.presenter.publishCurrent(
+              driveResult.status === "blocked"
+                ? `presenter drive paused: ${driveResult.blockedReason}`
+                : `presenter drove ${snap.currentCue.id}`,
+            );
+          } else {
+            await rt.presenterBrowser.onManualStep();
+          }
+        }
+        return {
+          ok: true,
+          state: session.snapshot(),
+          ...(driveResult ? { driveResult } : {}),
+        };
+      },
+      "presenter-browser": (body) => {
+        const action = body.action;
+        if (action !== "launch" && action !== "close") {
+          throw new Error('"action" must be "launch" or "close"');
+        }
+        if (body.headless !== undefined && typeof body.headless !== "boolean") {
+          throw new Error('"headless" must be a boolean');
+        }
+        return rt.presenter.withLock(async () => {
+          const p = requireProject(body.project);
+          const session = rt.presenter.active();
+          if (!session || session.deck.project !== p.slug) {
+            throw new Error(
+              "start a live presenter session before launching the presenter browser",
+            );
+          }
+          if (action === "close") {
+            await rt.presenterBrowser.close();
+            session.setBrowserStatus(false);
+            rt.bus.publish(
+              "presenter.browser",
+              { open: false, by: "panel", message: "closed presenter browser window" },
+              p.slug,
+            );
+            rt.presenter.publishCurrent("presenter browser closed");
+            return { ok: true, open: false, state: session.snapshot() };
+          }
+          const cfg = rt.getConfig();
+          let accentColor: string | undefined;
+          try {
+            accentColor = resolveBrand(cfg.root, cfg.brand).brand.colors.accent;
+          } catch {
+            // fallback accent
+          }
+          const launched = await rt.presenterBrowser.launch({
+            root: cfg.root,
+            appSlug: p.app.slug,
+            appBaseUrl: p.app.baseUrl,
+            session,
+            manager: rt.presenter,
+            accentColor,
+            headless: body.headless === true,
+            settleMaxMs: cfg.recording.settleMaxMs,
+            onClosed: () => {
+              if (rt.presenter.active() !== session) return;
+              session.setBrowserStatus(false, "closed");
+              rt.bus.publish(
+                "presenter.browser",
+                { open: false, unexpected: true, message: "presenter browser window closed" },
+                p.slug,
+              );
+              rt.presenter.publishCurrent("presenter browser window closed");
+            },
+          });
+          if (rt.presenter.active() !== session) {
+            await rt.presenterBrowser.close();
+            throw new Error("presenter session changed while launching browser");
+          }
+          rt.bus.publish(
+            "presenter.browser",
+            {
+              open: true,
+              url: launched.url,
+              by: "panel",
+              message: `opened presenter browser at ${launched.url}`,
+            },
+            p.slug,
+          );
+          rt.presenter.publishCurrent("presenter browser connected");
+          return { ok: true, open: true, url: launched.url, state: session.snapshot() };
+        });
+      },
+      "presenter-drive": (body) => {
+        if (body.advance !== undefined && typeof body.advance !== "boolean") {
+          throw new Error('"advance" must be a boolean');
+        }
+        return rt.presenter.withLock(async () => {
+          const p = requireProject(body.project);
+          const session = rt.presenter.active();
+          if (!session || session.deck.project !== p.slug) {
+            throw new Error("no active presenter session for this project");
+          }
+          if (!rt.presenterBrowser.isOpen()) {
+            throw new Error("launch the presenter browser before driving cue steps");
+          }
+          if (body.advance === true) {
+            rt.presenter.navigate("next", { source: "driver" });
+          }
+          const driveResult = await rt.presenterBrowser.driveCurrentCue();
+          const snap = session.snapshot();
+          rt.bus.publish(
+            "presenter.drive",
+            {
+              cueId: snap.currentCue.id,
+              status: driveResult.status,
+              stepsExecuted: driveResult.stepsExecuted,
+              message:
+                driveResult.status === "blocked"
+                  ? `presenter drive blocked: ${driveResult.blockedReason}`
+                  : driveResult.status === "error"
+                    ? `presenter drive error: ${driveResult.error}`
+                    : `presenter drove ${driveResult.stepsExecuted} step(s) for ${snap.currentCue.id}`,
+            },
+            p.slug,
+          );
+          rt.presenter.publishCurrent(`presenter drove ${snap.currentCue.id}`);
+          return { ok: true, driveResult, state: snap };
+        });
       },
       "presenter-hotkeys": async (body) => {
         if (typeof body.enabled !== "boolean") {

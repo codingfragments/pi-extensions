@@ -333,6 +333,20 @@ your tweaks (built-in brands are read-only), **Set as default** and **Default fo
 - **Text zoom** to 200 % does not scroll the page sideways; reduced-motion settings are honoured; every control is at least 24 px and
   shows a focus ring (checked by an automatic audit in both themes at 900 and 1400 px).
 
+## Manual storybook & live presenter companion (`#/presenter`, Item 36)
+
+When you like your storyboard and narrative but want to record yourself live (your own voice, pacing, and on-the-fly wording), click **Storybook…** in the **Storyboard** or **Render** tab (or run `/demo presenter export` in Pi):
+
+- **Offline manual storybook exports:** generates a single-file printable **HTML storybook** (`storybook.html` with base64 screenshots, full print-visible typed inputs, copy buttons, and collapsible full VO script) and a **Markdown + assets zip** (`storybook-md.zip`) for Notion, Obsidian, or Git — scanning typed values for accidental emails/tokens/IDs before sharing.
+- **Optional LLM cue-card polish:** click **Polish cue cards (LLM)** (behind the shared cost confirmation dialog) to tighten verbose outlines into punchy 2–4 word spoken teleprompter bullets stored as immutable cue sheets (`presenter/cues/vN.json`).
+- **Live Presenter Companion (`#/presenter?popout=1`):** pop out a chrome-free **~15%-height Wide Strip** (`1400×175`) beside your full-screen recording scene, or a **Vertical Sidebar** (`440×820`) with reference screenshots, pacing timers, live cut/retake markers, and chronological `timeline.json` + non-overlapping `chapters.vtt` + `session-notes.md` under `<project>/presenter/runs/run-NNNN/`.
+- **Global hotkeys without focus stealing:** toggle **Global hotkeys** on macOS to run a tiny compiled Carbon `RegisterEventHotKey` helper (`Ctrl+Opt+←/→/Space/M`, **zero** Accessibility or Input Monitoring permissions), or trigger `POST /api/presenter-nav` from Raycast, macOS Shortcuts, or Stream Deck.
+- **Managed Playwright presenter browser (Follow + Drive/Assist + Toggleable Overlays):**
+  - Click **Launch app & follow/drive** to open a headed Chromium window reusing your saved `/demo login` session.
+  - **Follow mode:** read-only observer auto-advances cues on URL/SPA route changes and edge-triggered ARIA milestones (for single-URL SPAs) with a 1.5 s cooldown, Pause toggle, and 5 s **Undo** chip.
+  - **Drive / Assist mode:** pressing **Next** (or **▶ Run cue**) executes the cue's storyboard steps smoothly behind the safety classifier and pauses on the settled screen so you speak/argue over it live.
+  - **Live overlays (`OFF` by default):** toggle **Overlays: ON/OFF** independently anytime — record a 100% clean browser with zero injected DOM while `timeline.json` still captures exact cue, mark, and target-box timestamps for post-production.
+
 ## Embedded contextual feedback (`#/feedback`)
 
 Click the **✎** icon in the header (showing the count of `new + approved` items) or press **`Cmd/Ctrl+Shift+F`** on any screen to capture

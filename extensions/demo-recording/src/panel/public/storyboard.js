@@ -15,6 +15,7 @@ import {
   STATE_WORD,
 } from "./inspector.js";
 import { formatRoute } from "./route.js";
+import { StorybookExportModal } from "./storybook-modal.js";
 import { StageSummary, VersionActions, runVersionAction, useHistory } from "./version-ui.js";
 import { SplitWorkspace } from "./workspace-nav.js";
 
@@ -241,6 +242,7 @@ export function Review({ events }) {
   const [flash, setFlash] = useState(null);
   const [riskFirst, setRiskFirst] = useState(false);
   const [approveOpen, setApproveOpen] = useState(false);
+  const [storybookOpen, setStorybookOpen] = useState(false);
   useEffect(() => setOverall(data?.review?.note ?? ""), [data?.version, data?.review?.note]);
 
   if (error) return html`<section class="card error">${error}</section>`;
@@ -301,6 +303,8 @@ export function Review({ events }) {
       <div class="row">
         <${VersionActions} stage="storyboard" row=${row} events=${events} onDone=${reload} />
         ${data.bugfix ? html`<span class="ds-badge" data-tone="warn" data-bugfix-badge><span class="ds-badge-ico" aria-hidden="true">⚒</span>Recording bugfix (from v${data.bugfix.fromVersion})</span>` : null}
+        <span class="grow"></span>
+        <button class="ds-btn ds-btn--ghost" type="button" data-act="open-storybook" aria-haspopup="dialog" onClick=${() => setStorybookOpen(true)}>Storybook…</button>
       </div>
       ${
         data.bugfix
@@ -380,6 +384,11 @@ export function Review({ events }) {
             setTimeout(() => setFlash(null), 5000);
             reload();
           }} />`
+        : null
+    }
+    ${
+      storybookOpen
+        ? html`<${StorybookExportModal} storyboardVersion=${data.version} onClose=${() => setStorybookOpen(false)} />`
         : null
     }
     ${

@@ -43,6 +43,7 @@ import { grantRoutes } from "./panel/grant-routes.ts";
 import { graphRoutes } from "./panel/graph-routes.ts";
 import { jobRoutes } from "./panel/job-routes.ts";
 import { loginRoutes } from "./panel/login-routes.ts";
+import { presenterRoutes } from "./panel/presenter-routes.ts";
 import { projectManageRoutes } from "./panel/project-manage-routes.ts";
 import { projectRoutes } from "./panel/project-routes.ts";
 import { questionRoutes } from "./panel/question-routes.ts";
@@ -53,12 +54,14 @@ import {
   type PanelHandle,
   type PostRoute,
   interactivePreviewCap,
+  presenterExportCap,
   startPanel,
 } from "./panel/server.ts";
 import { stageRoutes } from "./panel/stage-routes.ts";
 import { versionRoutes } from "./panel/version-routes.ts";
 import { voiceListRoutes } from "./panel/voice-list-routes.ts";
 import { voiceRoutes } from "./panel/voice-routes.ts";
+import { resolvePresenterExportDir } from "./presenter/store.ts";
 import { appendProfile, profileEntryFromEvent } from "./profile/store.ts";
 import { ACTIVE_ENTRY } from "./projects/manage.ts";
 import { linkFixDraft } from "./qa/apply.ts";
@@ -247,6 +250,11 @@ export class Runtime {
   /** Scoped 128-bit capability token for `/interactive/<cap>/<slug>/...` previews (never the panel bearer token). */
   interactiveCap(slug: string): string {
     return interactivePreviewCap(this.panel?.token ?? this.panelToken, slug);
+  }
+
+  /** Scoped 128-bit capability token for `/presenter-export/<cap>/<slug>/...` previews & downloads. */
+  presenterCap(slug: string): string {
+    return presenterExportCap(this.panel?.token ?? this.panelToken, slug);
   }
   private activeSlug: string | undefined;
   private readonly resolve: (projectConfigFile?: string) => DemoRecConfig;
@@ -677,6 +685,7 @@ export class Runtime {
       designer: (o) => !!startDesigner(this, { ...o, trigger: "panel" }).job,
     });
     const renders = renderRoutes(this);
+    const presenter = presenterRoutes(this);
     const autopilot = autopilotRoutes(this);
     const voice = voiceRoutes(this);
     // DEMO_REC_NO_VOICE_LIST keeps tests, screenshots and audits from ever listing a real account's voices
@@ -738,6 +747,7 @@ export class Runtime {
         ...config.get,
         ...annotations.get,
         ...renders.get,
+        ...presenter.get,
         ...autopilot.get,
         ...voiceList.get,
       },
@@ -749,6 +759,7 @@ export class Runtime {
         ...config.post,
         ...annotations.post,
         ...renders.post,
+        ...presenter.post,
         ...autopilot.post,
         ...voice.post,
         ...versions.post,
@@ -802,6 +813,13 @@ export class Runtime {
             fullName: path.basename(v.files.full),
             slug: p.slug,
           };
+        },
+        presenterExport: (slug, exportId) => {
+          const p = this.activeProject();
+          if (!p || p.slug !== slug) return undefined;
+          const dir = resolvePresenterExportDir(p.dir, exportId);
+          if (!dir) return undefined;
+          return { dir, slug: p.slug };
         },
       }).then((handle) => {
         this.panel = handle;

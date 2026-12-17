@@ -59,6 +59,8 @@ export const ROUTE_COST: Record<string, CostClass[]> = {
   "login-forget": ["none"],
   "login-rule": ["none"],
   "onboard-start": ["turn"],
+  "presenter-export": ["local"],
+  "presenter-polish": ["designer"],
   "project-switch": ["none"],
   "project-archive": ["none"],
   "project-delete": ["none"],

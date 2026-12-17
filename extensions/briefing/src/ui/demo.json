@@ -1,0 +1,77 @@
+{
+  "title": "Non-Blocking Briefing Architecture",
+  "goal": "Demonstrate paced browser reading, rich diagrams & charts, inline passage commenting, and structured decision capture.",
+  "tray": {
+    "runningSummary": "Pi stays interactive while you read. Submitting this briefing pushes structured feedback back into Pi automatically via SSE.",
+    "keyContext": [
+      "Local hub daemon runs on 127.0.0.1:7789 and survives Pi reloads.",
+      "Inline comments anchor to passage offsets and survive refreshes.",
+      "Unanswered questions return as unresolved — never treated as approval."
+    ],
+    "openQuestions": [
+      "Which default rendering density feels best for daily reviews?"
+    ]
+  },
+  "chunks": [
+    {
+      "title": "Why Non-Blocking Push Wakeup Beats Blocking Tools",
+      "purpose": "Establish how Pi stays responsive while a briefing is open.",
+      "mainPoint": "Returning the URL immediately frees Pi's turn loop; an SSE subscription from the local hub wakes Pi automatically the moment you click Submit.",
+      "keyPoints": [
+        "No frozen spinner: keep chatting, ask quick side questions, or open multiple briefings at once.",
+        "Drafts auto-save to the local hub so refreshes and Pi restarts never lose your annotations.",
+        "External MCP harnesses (Claude Code, Codex, Cowork) talk to the exact same hub over stdio or Streamable HTTP."
+      ],
+      "details": "```mermaid\nsequenceDiagram\n  participant Pi\n  participant Hub as Local Hub Daemon\n  participant Browser\n  Pi->>Hub: POST /agent/briefings\n  Hub-->>Pi: { briefingId, url } (returns immediately)\n  Hub->>Browser: Open paced briefing SPA\n  Note over Pi: Pi stays idle & interactive\n  Browser->>Hub: POST /api/briefings/:id/complete\n  Hub-->>Pi: SSE event: completed\n  Pi->>Pi: sendMessage(triggerTurn: true)\n```",
+      "remember": [
+        "Try selecting any sentence on this page to attach an inline comment."
+      ],
+      "questions": [
+        {
+          "question": "How do you expect to use Pi while a briefing is open?",
+          "context": "This helps calibrate default TUI hints and status visibility.",
+          "options": [
+            {
+              "label": "Read in browser, chat in Pi if questions arise",
+              "description": "Use the browser for deep reading while keeping Pi free for quick lookups or side tasks.",
+              "recommended": true,
+              "tradeoffs": [
+                "Needs a clear TUI reminder of open briefings",
+                "Feedback queues cleanly as a followUp if Pi is mid-turn"
+              ]
+            },
+            {
+              "label": "Open multiple briefings in parallel",
+              "description": "Compare two design proposals side by side before submitting either.",
+              "tradeoffs": [
+                "Dashboard at / becomes your inbox",
+                "Each submission wakes only its owning Pi session"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Rich Content & Inline Feedback",
+      "purpose": "Verify tables, syntax-highlighted code, and Vega-Lite charts render cleanly offline.",
+      "mainPoint": "Tables, fenced code, Mermaid diagrams, and Vega-Lite charts render directly from local hub assets with zero external CDN calls.",
+      "keyPoints": [
+        "GFM tables compare trade-offs cleanly without wall-of-text prose.",
+        "Vega-Lite charts use the CSP-safe AST evaluator (`ast: true`).",
+        "Check [Section 1](#section-1) anytime via in-text section links or the Outline sidebar."
+      ],
+      "details": "| Harness | Transport | Wait mechanism |\n|---|---|---|\n| Pi | Native extension + SSE | Instant return + push wakeup |\n| Claude Code | stdio / HTTP MCP | `await_briefing` + 10s progress heartbeats |\n| Codex | stdio / HTTP MCP | `await_briefing` + MCP elicitation hold |\n| Cowork / Short-timeout | HTTP / stdio MCP | Bounded wait + `get_briefing_result` |\n\n```vega-lite\n{\n  \"$schema\": \"https://vega.github.io/schema/vega-lite/v5.json\",\n  \"description\": \"Illustrative latency saved per reading session\",\n  \"width\": \"container\",\n  \"height\": 180,\n  \"data\": {\n    \"values\": [\n      {\"stage\": \"Open URL\", \"ms\": 35},\n      {\"stage\": \"Draft Save\", \"ms\": 18},\n      {\"stage\": \"SSE Wakeup\", \"ms\": 12}\n    ]\n  },\n  \"mark\": {\"type\": \"bar\", \"cornerRadiusEnd\": 4},\n  \"encoding\": {\n    \"x\": {\"field\": \"stage\", \"type\": \"nominal\", \"title\": null},\n    \"y\": {\"field\": \"ms\", \"type\": \"quantitative\", \"title\": \"Milliseconds\"},\n    \"color\": {\"value\": \"#4f46e5\"}\n  }\n}\n```\n\n```typescript\n// Pi wakes cleanly when the browser submits:\npi.sendMessage(\n  { customType: \"briefing-feedback\", content: formatted, display: true },\n  { triggerTurn: true, deliverAs: \"followUp\" },\n);\n```",
+      "remember": [
+        "Press `n` to open Notes, `c` after selecting text to comment, and Arrow keys to navigate."
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "question": "Any adjustments you'd like to see in the reading layout or keyboard shortcuts?",
+      "context": "Leave blank to test how unresolved questions return cleanly to the agent."
+    }
+  ],
+  "completionPrompt": "Review your answers, inline comments, and notes before submitting."
+}

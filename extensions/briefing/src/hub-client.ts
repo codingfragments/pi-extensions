@@ -1,0 +1,344 @@
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { AttachmentPayload } from "./attachments.ts";
+import type { BriefingConfig } from "./config.ts";
+import { HUB_PROTOCOL_VERSION, type HubMetadata } from "./hub.ts";
+import type { BriefingOutcome, BriefingStatus, BriefingSummary } from "./schema.ts";
+import type { BriefingEvent } from "./store.ts";
+
+const SRC_DIR = dirname(fileURLToPath(import.meta.url));
+const CLI_PATH = join(SRC_DIR, "cli.ts");
+
+type HealthResponse = {
+  ok: boolean;
+  instanceId: string;
+  version: string;
+  origin: string;
+  activeCount: number;
+  pid: number;
+};
+
+export function openInSystemBrowser(url: string): boolean {
+  try {
+    let cmd: string;
+    let args: string[];
+    if (process.platform === "darwin") {
+      cmd = "open";
+      args = [url];
+    } else if (process.platform === "win32") {
+      cmd = "cmd";
+      args = ["/c", "start", "", url];
+    } else {
+      cmd = "xdg-open";
+      args = [url];
+    }
+    const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readHubMeta(stateDir: string): HubMetadata | undefined {
+  const metaPath = join(stateDir, ".hub.json");
+  if (!existsSync(metaPath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as HubMetadata;
+    if (parsed && typeof parsed.origin === "string" && typeof parsed.instanceId === "string") {
+      return parsed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+async function probeHealth(origin: string, timeoutMs = 1500): Promise<HealthResponse | undefined> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${origin}/healthz`, { signal: controller.signal });
+    if (!res.ok) return undefined;
+    const data = (await res.json()) as HealthResponse;
+    return data && data.ok ? data : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export class HubClient {
+  private readonly config: BriefingConfig;
+  private origin?: string;
+
+  constructor(config: BriefingConfig) {
+    this.config = config;
+    if (config.hubUrl) {
+      this.origin = config.hubUrl;
+    }
+  }
+
+  /**
+   * Ensure a live hub is reachable (discover existing, upgrade if older, or spawn on-demand daemon).
+   */
+  async ensureHub(): Promise<string> {
+    if (this.config.hubUrl) {
+      this.origin = this.config.hubUrl;
+      return this.origin;
+    }
+
+    const existing = readHubMeta(this.config.stateDir);
+    if (existing) {
+      const health = await probeHealth(existing.origin);
+      if (health && health.instanceId === existing.instanceId) {
+        if (health.version === HUB_PROTOCOL_VERSION) {
+          this.origin = existing.origin;
+          return existing.origin;
+        }
+        // Older hub version: ask it to shut down cleanly and replace it.
+        await fetch(`${existing.origin}/control/shutdown`, {
+          method: "POST",
+          headers: { "X-Briefing-Secret": existing.controlSecret },
+        }).catch(() => {});
+        const deadline = Date.now() + 4_000;
+        while (Date.now() < deadline) {
+          if (!(await probeHealth(existing.origin, 500))) break;
+          await sleep(100);
+        }
+      }
+    }
+
+    // Spawn on-demand detached daemon
+    const args = [
+      CLI_PATH,
+      "serve",
+      "--on-demand",
+      "--state-dir",
+      this.config.stateDir,
+      "--bind",
+      this.config.bind,
+      "--port",
+      String(this.config.port),
+      "--idle-exit-ms",
+      String(this.config.idleExitMs),
+    ];
+    if (this.config.publicOrigin) {
+      args.push("--public-origin", this.config.publicOrigin);
+    }
+    if (this.config.proactive) {
+      args.push("--proactive");
+    }
+
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: "ignore",
+      env: process.env,
+    });
+    child.unref();
+
+    const startDeadline = Date.now() + 8_000;
+    while (Date.now() < startDeadline) {
+      const meta = readHubMeta(this.config.stateDir);
+      if (meta) {
+        const health = await probeHealth(meta.origin, 800);
+        if (health && health.instanceId === meta.instanceId) {
+          this.origin = meta.origin;
+          return meta.origin;
+        }
+      }
+      await sleep(80);
+    }
+
+    throw new Error(`Timed out waiting for briefing hub daemon to start on ${this.config.bind}:${this.config.port}`);
+  }
+
+  async create(
+    spec: unknown,
+    meta: { sessionId?: string; harness?: string; attachments?: AttachmentPayload[]; openBrowser?: boolean } = {},
+  ): Promise<{ briefingId: string; url: string; status: "active"; openedBrowser: boolean }> {
+    const origin = await this.ensureHub();
+    const res = await fetch(`${origin}/agent/briefings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        spec,
+        sessionId: meta.sessionId,
+        harness: meta.harness,
+        attachments: meta.attachments,
+      }),
+    });
+    const data = (await res.json()) as { briefingId?: string; url?: string; error?: string };
+    if (!res.ok || !data.briefingId || !data.url) {
+      throw new Error(data.error ?? `Hub create failed (${res.status})`);
+    }
+    const shouldOpen = meta.openBrowser ?? this.config.openBrowser;
+    const openedBrowser = shouldOpen ? openInSystemBrowser(data.url) : false;
+    return {
+      briefingId: data.briefingId,
+      url: data.url,
+      status: "active",
+      openedBrowser,
+    };
+  }
+
+  async list(filter: { sessionId?: string; status?: BriefingStatus } = {}): Promise<BriefingSummary[]> {
+    const origin = await this.ensureHub();
+    const params = new URLSearchParams();
+    if (filter.sessionId) params.set("sessionId", filter.sessionId);
+    if (filter.status) params.set("status", filter.status);
+    const qs = params.toString();
+    const res = await fetch(`${origin}/agent/briefings${qs ? `?${qs}` : ""}`);
+    const data = (await res.json()) as { briefings?: BriefingSummary[]; error?: string };
+    if (!res.ok || !Array.isArray(data.briefings)) {
+      throw new Error(data.error ?? `Hub list failed (${res.status})`);
+    }
+    return data.briefings;
+  }
+
+  async getOutcome(id: string): Promise<BriefingOutcome & { summary?: BriefingSummary }> {
+    const origin = await this.ensureHub();
+    const res = await fetch(`${origin}/agent/briefings/${encodeURIComponent(id)}`);
+    const data = (await res.json()) as (BriefingOutcome & { summary?: BriefingSummary; error?: string });
+    if (!res.ok) {
+      throw new Error(data.error ?? `Hub getOutcome failed (${res.status})`);
+    }
+    return data;
+  }
+
+  async cancel(id: string): Promise<BriefingOutcome> {
+    const origin = await this.ensureHub();
+    const res = await fetch(`${origin}/agent/briefings/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+    });
+    const data = (await res.json()) as BriefingOutcome & { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error ?? `Hub cancel failed (${res.status})`);
+    }
+    return data;
+  }
+
+  async wait(id: string, timeoutMs: number, signal?: AbortSignal): Promise<BriefingOutcome> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      if (signal?.aborted) {
+        return { briefingId: id, status: "pending" };
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return { briefingId: id, status: "pending" };
+      }
+      const sliceSecs = Math.max(1, Math.min(55, Math.ceil(remainingMs / 1000)));
+      const origin = await this.ensureHub();
+      try {
+        const res = await fetch(
+          `${origin}/agent/briefings/${encodeURIComponent(id)}/wait?timeout_secs=${sliceSecs}`,
+          { signal },
+        );
+        if (res.status === 502 || res.status === 503 || res.status === 504) {
+          await sleep(500);
+          continue;
+        }
+        const data = (await res.json()) as BriefingOutcome & { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error ?? `Hub wait failed (${res.status})`);
+        }
+        if (data.status !== "pending") return data;
+      } catch (err) {
+        if (signal?.aborted) return { briefingId: id, status: "pending" };
+        // Hub might have restarted/upgraded: pause briefly and retry until deadline.
+        if (Date.now() >= deadline) return { briefingId: id, status: "pending" };
+        if (err instanceof Error && err.message.startsWith("Hub wait failed (404)")) {
+          throw err;
+        }
+        await sleep(500);
+      }
+    }
+  }
+
+  /**
+   * Opens a resilient SSE subscription to `/agent/events` filtered by `sessionId`.
+   * Automatically reconnects on transient drops until the returned disposer is called.
+   */
+  subscribeEvents(
+    sessionId: string | undefined,
+    onEvent: (event: BriefingEvent & { url?: string }) => void,
+    options: { onError?: (err: unknown) => void } = {},
+  ): () => void {
+    let stopped = false;
+    let activeAbort: AbortController | undefined;
+
+    const loop = async () => {
+      let backoffMs = 300;
+      while (!stopped) {
+        activeAbort = new AbortController();
+        try {
+          const origin = await this.ensureHub();
+          const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
+          const res = await fetch(`${origin}/agent/events${qs}`, {
+            headers: { Accept: "text/event-stream" },
+            signal: activeAbort.signal,
+          });
+          if (!res.ok || !res.body) {
+            throw new Error(`SSE connect failed (${res.status})`);
+          }
+          backoffMs = 300;
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          let currentEvent = "message";
+          let dataLines: string[] = [];
+
+          while (!stopped) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? "";
+            for (const line of lines) {
+              if (line === "") {
+                if (dataLines.length > 0 && currentEvent !== "ready") {
+                  try {
+                    const parsed = JSON.parse(dataLines.join("\n")) as BriefingEvent & { url?: string };
+                    onEvent(parsed);
+                  } catch {
+                    // Ignore malformed event.
+                  }
+                }
+                currentEvent = "message";
+                dataLines = [];
+                continue;
+              }
+              if (line.startsWith(":")) continue;
+              if (line.startsWith("event:")) {
+                currentEvent = line.slice(6).trim();
+              } else if (line.startsWith("data:")) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+          }
+        } catch (err) {
+          if (stopped) return;
+          options.onError?.(err);
+        }
+        if (stopped) return;
+        await sleep(backoffMs);
+        backoffMs = Math.min(5_000, backoffMs * 2);
+      }
+    };
+
+    void loop();
+
+    return () => {
+      stopped = true;
+      activeAbort?.abort();
+    };
+  }
+}

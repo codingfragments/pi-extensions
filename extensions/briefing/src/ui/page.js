@@ -123,23 +123,26 @@
             typeof meta?.dispatchedNodeVersion === "number" &&
             currentNodeVer > meta.dispatchedNodeVersion;
 
-          if (nodeEditedDuringSave) {
-            // Preserve edits typed on THIS node while its non-blocking save-only POST was in flight,
-            // advancing updatedAt past the server's save-only response so autosave PUT wins cleanly.
-            const liveEdited = state.draft.decisionTree?.nodes?.[editedNodeId]
-              ? { ...state.draft.decisionTree.nodes[editedNodeId] }
-              : null;
+          if (!isConflict && isSaveOnly) {
+            // Merge server response with local tree so edits made to OTHER nodes while a
+            // non-blocking save-only POST was in flight are preserved by ordinary timestamps;
+            // only bump updatedAt for the dispatched node itself if it was directly edited.
             const merged = mergeDecisionTreesClient(tree, state.draft.decisionTree);
-            if (liveEdited && merged?.nodes?.[editedNodeId]) {
-              const serverNodeTs = tree.nodes?.[editedNodeId]?.updatedAt || 0;
-              const bumpedTs = Math.max(Date.now(), liveEdited.updatedAt || 0, serverNodeTs + 1);
-              liveEdited.updatedAt = bumpedTs;
-              merged.nodes[editedNodeId] = liveEdited;
-              merged.updatedAt = Math.max(merged.updatedAt || 0, bumpedTs);
+            if (nodeEditedDuringSave) {
+              const liveEdited = state.draft.decisionTree?.nodes?.[editedNodeId]
+                ? { ...state.draft.decisionTree.nodes[editedNodeId] }
+                : null;
+              if (liveEdited && merged?.nodes?.[editedNodeId]) {
+                const serverNodeTs = tree.nodes?.[editedNodeId]?.updatedAt || 0;
+                const bumpedTs = Math.max(Date.now(), liveEdited.updatedAt || 0, serverNodeTs + 1);
+                liveEdited.updatedAt = bumpedTs;
+                merged.nodes[editedNodeId] = liveEdited;
+                merged.updatedAt = Math.max(merged.updatedAt || 0, bumpedTs);
+              }
             }
             state.draft.decisionTree = merged;
             persistLocalCache();
-            setSyncText("Saving...");
+            setSyncText(state.localVersion > state.syncedVersion ? "Saving..." : "Saved");
           } else {
             state.draft.decisionTree = tree;
             persistLocalCache();

@@ -14,6 +14,7 @@ type PlaywrightLocator = {
   count(): Promise<number>;
   textContent(): Promise<string | null>;
   isVisible(): Promise<boolean>;
+  evaluate<T = unknown>(fn: (el: never) => T): Promise<T>;
 };
 
 type PlaywrightPage = {
@@ -24,6 +25,7 @@ type PlaywrightPage = {
   waitForFunction(fn: () => unknown, opts?: Record<string, unknown>): Promise<unknown>;
   click(selector: string): Promise<void>;
   fill(selector: string, value: string): Promise<void>;
+  textContent(selector: string): Promise<string | null>;
   evaluate<T = unknown>(fn: () => T): Promise<T>;
   locator(selector: string): PlaywrightLocator;
 };

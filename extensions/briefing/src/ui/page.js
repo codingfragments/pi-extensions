@@ -7,6 +7,7 @@
     step: 0, // 0..chunks.length-1 are chunks, chunks.length is review
     draft: { revision: 0, step: 0, answers: {}, annotations: [], notes: [], markups: {} },
     serverTreeUpdatedAt: null,
+    nodeEditVersions: new Map(),
     localVersion: 0,
     syncedVersion: 0,
     renderGen: 0,
@@ -67,6 +68,7 @@
         renderMarkdownHtml: (md) => renderMarkdownHtml(md),
         getLiveNode: (nodeId) => state.draft.decisionTree?.nodes?.[nodeId] || null,
         getLocalVersion: () => state.localVersion,
+        getNodeEditVersion: (nodeId) => state.nodeEditVersions.get(nodeId) || 0,
         prepareForTreeExpand: async () => {
           if (state.saveTimer) {
             clearTimeout(state.saveTimer);
@@ -100,25 +102,33 @@
           node.decisionSummary = undefined;
           node.updatedAt = Date.now();
           state.draft.decisionTree.updatedAt = node.updatedAt;
+          state.nodeEditVersions.set(nodeId, (state.nodeEditVersions.get(nodeId) || 0) + 1);
           scheduleDraftSave();
         },
-        onTreeUpdated: (tree, updatedDraft, dispatchedVersion, editedNodeId) => {
+        onTreeUpdated: (tree, updatedDraft, meta) => {
           if (typeof tree?.updatedAt === "number") {
             state.serverTreeUpdatedAt = tree.updatedAt;
           }
           if (updatedDraft && typeof updatedDraft.revision === "number") {
             state.draft.revision = Math.max(state.draft.revision || 0, updatedDraft.revision);
           }
-          const hasNewerLocalEdits =
-            typeof dispatchedVersion === "number" && state.localVersion > dispatchedVersion;
-          if (hasNewerLocalEdits) {
-            // Preserve edits typed while a non-blocking save-only request was in flight,
-            // advancing updatedAt past the server's save-only response so the subsequent
-            // autosave PUT wins timestamp merge cleanly.
-            const liveEdited =
-              editedNodeId && state.draft.decisionTree?.nodes?.[editedNodeId]
-                ? { ...state.draft.decisionTree.nodes[editedNodeId] }
-                : null;
+          const editedNodeId = meta?.editedNodeId;
+          const isConflict = Boolean(meta?.isConflict);
+          const isSaveOnly = meta?.mode === "save";
+          const currentNodeVer = editedNodeId ? state.nodeEditVersions.get(editedNodeId) || 0 : 0;
+          const nodeEditedDuringSave =
+            !isConflict &&
+            isSaveOnly &&
+            Boolean(editedNodeId) &&
+            typeof meta?.dispatchedNodeVersion === "number" &&
+            currentNodeVer > meta.dispatchedNodeVersion;
+
+          if (nodeEditedDuringSave) {
+            // Preserve edits typed on THIS node while its non-blocking save-only POST was in flight,
+            // advancing updatedAt past the server's save-only response so autosave PUT wins cleanly.
+            const liveEdited = state.draft.decisionTree?.nodes?.[editedNodeId]
+              ? { ...state.draft.decisionTree.nodes[editedNodeId] }
+              : null;
             const merged = mergeDecisionTreesClient(tree, state.draft.decisionTree);
             if (liveEdited && merged?.nodes?.[editedNodeId]) {
               const serverNodeTs = tree.nodes?.[editedNodeId]?.updatedAt || 0;

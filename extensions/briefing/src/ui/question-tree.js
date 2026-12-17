@@ -307,14 +307,14 @@
       activeAbort = controller;
 
       try {
-        const initialVersion = deps.getLocalVersion();
+        const initialNodeVersion = deps.getNodeEditVersion(nodeId);
         // Flush any pending/in-flight autosave BEFORE capturing expectedTreeUpdatedAt and dispatching
         // so this tab's own debounced PUT can never collide with its own in-flight LLM expansion.
         const expectedTreeUpdatedAt = await deps.prepareForTreeExpand();
         if (inFlightToken !== myToken || controller.signal.aborted) return;
-        const dispatchedVersion = deps.getLocalVersion();
-        // If the user kept typing during a non-blocking save-only preparatory PUT, skip the obsolete POST.
-        if (mode === "save" && dispatchedVersion !== initialVersion) return;
+        const dispatchedNodeVersion = deps.getNodeEditVersion(nodeId);
+        // If the user kept typing on this node during a non-blocking save-only preparatory PUT, skip obsolete POST.
+        if (mode === "save" && dispatchedNodeVersion !== initialNodeVersion) return;
 
         const res = await fetch(
           `/api/briefings/${encodeURIComponent(deps.briefingId)}/tree/expand`,
@@ -337,7 +337,12 @@
         if (res.status === 409 && data?.code === "tree_conflict" && data.tree) {
           pendingNotice =
             "Another tab updated this decision tree — refreshed to latest graph. Review and click again.";
-          deps.onTreeUpdated(data.tree, data.draft, dispatchedVersion, nodeId);
+          deps.onTreeUpdated(data.tree, data.draft, {
+            editedNodeId: nodeId,
+            dispatchedNodeVersion,
+            mode,
+            isConflict: true,
+          });
           return;
         }
         if (!res.ok) {
@@ -347,7 +352,12 @@
           pendingNotice = data.notice;
         }
         if (data.tree) {
-          deps.onTreeUpdated(data.tree, data.draft, dispatchedVersion, nodeId);
+          deps.onTreeUpdated(data.tree, data.draft, {
+            editedNodeId: nodeId,
+            dispatchedNodeVersion,
+            mode,
+            isConflict: false,
+          });
         }
       } catch (err) {
         if (inFlightToken !== myToken) return;

@@ -1196,6 +1196,169 @@ tr.commentable-block > .block-comment-btn {
   display: block;
 }
 
+/* Interactive Decision Tree */
+.tree-synthesis-banner {
+  background: var(--success-soft);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--success);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  font-size: 0.9rem;
+}
+.tree-graph-section {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  margin-bottom: 16px;
+}
+.tree-graph-topbar {
+  font-size: 0.78rem;
+  margin-bottom: 8px;
+}
+.tree-graph-wrap {
+  overflow: auto;
+  max-height: 360px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.tree-graph-svg {
+  display: block;
+  margin: 0 auto;
+}
+.tree-edge {
+  stroke: var(--border-strong);
+  stroke-width: 2;
+}
+.tree-edge.active-path {
+  stroke: var(--accent);
+  stroke-width: 2.6;
+}
+.tree-edge.alt-branch {
+  stroke-dasharray: 5 4;
+  opacity: 0.65;
+}
+.tree-edge-pill {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+.tree-edge-pill.active-path {
+  fill: var(--accent-soft);
+  stroke: var(--accent-border);
+}
+.tree-edge-label {
+  fill: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.tree-node {
+  cursor: pointer;
+}
+.tree-node-rect {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.5;
+  transition: stroke 0.14s ease, fill 0.14s ease;
+}
+.tree-node.status-answered .tree-node-rect {
+  stroke: var(--success);
+}
+.tree-node.off-path {
+  opacity: 0.72;
+}
+.tree-node.current .tree-node-rect {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+.tree-node:hover .tree-node-rect {
+  stroke: var(--accent);
+}
+.tree-node-title {
+  fill: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.tree-node-sub {
+  fill: var(--text-muted);
+  font-size: 11px;
+}
+.tree-breadcrumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.tree-crumb-sep {
+  color: var(--text-dim);
+  font-size: 0.85rem;
+}
+.tree-crumb-btn {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+.tree-crumb-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+.tree-active-card {
+  margin-top: 4px;
+}
+.tree-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 14px;
+}
+.tree-notice {
+  margin: 10px 0 0;
+  font-size: 0.84rem;
+  color: var(--warn);
+}
+.tree-busy-sheet {
+  width: min(380px, 92vw);
+}
+.tree-busy-body {
+  padding: 28px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+.tree-busy-body h3 {
+  margin: 4px 0 0;
+  font-size: 1.05rem;
+}
+.tree-busy-body p {
+  margin: 0 0 6px;
+  font-size: 0.88rem;
+}
+.tree-spinner {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 3px solid var(--border-strong);
+  border-top-color: var(--accent);
+  animation: tree-spin 0.8s linear infinite;
+}
+@keyframes tree-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 @media (max-width: 900px) {
   .sidebar {
     position: fixed;

@@ -15,6 +15,11 @@ import {
   validateBriefingSpec,
 } from "./src/schema.ts";
 import type { BriefingEvent } from "./src/store.ts";
+import {
+  type TreeExpandRequestPayload,
+  type TreeExpandResponsePayload,
+  expandTreeNodeWithPiModel,
+} from "./src/tree-expander.ts";
 
 const EXT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEMO_PATH = join(EXT_DIR, "src", "ui", "demo.json");
@@ -208,6 +213,37 @@ export function formatFeedbackForModel(
     lines.push("");
   }
 
+  if (feedback.decisionTree && feedback.decisionTree.activePath.length > 0) {
+    lines.push("## Interactive Decision Tree");
+    if (feedback.decisionTree.synthesis) {
+      lines.push(`**Synthesis:** ${feedback.decisionTree.synthesis}`);
+      lines.push("");
+    }
+    lines.push("### Chosen Path");
+    feedback.decisionTree.activePath.forEach((step, idx) => {
+      const choice =
+        [step.selected.join(", "), step.answer].filter(Boolean).join(" — ") || "(unanswered)";
+      const sum = step.decisionSummary ? ` (${step.decisionSummary})` : "";
+      lines.push(`${idx + 1}. **${step.title}** — ${step.question}`);
+      lines.push(`   - Decision: ${choice}${sum}`);
+    });
+    const activeIds = new Set(feedback.decisionTree.activePath.map((p) => p.nodeId));
+    const alternates = feedback.decisionTree.exploredNodes.filter(
+      (n) => !activeIds.has(n.nodeId) && n.status === "answered",
+    );
+    if (alternates.length > 0) {
+      lines.push("");
+      lines.push("### Alternate Explored Branches");
+      for (const alt of alternates) {
+        const choice = [alt.selected.join(", "), alt.answer].filter(Boolean).join(" — ");
+        lines.push(
+          `- **${alt.title}**${alt.branchLabel ? ` (via "${alt.branchLabel}")` : ""}: ${choice}`,
+        );
+      }
+    }
+    lines.push("");
+  }
+
   if (feedback.notes.length > 0) {
     lines.push("## Free-standing Notes");
     for (const note of feedback.notes) {
@@ -240,6 +276,11 @@ export type BriefingExtensionDeps = {
   config?: BriefingConfig;
   hubClient?: HubClient;
   openBrowser?: (url: string) => boolean;
+  expandTreeNode?: (
+    ctx: ExtensionContext,
+    request: TreeExpandRequestPayload,
+    signal?: AbortSignal,
+  ) => Promise<TreeExpandResponsePayload>;
 };
 
 export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
@@ -247,9 +288,11 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     const config = deps.config ?? loadConfig();
     const hubClient = deps.hubClient ?? new HubClient(config);
     const openBrowserFn = deps.openBrowser ?? openInSystemBrowser;
+    const expandTreeNodeFn = deps.expandTreeNode ?? expandTreeNodeWithPiModel;
 
     const openBriefings = new Map<string, OpenBriefingRecord>();
     const deliveredIds = new Set<string>();
+    const activeTreeExpansions = new Map<string, AbortController>();
     let currentSessionId: string | undefined;
     let latestCtx: ExtensionContext | undefined;
     let stopSse: (() => void) | undefined;
@@ -301,6 +344,29 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       ctx.ui.setWidget(WIDGET_KEY, [widgetLine]);
     }
 
+    async function handleTreeExpandRequest(req: TreeExpandRequestPayload): Promise<void> {
+      if (isShutDown || !latestCtx || !currentSessionId) return;
+      if (req.sessionId && req.sessionId !== currentSessionId) return;
+      const gen = sessionGen;
+      const abort = new AbortController();
+      activeTreeExpansions.set(req.requestId, abort);
+      try {
+        const result = await expandTreeNodeFn(latestCtx, req, abort.signal);
+        if (isShutDown || gen !== sessionGen) return;
+        await hubClient.replyTreeExpand(req.briefingId, req.requestId, result);
+      } catch (err) {
+        if (isShutDown || gen !== sessionGen) return;
+        await hubClient
+          .replyTreeExpand(req.briefingId, req.requestId, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          })
+          .catch(() => {});
+      } finally {
+        activeTreeExpansions.delete(req.requestId);
+      }
+    }
+
     function ensureSseConnected(): void {
       if (stopSse || !currentSessionId) return;
       const sid = currentSessionId;
@@ -312,6 +378,9 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
         {
           onReady: () => {
             void reconcileTrackedBriefings();
+          },
+          onTreeExpandRequest: (req) => {
+            void handleTreeExpandRequest(req);
           },
         },
       );
@@ -504,6 +573,10 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       for (const vm of feedback.visualMarkups ?? []) {
         lines.push(`  🎨 [${vm.location}] ${vm.mediaKind} (${vm.items.length} markups)`);
       }
+      if (feedback.decisionTree && feedback.decisionTree.activePath.length > 0) {
+        const pathTitles = feedback.decisionTree.activePath.map((p) => p.title).join(" → ");
+        lines.push(`  🌳 Decision tree: ${pathTitles}`);
+      }
       for (const n of feedback.notes) {
         lines.push(`  § Note: ${n}`);
       }
@@ -642,6 +715,10 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       isShutDown = true;
       forcedCommandPrompt = undefined;
       clearReconcileRetry();
+      for (const ctrl of activeTreeExpansions.values()) {
+        ctrl.abort();
+      }
+      activeTreeExpansions.clear();
       if (stopSse) {
         stopSse();
         stopSse = undefined;

@@ -27,15 +27,30 @@ import {
 } from "./attachments.ts";
 import { DEFAULT_HUB_BIND, DEFAULT_HUB_PORT, DEFAULT_IDLE_EXIT_MS } from "./config.ts";
 import { type HoldMode, type McpBackend, createBriefingMcpServer } from "./mcp-server.ts";
-import { MAX_BRIEFING_BYTES, MAX_SUBMISSION_BYTES, ValidationError } from "./schema.ts";
+import {
+  MAX_BRIEFING_BYTES,
+  MAX_SUBMISSION_BYTES,
+  MAX_USER_TEXT_CHARS,
+  ValidationError,
+} from "./schema.ts";
 import {
   type BriefingDraft,
   type BriefingEvent,
   BriefingStore,
   DraftConflictError,
 } from "./store.ts";
+import {
+  type TreeExpandRequestPayload,
+  type TreeExpandResponsePayload,
+  applyLlmExpansion,
+  applyStaticBranch,
+  collectTreePath,
+  findStaticNextNodeSpec,
+  initDecisionTreeState,
+  summarizeAnswerChoice,
+} from "./tree-expander.ts";
 
-export const HUB_PROTOCOL_VERSION = "1.1.0";
+export const HUB_PROTOCOL_VERSION = "1.2.0";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const EXT_ROOT = dirname(SRC_DIR);
@@ -50,6 +65,7 @@ const DEFAULT_WAIT_SECS = 30;
 const SWEEP_INTERVAL_MS = 60_000;
 const SSE_KEEPALIVE_MS = 20_000;
 const DEFAULT_MCP_SESSION_IDLE_MS = 10 * 60_000;
+const DEFAULT_TREE_EXPAND_TIMEOUT_MS = 45_000;
 
 export type HubMetadata = {
   version: string;
@@ -73,6 +89,7 @@ export type StartHubOptions = {
   enableMcp?: boolean;
   holdMode?: HoldMode;
   maxWaitSecs?: number;
+  treeExpandTimeoutMs?: number;
   onIdleShutdown?: () => void;
 };
 
@@ -90,6 +107,11 @@ function buildAssetMap(): Map<string, AssetEntry> {
   register(
     "markup-editor.js",
     join(UI_DIR, "markup-editor.js"),
+    "application/javascript; charset=utf-8",
+  );
+  register(
+    "question-tree.js",
+    join(UI_DIR, "question-tree.js"),
     "application/javascript; charset=utf-8",
   );
   register("page.js", join(UI_DIR, "page.js"), "application/javascript; charset=utf-8");
@@ -332,6 +354,12 @@ type ManagedMcpSession = {
   inFlight: number;
 };
 
+type PendingTreeExpansion = {
+  briefingId: string;
+  resolve: (res: TreeExpandResponsePayload) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
 export class BriefingHub {
   readonly store: BriefingStore;
   readonly server: HttpServer;
@@ -340,6 +368,7 @@ export class BriefingHub {
   private readonly releaseLock: () => void;
   private readonly sseClients = new Set<{ res: ServerResponse; sessionId?: string }>();
   private readonly mcpTransports = new Map<string, ManagedMcpSession>();
+  private readonly pendingTreeExpansions = new Map<string, PendingTreeExpansion>();
   private readonly sweepTimer: ReturnType<typeof setInterval>;
   private readonly keepaliveTimer: ReturnType<typeof setInterval>;
   private readonly idleTimer?: ReturnType<typeof setInterval>;
@@ -589,6 +618,261 @@ export class BriefingHub {
             return;
           }
 
+          const treeExpandMatch = pathname.match(/^\/api\/briefings\/([^/]+)\/tree\/expand$/);
+          if (treeExpandMatch && method === "POST") {
+            const id = decodeURIComponent(treeExpandMatch[1]);
+            const rec = store.get(id);
+            if (!rec) {
+              sendJson(res, 404, { error: "Briefing not found" });
+              return;
+            }
+            if (rec.status !== "active") {
+              sendJson(res, 409, {
+                error: `Briefing is already ${rec.status}`,
+                status: rec.status,
+              });
+              return;
+            }
+            const treeSpec = rec.spec.decisionTree;
+            if (!treeSpec) {
+              sendJson(res, 400, { error: "This briefing does not define a decisionTree" });
+              return;
+            }
+
+            const body = (await readJsonBody(req, MAX_SUBMISSION_BYTES)) as {
+              nodeId?: unknown;
+              selected?: unknown;
+              answer?: unknown;
+              forceFork?: unknown;
+              mode?: unknown;
+            };
+            const nodeId = typeof body.nodeId === "string" ? body.nodeId.trim() : "";
+            const currentTree = rec.draft.decisionTree ?? initDecisionTreeState(treeSpec);
+            const currentNode = currentTree.nodes[nodeId];
+            if (!currentNode) {
+              sendJson(res, 404, { error: `Tree node not found: ${nodeId}` });
+              return;
+            }
+
+            const rawSelected = body.selected ?? [];
+            if (!Array.isArray(rawSelected) || rawSelected.some((s) => typeof s !== "string")) {
+              throw new ValidationError("selected must be an array of strings");
+            }
+            const selected = Array.from(new Set(rawSelected as string[]));
+            const offered = new Set((currentNode.options ?? []).map((o) => o.label));
+            if (offered.size === 0 && selected.length > 0) {
+              throw new ValidationError("selected must be empty for an open tree node");
+            }
+            if (!currentNode.multiSelect && selected.length > 1) {
+              throw new ValidationError("selected allows at most one option on this node");
+            }
+            for (const choice of selected) {
+              if (!offered.has(choice)) {
+                throw new ValidationError(
+                  `Unknown option ${JSON.stringify(choice)} for node ${nodeId}`,
+                );
+              }
+            }
+
+            const rawAnswer = body.answer ?? "";
+            if (typeof rawAnswer !== "string" || rawAnswer.length > MAX_USER_TEXT_CHARS) {
+              throw new ValidationError(`answer must be a string <= ${MAX_USER_TEXT_CHARS} chars`);
+            }
+            const answer = rawAnswer.trim();
+            if (selected.length === 0 && answer.length === 0) {
+              throw new ValidationError("Provide a selection or answer before expanding");
+            }
+
+            const actionMode = body.mode === "save" ? "save" : "expand";
+            const forceFork = Boolean(body.forceFork);
+
+            // 1. Save-only mode (record answer without expanding next level)
+            if (actionMode === "save" || currentNode.terminal) {
+              const now = Date.now();
+              const branchLabel = summarizeAnswerChoice(selected, answer);
+              const nextTree = {
+                ...currentTree,
+                activeNodeId: nodeId,
+                nodes: {
+                  ...currentTree.nodes,
+                  [nodeId]: {
+                    ...currentNode,
+                    selected,
+                    answer,
+                    decisionSummary: branchLabel,
+                    status: "answered" as const,
+                    updatedAt: now,
+                  },
+                },
+                updatedAt: now,
+              };
+              const saved = store.updateDecisionTree(id, nextTree);
+              sendJson(res, 200, {
+                tree: saved.tree,
+                draft: saved.draft,
+                nextNodeId: nodeId,
+                mode: "saved",
+                done: Boolean(currentNode.terminal),
+              });
+              return;
+            }
+
+            // 2. Static branch match (static or hybrid mode when not forcing a dynamic fork)
+            if (!forceFork) {
+              const staticNext = findStaticNextNodeSpec(treeSpec, currentNode, selected, answer);
+              if (staticNext) {
+                const applied = applyStaticBranch(
+                  treeSpec,
+                  currentTree,
+                  nodeId,
+                  selected,
+                  answer,
+                  staticNext,
+                );
+                const saved = store.updateDecisionTree(id, applied.tree);
+                sendJson(res, 200, {
+                  tree: saved.tree,
+                  draft: saved.draft,
+                  nextNodeId: applied.nextNodeId,
+                  mode: "static",
+                  done: Boolean(staticNext.terminal),
+                });
+                return;
+              }
+            }
+
+            // 3. Static-only tree with no matching nextNodeId -> save cleanly as leaf
+            if (treeSpec.mode === "static") {
+              const now = Date.now();
+              const branchLabel = summarizeAnswerChoice(selected, answer);
+              const nextTree = {
+                ...currentTree,
+                activeNodeId: nodeId,
+                nodes: {
+                  ...currentTree.nodes,
+                  [nodeId]: {
+                    ...currentNode,
+                    selected,
+                    answer,
+                    decisionSummary: branchLabel,
+                    status: "answered" as const,
+                    updatedAt: now,
+                  },
+                },
+                updatedAt: now,
+              };
+              const saved = store.updateDecisionTree(id, nextTree);
+              sendJson(res, 200, {
+                tree: saved.tree,
+                draft: saved.draft,
+                nextNodeId: nodeId,
+                mode: "static",
+                done: true,
+              });
+              return;
+            }
+
+            // 4. Dynamic LLM pass via live Pi SSE expander for this briefing's session
+            if (!hub || !hub.hasSseClientForSession(rec.sessionId)) {
+              const now = Date.now();
+              const branchLabel = summarizeAnswerChoice(selected, answer);
+              const nextTree = {
+                ...currentTree,
+                activeNodeId: nodeId,
+                nodes: {
+                  ...currentTree.nodes,
+                  [nodeId]: {
+                    ...currentNode,
+                    selected,
+                    answer,
+                    decisionSummary: branchLabel,
+                    status: "answered" as const,
+                    updatedAt: now,
+                  },
+                },
+                updatedAt: now,
+              };
+              const saved = store.updateDecisionTree(id, nextTree);
+              sendJson(res, 200, {
+                tree: saved.tree,
+                draft: saved.draft,
+                nextNodeId: nodeId,
+                mode: "offline",
+                notice:
+                  "No live Pi session connected for dynamic expansion — answer saved. Connect Pi or submit when ready.",
+              });
+              return;
+            }
+
+            const requestId = randomUUID();
+            const activePath = collectTreePath(currentTree, nodeId);
+            const existingSiblingLabels = currentTree.edges
+              .filter((e) => e.from === nodeId && e.label)
+              .map((e) => e.label as string);
+            const expandPayload: TreeExpandRequestPayload = {
+              requestId,
+              briefingId: id,
+              sessionId: rec.sessionId,
+              briefingTitle: rec.spec.title,
+              briefingGoal: rec.spec.goal,
+              ...(rec.spec.tray?.runningSummary
+                ? { traySummary: rec.spec.tray.runningSummary }
+                : {}),
+              ...(treeSpec.title ? { treeTitle: treeSpec.title } : {}),
+              ...(treeSpec.goal ? { treeGoal: treeSpec.goal } : {}),
+              maxDepth: treeSpec.maxDepth ?? 4,
+              nodeId,
+              currentDepth: currentNode.depth,
+              activePath,
+              currentNode: {
+                id: currentNode.id,
+                title: currentNode.title,
+                question: currentNode.question,
+                ...(currentNode.context ? { context: currentNode.context } : {}),
+                ...(currentNode.options ? { options: currentNode.options } : {}),
+              },
+              selected,
+              answer,
+              existingSiblingLabels,
+            };
+
+            const timeoutMs = options.treeExpandTimeoutMs ?? DEFAULT_TREE_EXPAND_TIMEOUT_MS;
+            const reply = await hub.requestTreeExpansion(
+              rec.sessionId,
+              expandPayload,
+              timeoutMs,
+              req,
+            );
+            if (res.writableEnded) return;
+
+            if (!reply.ok) {
+              const status = reply.error === "Tree expansion timed out" ? 504 : 502;
+              sendJson(res, status, { error: reply.error || "Dynamic tree expansion failed" });
+              return;
+            }
+
+            // Re-read latest record in case another tab modified unrelated fields while LLM ran
+            const freshRec = store.get(id);
+            if (!freshRec || freshRec.status !== "active") {
+              sendJson(res, 409, {
+                error: `Briefing is already ${freshRec?.status ?? "gone"}`,
+                status: freshRec?.status,
+              });
+              return;
+            }
+            const baseTree = freshRec.draft.decisionTree ?? currentTree;
+            const applied = applyLlmExpansion(baseTree, nodeId, selected, answer, reply);
+            const saved = store.updateDecisionTree(id, applied.tree);
+            sendJson(res, 200, {
+              tree: saved.tree,
+              draft: saved.draft,
+              nextNodeId: applied.nextNodeId,
+              mode: "llm",
+              done: Boolean(reply.done),
+            });
+            return;
+          }
+
           const snapshotMatch = pathname.match(/^\/api\/briefings\/([^/]+)\/markups\/snapshot$/);
           if (snapshotMatch && method === "POST") {
             const id = decodeURIComponent(snapshotMatch[1]);
@@ -781,6 +1065,25 @@ export class BriefingHub {
                 : undefined;
             const items = store.list({ sessionId, status }).map((r) => store.toSummary(r, origin));
             sendJson(res, 200, { briefings: items });
+            return;
+          }
+
+          const agentTreeReplyMatch = pathname.match(
+            /^\/agent\/briefings\/([^/]+)\/tree\/expand\/([^/]+)$/,
+          );
+          if (agentTreeReplyMatch && method === "POST") {
+            const id = decodeURIComponent(agentTreeReplyMatch[1]);
+            const requestId = decodeURIComponent(agentTreeReplyMatch[2]);
+            const body = (await readJsonBody(
+              req,
+              MAX_SUBMISSION_BYTES,
+            )) as TreeExpandResponsePayload;
+            const matched = hub?.resolveTreeExpansion(id, requestId, body) ?? false;
+            if (!matched) {
+              sendJson(res, 404, { error: "Tree expansion request not found or already settled" });
+              return;
+            }
+            sendJson(res, 200, { ok: true });
             return;
           }
 
@@ -985,6 +1288,77 @@ export class BriefingHub {
     }
   }
 
+  private hasSseClientForSession(sessionId?: string): boolean {
+    for (const client of this.sseClients) {
+      if (!client.sessionId || !sessionId || client.sessionId === sessionId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private requestTreeExpansion(
+    sessionId: string | undefined,
+    payload: TreeExpandRequestPayload,
+    timeoutMs: number,
+    req: IncomingMessage,
+  ): Promise<TreeExpandResponsePayload> {
+    return new Promise<TreeExpandResponsePayload>((resolve) => {
+      let settled = false;
+      const finish = (result: TreeExpandResponsePayload) => {
+        if (settled) return;
+        settled = true;
+        const entry = this.pendingTreeExpansions.get(payload.requestId);
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.pendingTreeExpansions.delete(payload.requestId);
+        }
+        resolve(result);
+      };
+
+      const timer = setTimeout(() => {
+        finish({ ok: false, error: "Tree expansion timed out" });
+      }, timeoutMs);
+
+      this.pendingTreeExpansions.set(payload.requestId, {
+        briefingId: payload.briefingId,
+        resolve: finish,
+        timer,
+      });
+
+      req.on("close", () => {
+        finish({ ok: false, error: "Client cancelled expansion" });
+      });
+
+      const sseFrame = `event: tree_expand_request\ndata: ${JSON.stringify(payload)}\n\n`;
+      let delivered = false;
+      for (const client of this.sseClients) {
+        if (client.sessionId && sessionId && client.sessionId !== sessionId) continue;
+        try {
+          client.res.write(sseFrame);
+          delivered = true;
+          break;
+        } catch {
+          this.sseClients.delete(client);
+        }
+      }
+      if (!delivered) {
+        finish({ ok: false, error: "No reachable Pi session connected" });
+      }
+    });
+  }
+
+  private resolveTreeExpansion(
+    briefingId: string,
+    requestId: string,
+    payload: TreeExpandResponsePayload,
+  ): boolean {
+    const entry = this.pendingTreeExpansions.get(requestId);
+    if (!entry || entry.briefingId !== briefingId) return false;
+    entry.resolve(payload);
+    return true;
+  }
+
   private broadcastSse(event: BriefingEvent): void {
     const payload = `event: ${event.type}\ndata: ${JSON.stringify({
       ...event,
@@ -1007,6 +1381,12 @@ export class BriefingHub {
     clearInterval(this.keepaliveTimer);
     if (this.idleTimer) clearInterval(this.idleTimer);
     this.unsubscribeStore();
+
+    for (const pending of this.pendingTreeExpansions.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve({ ok: false, error: "Briefing hub shutting down" });
+    }
+    this.pendingTreeExpansions.clear();
 
     for (const client of this.sseClients) {
       try {

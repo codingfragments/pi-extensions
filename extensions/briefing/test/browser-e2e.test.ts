@@ -517,6 +517,119 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       );
       assert.deepEqual(vErrors, [], `Unexpected visual page errors: ${vErrors.join("; ")}`);
 
+      // 13. Interactive Decision Tree E2E: live SVG graph, static branch, busy modal + LLM expansion, backtrack & fork, reload, and submit!
+      const treePage = await context.newPage();
+      const treeErrors: string[] = [];
+      treePage.on("pageerror", (err: Error) => treeErrors.push(err.message));
+
+      // Connect a mock SSE responder for session "e2e-tree" so dynamic expansion exercises the real modal busy dialog!
+      const { HubClient } = await import("../src/hub-client.ts");
+      const { loadConfig } = await import("../src/config.ts");
+      const treeCfg = loadConfig({
+        stateDir,
+        hubUrl: hub.meta.origin,
+        openBrowser: false,
+        env: {},
+      });
+      const treeClient = new HubClient(treeCfg);
+      let llmRound = 0;
+      const stopTreeSse = treeClient.subscribeEvents("e2e-tree", () => {}, {
+        onTreeExpandRequest: (req) => {
+          llmRound += 1;
+          const round = llmRound;
+          setTimeout(() => {
+            void treeClient.replyTreeExpand(req.briefingId, req.requestId, {
+              ok: true,
+              decisionSummary: `LLM summary #${round}`,
+              synthesis: `Live synthesis after round ${round}`,
+              done: false,
+              nextNode: {
+                title: `Dynamic Level ${round}`,
+                question: `Dynamic follow-up #${round} based on ${req.answer || req.selected.join(", ")}?`,
+                options: [
+                  { label: `Dynamic A${round}`, recommended: true },
+                  { label: `Dynamic B${round}` },
+                ],
+              },
+            });
+          }, 90);
+        },
+      });
+
+      try {
+        await new Promise((r) => setTimeout(r, 120));
+        const treeRec = hub.store.create(extractedDemo.spec, {
+          sessionId: "e2e-tree",
+          harness: "pi",
+          attachments: extractedDemo.attachments,
+        });
+        await treePage.goto(`${hub.meta.origin}/briefing/${treeRec.id}`, {
+          waitUntil: "networkidle",
+        });
+
+        // Jump directly to Decision Tree step from Outline
+        await treePage.click(".outline-item:has-text('Interactive Rollout Brainstorm')");
+        await treePage.waitForSelector(".tree-graph-svg g.tree-node");
+        assert.equal(await treePage.locator(".tree-graph-svg g.tree-node").count(), 1);
+
+        // 13a. Static hybrid option on root -> expands canary-gate immediately (2 nodes)
+        await treePage.click(".tree-active-card .option-card >> nth=0");
+        await treePage.click(".tree-expand-btn");
+        await treePage.waitForFunction(
+          () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 2,
+        );
+
+        // 13b. Dynamic LLM pass on canary-gate -> shows modal busy dialog & adds 3rd node + synthesis banner!
+        await treePage.click(".tree-active-card .option-card >> nth=0");
+        await treePage.fill(".tree-answer-textarea", "Strict p99 budget for search-idx");
+        await treePage.click(".tree-expand-btn");
+        await treePage.waitForFunction(
+          () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 3,
+        );
+        await treePage.waitForSelector(".tree-synthesis-banner");
+
+        // 13c. Backtrack by clicking root node in the live SVG graph, then FORK a new branch -> 4 nodes total!
+        await treePage.click(".tree-graph-svg g.tree-node[data-tree-node-id='root']");
+        await treePage.waitForSelector(".tree-expand-btn:has-text('Fork new branch')");
+        await treePage.click(".tree-active-card .option-card >> nth=1");
+        await treePage.fill(".tree-answer-textarea", "Explore EU-West 24h bake fork");
+        await treePage.click(".tree-expand-btn");
+        await treePage.waitForFunction(
+          () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 4,
+        );
+
+        // 13d. Reload page -> all 4 tree nodes & synthesis persist!
+        await treePage.reload({ waitUntil: "networkidle" });
+        await treePage.waitForSelector(".tree-graph-svg g.tree-node");
+        assert.equal(await treePage.locator(".tree-graph-svg g.tree-node").count(), 4);
+
+        // 13e. Advance to Review & Submit -> Decision Tree summary renders and submits cleanly!
+        await treePage.click("#btn-next");
+        await treePage.waitForSelector(".review-actions .primary-btn");
+        await treePage.click(".review-actions .primary-btn");
+        const treeDone = await treePage.locator("#status-banner:not(.hidden)").count();
+        if (treeDone === 0) {
+          const enabledSub = await treePage
+            .locator(".review-actions .primary-btn:not([disabled])")
+            .count();
+          if (enabledSub > 0) await treePage.click(".review-actions .primary-btn");
+        }
+        await treePage.waitForSelector("#status-banner:not(.hidden)");
+
+        const savedTreeRec = hub.store.get(treeRec.id);
+        assert.equal(savedTreeRec?.status, "completed");
+        assert.ok(savedTreeRec?.feedback?.decisionTree, "DecisionTree feedback must be stored");
+        assert.equal(savedTreeRec.feedback.decisionTree.exploredNodes.length, 4);
+        assert.ok(savedTreeRec.feedback.decisionTree.activePath.length >= 2);
+        assert.match(
+          savedTreeRec.feedback.decisionTree.synthesis ?? "",
+          /Live synthesis after round 2/,
+        );
+        assert.deepEqual(treeErrors, [], `Unexpected tree page errors: ${treeErrors.join("; ")}`);
+      } finally {
+        stopTreeSse();
+      }
+
       await context.close();
     } finally {
       await browser?.close();

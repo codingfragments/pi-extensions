@@ -314,3 +314,90 @@ export function briefSummary(brief: string, app: { baseUrl?: string }): BriefSum
     empty: rows.filter((r) => r.essential).every((r) => r.missing || r.key === "url"),
   };
 }
+
+export interface BriefProseSection {
+  heading: string;
+  body: string;
+}
+
+/**
+ * Extract all level-2 (`## Heading`) prose sections from `brief.md` (e.g. `## Background`,
+ * `## Notes for discovery`) while ignoring placeholder-only sections.
+ */
+export function extractBriefProse(brief: string): BriefProseSection[] {
+  const sections: BriefProseSection[] = [];
+  const lines = brief.replace(/\r\n/g, "\n").split("\n");
+  let current: { heading: string; lines: string[] } | undefined;
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      if (current) current.lines.push(line);
+      continue;
+    }
+    if (!inFence) {
+      const m = /^##[ \t]+(.+?)[ \t]*$/.exec(line);
+      if (m) {
+        if (current) {
+          const body = current.lines.join("\n").trim();
+          if (body && !isPlaceholder(body)) {
+            sections.push({ heading: current.heading, body });
+          }
+        }
+        current = { heading: (m[1] as string).trim(), lines: [] };
+        continue;
+      }
+    }
+    if (current) current.lines.push(line);
+  }
+  if (current) {
+    const body = current.lines.join("\n").trim();
+    if (body && !isPlaceholder(body)) {
+      sections.push({ heading: current.heading, body });
+    }
+  }
+  return sections;
+}
+
+export interface BriefResourceRef {
+  kind: "file" | "url";
+  ref: string;
+}
+
+/**
+ * Extract linked resources mentioned anywhere in `brief.md`:
+ * - relative `context/...` paths (in backticks or markdown links), and
+ * - `http://` / `https://` URLs (stripping trailing punctuation).
+ */
+export function extractBriefResources(brief: string): BriefResourceRef[] {
+  const out: BriefResourceRef[] = [];
+  const seen = new Set<string>();
+  const add = (kind: "file" | "url", raw: string) => {
+    const cleaned = raw.trim();
+    if (!cleaned) return;
+    const key = `${kind}:${cleaned}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ kind, ref: cleaned });
+  };
+
+  // Relative `context/...` paths inside backticks, markdown links, or bare tokens
+  for (const m of brief.matchAll(
+    /(?:^|[\s(`"'[])(context\/[A-Za-z0-9._/@+-]+)(?=$|[\s)`"'\],;:!?])/g,
+  )) {
+    const p = (m[1] as string).replace(/[.,;:!?]+$/, "");
+    if (!p.includes("..")) add("file", p);
+  }
+
+  // `http(s)://...` URLs (never javascript:/data:/file:)
+  for (const m of brief.matchAll(/https?:\/\/[^\s<>()[\]"'`]+/g)) {
+    const u = (m[0] as string).replace(/[.,;:!?]+$/, "");
+    try {
+      const parsed = new URL(u);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") add("url", u);
+    } catch {
+      // skip malformed URL
+    }
+  }
+  return out;
+}

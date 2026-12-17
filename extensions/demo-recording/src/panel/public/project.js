@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
-import { Modal, media, post, useApi, useHashRoute } from "./core.js";
+import { Modal, api, copyText, media, post, useApi, useHashRoute } from "./core.js";
 import { CostHint } from "./cost.js";
 // demo-recording panel — Project tab (S5 part 5a, D48): the first step.
 // Facts (brief fields as a form, saved as a new brief version after a diff),
@@ -140,11 +140,110 @@ function Field({ label, hint, children, counter, fact }) {
   return html`<label class="field" data-fact=${fact}><span class="field-label">${label}${counter ? html`<span class=${`counter ${counter.over ? "over" : ""}`}>${counter.text}</span>` : null}</span>${children}${hint ? html`<small class="muted">${hint}</small>` : null}</label>`;
 }
 
+const fmtBytes = (b) =>
+  b === undefined || b === null
+    ? ""
+    : b < 1024
+      ? `${b} B`
+      : b < 1024 * 1024
+        ? `${(b / 1024).toFixed(1)} KB`
+        : `${(b / (1024 * 1024)).toFixed(1)} MB`;
+
+/** Popup modal previewing any linked project resource (`brief.md`, `context/*` text/image, or URL). */
+function ResourcePreviewModal({ resource, onClose }) {
+  const [state, setState] = useState({ loading: false, data: null, error: null });
+  useEffect(() => {
+    if (!resource || resource.kind !== "file" || resource.missing) {
+      setState({ loading: false, data: null, error: null });
+      return undefined;
+    }
+    let cancelled = false;
+    setState({ loading: true, data: null, error: null });
+    api(`/api/resource?path=${encodeURIComponent(resource.ref)}`)
+      .then((d) => !cancelled && setState({ loading: false, data: d, error: null }))
+      .catch((e) => !cancelled && setState({ loading: false, data: null, error: e.message }));
+    return () => {
+      cancelled = true;
+    };
+  }, [resource?.id]);
+
+  if (!resource) return null;
+  const copy = async (text, what) => {
+    try {
+      await copyText(text);
+      toast(`Copied ${what}`, { kind: "ok" });
+    } catch (e) {
+      errorToast(e, "copy");
+    }
+  };
+  return html`<${Modal} title=${resource.label || resource.ref} size="large" onClose=${onClose}>
+    <div class="ds-stack" data-resource-modal=${resource.ref}>
+      <div class="ds-row-flex">
+        <span class="mono ds-small">${resource.ref}</span>
+        ${resource.bytes !== undefined ? html`<span class="ds-badge" data-tone="neutral">${fmtBytes(resource.bytes)}</span>` : null}
+        ${(resource.sources ?? []).map((s) => html`<span key=${s} class="ds-badge" data-tone="info">${s}</span>`)}
+        <span class="ds-grow"></span>
+        ${
+          resource.kind === "url"
+            ? html`
+                <button class="ds-btn ds-btn--sm" type="button" onClick=${() => copy(resource.ref, "URL")}>Copy URL</button>
+                <a class="ds-btn ds-btn--primary ds-btn--sm" href=${resource.ref} target="_blank" rel="noopener noreferrer">Open link ↗</a>
+              `
+            : state.data?.kind === "text"
+              ? html`<button class="ds-btn ds-btn--sm" type="button" data-act="copy-resource" onClick=${() => copy(state.data.content, resource.ref)}>Copy text</button>`
+              : null
+        }
+      </div>
+      ${resource.note ? html`<p class="ds-small ds-muted">${resource.note}</p>` : null}
+      ${
+        resource.kind === "url"
+          ? html`<p class="ds-small ds-muted">External link referenced by this project. Open it in a new browser tab or copy the address above.</p>`
+          : resource.missing
+            ? html`<p class="ds-notice" data-tone="warn">Referenced in the brief or inputs, but this file is not present on disk under <code>${resource.ref}</code>.</p>`
+            : state.loading
+              ? html`<p class="ds-small ds-muted">Loading preview…</p>`
+              : state.error
+                ? html`<p class="ds-notice" data-tone="err">${state.error}</p>`
+                : state.data?.kind === "image"
+                  ? html`<img src=${media("project", state.data.mediaPath)} alt=${resource.label} style="max-inline-size:100%;max-block-size:70vh;object-fit:contain;border-radius:var(--radius-md)" />`
+                  : state.data?.kind === "text"
+                    ? html`
+                        ${state.data.truncated ? html`<p class="ds-small ds-muted">Showing the first 256 KB of ${fmtBytes(state.data.bytes)}.</p>` : null}
+                        <pre class="brief-text" data-resource-content style="max-block-size:65vh;overflow:auto;white-space:pre-wrap">${state.data.content}</pre>
+                      `
+                    : state.data?.kind === "binary"
+                      ? html`<p class="ds-small ds-muted">Binary file (${state.data.ext || "unknown"}, ${fmtBytes(state.data.bytes)}) — inline text preview is unavailable.</p>`
+                      : null
+      }
+    </div>
+  </${Modal}>`;
+}
+
+/** Unified clickable list of all linked project resources (`context/` files, brief links, source refs). */
+function LinkedResourcesList({ resources, onPreview }) {
+  const list = resources ?? [];
+  if (!list.length) {
+    return html`<p class="muted small-text">No linked resources yet. Put files under <code>context/</code> or cite links/files in <code>brief.md</code> or chat.</p>`;
+  }
+  return html`<ul class="sources" data-linked-resources>
+    ${list.map(
+      (r) => html`<li key=${r.id} class="ds-row-flex" style="gap:var(--space-2)">
+        <span class="ds-badge" data-tone=${r.missing ? "warn" : r.kind === "file" ? "accent" : "neutral"}>${r.kind === "file" ? (r.missing ? "missing" : r.previewable) : "url"}</span>
+        <button class="ds-btn ds-btn--ghost ds-btn--sm mono" type="button" data-act="open-resource" data-resource=${r.ref} onClick=${() => onPreview(r)}>${r.ref}</button>
+        ${r.bytes !== undefined ? html`<span class="muted small-text">${fmtBytes(r.bytes)}</span>` : null}
+        ${(r.sources ?? []).map((s) => html`<span key=${s} class="ds-badge" data-tone="neutral">${s}</span>`)}
+        ${r.note ? html`<span class="muted small-text">— ${r.note}</span>` : null}
+      </li>`,
+    )}
+  </ul>`;
+}
+
 function Facts({ events, focus }) {
   const { data, error, reload } = useApi("/api/project", events, PROJECT_EVENTS);
   const [patch, setPatch] = useState({});
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState(null);
+  const [previewResource, setPreviewResource] = useState(null);
   useEffect(() => setPatch({}), [data?.briefVersions?.length]);
   // "Set audience" and the like land on the field
   useEffect(() => {
@@ -286,7 +385,55 @@ function Facts({ events, focus }) {
       <textarea rows="4" value=${value("goal")} placeholder="The one thing the viewer should believe afterwards — the demo is built around it." onInput=${(e) => set("goal", e.target.value)}></textarea>
       <small class="muted">Kept on one line in brief.md; a short goal (≤ 60 chars) can also serve as the title card fallback.</small>
     </fieldset>
+
+    <div class="fact-groups">
+      <fieldset class="fact-group" data-fact="mustShow">
+        <legend>Scope & guardrails</legend>
+        <${Field} fact="mustShow" label="Must show" hint="features, flows, or outcomes the demo must cover">
+          <textarea rows="3" value=${value("mustShow")} placeholder="e.g. end-to-end golden path, configuration tour, PDF export" onInput=${(e) => set("mustShow", e.target.value)}></textarea>
+        </${Field}>
+        <${Field} fact="mustAvoid" label="Must avoid" hint="broken paths, topics, or claims to leave out">
+          <textarea rows="2" value=${value("mustAvoid")} placeholder="e.g. unfinished billing tab" onInput=${(e) => set("mustAvoid", e.target.value)}></textarea>
+        </${Field}>
+        <${Field} fact="language" label="Language" hint="spoken and on-screen language">
+          <input type="text" value=${value("language")} placeholder="English" onInput=${(e) => set("language", e.target.value)} />
+        </${Field}>
+      </fieldset>
+    </div>
+
     <div class="row"><span class="muted small-text">${dirty ? `unsaved: ${Object.keys(patch).join(", ")}` : "no changes"}</span></div>
+
+    ${
+      data.prose?.length
+        ? html`<div class="ds-stack" data-brief-prose>
+            <div class="row">
+              <h3>Brief background & notes</h3>
+              <span class="muted small-text">${data.prose.length} section${data.prose.length === 1 ? "" : "s"} in brief.md</span>
+              <span class="grow"></span>
+              <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="open-raw-brief" onClick=${() => setPreviewResource({ id: "file:brief.md", kind: "file", ref: "brief.md", label: "brief.md", previewable: "text", sources: ["brief"] })}>View raw brief.md…</button>
+            </div>
+            ${data.prose.map(
+              (sec) => html`<details key=${sec.heading} class="ds-section" open>
+                <summary><strong>${sec.heading}</strong></summary>
+                <div class="ds-section-body"><pre class="brief-text" style="white-space:pre-wrap;margin:0">${sec.body}</pre></div>
+              </details>`,
+            )}
+          </div>`
+        : html`<div class="row">
+            <span class="muted small-text">No extra prose sections in brief.md yet.</span>
+            <span class="grow"></span>
+            <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="open-raw-brief" onClick=${() => setPreviewResource({ id: "file:brief.md", kind: "file", ref: "brief.md", label: "brief.md", previewable: "text", sources: ["brief"] })}>View raw brief.md…</button>
+          </div>`
+    }
+
+    <div class="ds-stack" data-brief-resources>
+      <div class="row">
+        <h3>Linked resources</h3>
+        <span class="muted small-text">${data.resources?.length ?? 0} linked · click any item to preview in a popup</span>
+      </div>
+      <${LinkedResourcesList} resources=${data.resources} onPreview=${setPreviewResource} />
+    </div>
+    <${ResourcePreviewModal} resource=${previewResource} onClose=${() => setPreviewResource(null)} />
   </section>`;
 }
 
@@ -413,6 +560,7 @@ function Memory({ events, part }) {
   );
   const [stage, setStage] = useState("all");
   const [showDiff, setShowDiff] = useState(false);
+  const [previewResource, setPreviewResource] = useState(null);
   if (error) return html`<section class="card error">${error}</section>`;
   if (!data) return html`<section class="card muted">loading…</section>`;
   if (!data.project) return null;
@@ -438,16 +586,10 @@ function Memory({ events, part }) {
   const b = brief.data;
   return part === "sources"
     ? html`
-    <section class="card">
-      <div class="row"><h2>Sources & assets</h2></div>
-      ${
-        data.sources.files.length || data.sources.refs.length
-          ? html`<ul class="sources">
-              ${data.sources.files.map((f) => html`<li class="mono small-text">${f.path} <span class="muted">(${Math.round(f.bytes / 1024)} KB)</span></li>`)}
-              ${data.sources.refs.map((r) => html`<li class="small-text">${/^https?:/.test(r.ref) ? html`<a href=${r.ref} target="_blank" rel="noreferrer">${r.ref}</a>` : html`<span class="mono">${r.ref}</span>`} <span class="muted">— ${r.text} (${r.input})</span></li>`)}
-            </ul>`
-          : html`<p class="muted small-text">No sources yet. Put files under <code>context/</code> or give the agent links/files in chat.</p>`
-      }
+    <section class="card ds-stack">
+      <div class="row"><h2>Sources & linked resources</h2><span class="muted small-text">click any resource to preview in a popup</span></div>
+      <${LinkedResourcesList} resources=${data.sources.resources} onPreview=${setPreviewResource} />
+      <${ResourcePreviewModal} resource=${previewResource} onClose=${() => setPreviewResource(null)} />
     </section>`
     : html`
     <section class="card">

@@ -16,6 +16,8 @@ import {
   DEPTH_DEFAULTS,
   briefSummary,
   effectiveFacts,
+  extractBriefProse,
+  extractBriefResources,
   formatLength,
   parseDepth,
   parseStance,
@@ -50,6 +52,214 @@ export interface ProjectRouteDeps {
 }
 
 const rel = (base: string, file: string) => path.relative(base, file).split(path.sep).join("/");
+
+const TEXT_RESOURCE_EXTS = new Set([
+  ".md",
+  ".markdown",
+  ".txt",
+  ".json",
+  ".jsonl",
+  ".yaml",
+  ".yml",
+  ".csv",
+  ".tsv",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".py",
+  ".sh",
+  ".fish",
+  ".html",
+  ".htm",
+  ".css",
+  ".xml",
+  ".sql",
+  ".log",
+  ".toml",
+  ".ini",
+  ".cfg",
+]);
+const IMAGE_RESOURCE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const MAX_RESOURCE_PREVIEW_BYTES = 256 * 1024;
+
+export interface ProjectResourceItem {
+  id: string;
+  kind: "file" | "url";
+  /** Project-relative path (`context/...` or `brief.md`) for files, or full `http(s)://` URL. */
+  ref: string;
+  label: string;
+  previewable: "text" | "image" | "binary" | "url";
+  bytes?: number;
+  missing?: boolean;
+  /** Where this resource was discovered: `context` folder, `brief` text, or active `input` ref. */
+  sources: ("context" | "brief" | "input")[];
+  note?: string;
+}
+
+function previewKindForExt(ext: string): "text" | "image" | "binary" {
+  const lower = ext.toLowerCase();
+  if (IMAGE_RESOURCE_EXTS.has(lower)) return "image";
+  if (TEXT_RESOURCE_EXTS.has(lower)) return "text";
+  return "binary";
+}
+
+/**
+ * Resolve a requested project-relative resource path safely: allows ONLY `brief.md` or a regular
+ * file strictly inside `<project>/context/` (resolving realpath to block symlink escapes & `..`).
+ */
+export function resolveSafeResourceFile(
+  projectDir: string,
+  reqPath: string,
+): { abs: string; relPath: string; bytes: number; previewable: "text" | "image" | "binary" } {
+  const normalized = reqPath.replace(/\\/g, "/").replace(/^\/+/, "").trim();
+  if (!normalized || normalized.includes("..")) {
+    throw new Error(`invalid resource path "${reqPath}"`);
+  }
+  const projectReal = fs.realpathSync(projectDir);
+  if (normalized === "brief.md") {
+    const abs = path.join(projectReal, "brief.md");
+    if (!fs.existsSync(abs)) throw new Error("brief.md does not exist");
+    const real = fs.realpathSync(abs);
+    if (path.dirname(real) !== projectReal || !fs.statSync(real).isFile()) {
+      throw new Error("brief.md is not a valid file");
+    }
+    return { abs: real, relPath: "brief.md", bytes: fs.statSync(real).size, previewable: "text" };
+  }
+  if (!normalized.startsWith("context/")) {
+    throw new Error('only "brief.md" and files under "context/" can be previewed');
+  }
+  const ctxDir = path.join(projectReal, "context");
+  if (!fs.existsSync(ctxDir)) throw new Error(`resource "${normalized}" does not exist`);
+  const ctxReal = fs.realpathSync(ctxDir);
+  const candidate = path.resolve(projectReal, normalized);
+  if (!candidate.startsWith(ctxReal + path.sep) || !fs.existsSync(candidate)) {
+    throw new Error(`resource "${normalized}" does not exist`);
+  }
+  const real = fs.realpathSync(candidate);
+  if (!real.startsWith(ctxReal + path.sep) || !fs.statSync(real).isFile()) {
+    throw new Error(`resource "${normalized}" escapes context/ or is not a regular file`);
+  }
+  const st = fs.statSync(real);
+  return {
+    abs: real,
+    relPath: rel(projectReal, real),
+    bytes: st.size,
+    previewable: previewKindForExt(path.extname(real)),
+  };
+}
+
+/** Collect every linked resource of a project (`context/` files, `brief.md` refs/URLs, active input refs). */
+export function listProjectResources(
+  projectDir: string,
+  brief: string,
+  inputs: ReturnType<typeof readInputs>,
+): ProjectResourceItem[] {
+  const byKey = new Map<string, ProjectResourceItem>();
+  const addSource = (item: ProjectResourceItem, src: "context" | "brief" | "input") => {
+    if (!item.sources.includes(src)) item.sources.push(src);
+  };
+
+  // 1. All regular files safely inside `<project>/context/`
+  const ctxDir = path.join(projectDir, "context");
+  if (fs.existsSync(ctxDir)) {
+    const projectReal = fs.realpathSync(projectDir);
+    const ctxReal = fs.realpathSync(ctxDir);
+    for (const d of fs.readdirSync(ctxReal, { recursive: true, withFileTypes: true })) {
+      if (!d.isFile() && !d.isSymbolicLink()) continue;
+      const abs = path.join(d.parentPath ?? ctxReal, d.name);
+      try {
+        const real = fs.realpathSync(abs);
+        if (!real.startsWith(ctxReal + path.sep) || !fs.statSync(real).isFile()) continue;
+        const relPath = rel(projectReal, real);
+        const key = `file:${relPath}`;
+        byKey.set(key, {
+          id: key,
+          kind: "file",
+          ref: relPath,
+          label: path.basename(relPath),
+          previewable: previewKindForExt(path.extname(relPath)),
+          bytes: fs.statSync(real).size,
+          sources: ["context"],
+        });
+      } catch {
+        // skip broken/escaping symlinks
+      }
+    }
+  }
+
+  // 2. Resources cited inside `brief.md`
+  for (const r of extractBriefResources(brief)) {
+    const key = `${r.kind}:${r.ref}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      addSource(existing, "brief");
+      continue;
+    }
+    if (r.kind === "file") {
+      byKey.set(key, {
+        id: key,
+        kind: "file",
+        ref: r.ref,
+        label: path.basename(r.ref),
+        previewable: previewKindForExt(path.extname(r.ref)),
+        missing: true,
+        sources: ["brief"],
+      });
+    } else {
+      byKey.set(key, {
+        id: key,
+        kind: "url",
+        ref: r.ref,
+        label: r.ref.replace(/^https?:\/\//, "").slice(0, 72),
+        previewable: "url",
+        sources: ["brief"],
+      });
+    }
+  }
+
+  // 3. Active source/asset input references
+  for (const inp of inputs) {
+    if (inp.outdated || (inp.kind !== "source" && inp.kind !== "asset")) continue;
+    for (const rawRef of inp.refs ?? []) {
+      const ref = rawRef.trim();
+      if (!ref) continue;
+      const isUrl = /^https?:\/\//i.test(ref);
+      const isCtxFile =
+        !isUrl && ref.replace(/\\/g, "/").startsWith("context/") && !ref.includes("..");
+      if (!isUrl && !isCtxFile) continue;
+      const kind: "file" | "url" = isUrl ? "url" : "file";
+      const cleanRef = isUrl ? ref : ref.replace(/\\/g, "/");
+      const key = `${kind}:${cleanRef}`;
+      const existing = byKey.get(key);
+      if (existing) {
+        addSource(existing, "input");
+        if (!existing.note && inp.text) existing.note = inp.text.slice(0, 140);
+      } else {
+        byKey.set(key, {
+          id: key,
+          kind,
+          ref: cleanRef,
+          label: isUrl
+            ? cleanRef.replace(/^https?:\/\//, "").slice(0, 72)
+            : path.basename(cleanRef),
+          previewable: isUrl ? "url" : previewKindForExt(path.extname(cleanRef)),
+          ...(kind === "file" ? { missing: true } : {}),
+          sources: ["input"],
+          ...(inp.text ? { note: inp.text.slice(0, 140) } : {}),
+        });
+      }
+    }
+  }
+
+  // Sort: files first (present before missing), then URLs, alphabetically within each group.
+  return [...byKey.values()].sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === "file" ? -1 : 1;
+    if (Boolean(a.missing) !== Boolean(b.missing)) return a.missing ? 1 : -1;
+    return a.ref.localeCompare(b.ref);
+  });
+}
 
 /** Validate a facts patch from the form; returns the cleaned patch. */
 export function validateFactsPatch(patch: Record<string, unknown>): Record<string, string> {
@@ -169,9 +379,58 @@ export function projectRoutes(deps: ProjectRouteDeps): {
             ? { saved: true, savedAt: fs.statSync(auth).mtime.toISOString() }
             : { saved: false },
           briefVersions: listVersions(path.join(p.dir, "brief"), "v", ".md"),
+          /** Prose sections (`## Background`, `## Notes for discovery`, …) below the bullet fields in `brief.md`. */
+          prose: extractBriefProse(brief),
+          /** Unified list of linked project resources (`context/` files, brief links, active source/asset inputs). */
+          resources: listProjectResources(
+            p.dir,
+            brief,
+            readInputs(p.dir, { includeOutdated: true }),
+          ),
           /** The brief in human terms with the missing essentials (D124): orientation, never a gate. */
           summary: briefSummary(brief, p.app),
         };
+      },
+      /** Preview a single project resource (`brief.md` or a regular file under `context/`) in a modal popup. */
+      resource: (q) => {
+        const p = requireProject();
+        const reqPath = String(q.get("path") ?? "").trim();
+        if (!reqPath) throw new Error('"path" is required');
+        const resolved = resolveSafeResourceFile(p.dir, reqPath);
+        if (resolved.previewable === "image") {
+          return {
+            path: resolved.relPath,
+            kind: "image",
+            ext: path.extname(resolved.relPath).toLowerCase(),
+            bytes: resolved.bytes,
+            mediaPath: resolved.relPath,
+          };
+        }
+        if (resolved.previewable === "binary") {
+          return {
+            path: resolved.relPath,
+            kind: "binary",
+            ext: path.extname(resolved.relPath).toLowerCase(),
+            bytes: resolved.bytes,
+          };
+        }
+        // Stream only up to MAX_RESOURCE_PREVIEW_BYTES so huge text logs never stall the server.
+        const fd = fs.openSync(resolved.abs, "r");
+        try {
+          const toRead = Math.min(resolved.bytes, MAX_RESOURCE_PREVIEW_BYTES);
+          const buf = Buffer.alloc(toRead);
+          const n = toRead > 0 ? fs.readSync(fd, buf, 0, toRead, 0) : 0;
+          return {
+            path: resolved.relPath,
+            kind: "text",
+            ext: path.extname(resolved.relPath).toLowerCase(),
+            bytes: resolved.bytes,
+            truncated: resolved.bytes > MAX_RESOURCE_PREVIEW_BYTES,
+            content: buf.subarray(0, n).toString("utf8"),
+          };
+        } finally {
+          fs.closeSync(fd);
+        }
       },
       /** One brief version with the diff to the one before (?version=N, default latest). */
       brief: (q) => {
@@ -207,6 +466,7 @@ export function projectRoutes(deps: ProjectRouteDeps): {
               })
           : [];
         const inputs = readInputs(p.dir, { includeOutdated: true }).reverse();
+        const resources = listProjectResources(p.dir, briefOf(p), inputs);
         return {
           project: p.slug,
           inputs,
@@ -215,6 +475,7 @@ export function projectRoutes(deps: ProjectRouteDeps): {
             refs: inputs
               .filter((i) => (i.kind === "source" || i.kind === "asset") && !i.outdated)
               .flatMap((i) => (i.refs ?? []).map((r) => ({ ref: r, input: i.id, text: i.text }))),
+            resources,
           },
           line: state.line,
           lineText: formatLine(state.line),

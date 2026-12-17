@@ -102,6 +102,9 @@ export function presenterRoutes(rt: Runtime): {
     get: {
       "presenter-deck": (q) => {
         const p = requireProject(q.get("project"));
+        const sbV = parseStrictInt(q.get("version"), "version");
+        const voV = parseStrictInt(q.get("vo"), "vo", { allowZero: true });
+        const cueV = parseStrictInt(q.get("cues"), "cues", { allowZero: true });
         const sbVersions = storyboardVersions(p.dir);
         if (!sbVersions.length) {
           return {
@@ -115,9 +118,6 @@ export function presenterRoutes(rt: Runtime): {
             canPolish: Boolean(rt.modelAccess),
           };
         }
-        const sbV = parseStrictInt(q.get("version"), "version");
-        const voV = parseStrictInt(q.get("vo"), "vo", { allowZero: true });
-        const cueV = parseStrictInt(q.get("cues"), "cues", { allowZero: true });
         const cfg = rt.getConfig();
         const aDir = appDir(cfg.root, p.app.slug);
         const deck = buildPresenterDeck(p.dir, {

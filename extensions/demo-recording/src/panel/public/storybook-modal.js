@@ -121,14 +121,15 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
     if (!deckMatchesSelection || !deck || !data) return;
     const targetSb = deck.storyboardVersion;
     const targetVo = voV;
+    const targetCue = cueV;
+    polishCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    polishCtrlRef.current = ctrl;
     try {
       const ok = await confirmCost("presenter-polish", {
         storyboardVersion: targetSb,
       });
-      if (!ok || !mountedRef.current) return;
-      polishCtrlRef.current?.abort();
-      const ctrl = new AbortController();
-      polishCtrlRef.current = ctrl;
+      if (!ok || !mountedRef.current || ctrl.signal.aborted) return;
       setPolishing(true);
       const res = await post(
         "/api/presenter-polish",
@@ -142,7 +143,11 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
       if (!mountedRef.current || ctrl.signal.aborted) return;
       toast(`Saved polished cue sheet v${res.sheet.version} (${res.sheet.model})`, { kind: "ok" });
       const live = selRef.current;
-      if ((!live.sbV || Number(live.sbV) === targetSb) && live.voV === targetVo) {
+      if (
+        (!live.sbV || Number(live.sbV) === targetSb) &&
+        live.voV === targetVo &&
+        live.cueV === targetCue
+      ) {
         setCueV(String(res.sheet.version));
       }
     } catch (e) {

@@ -135,7 +135,7 @@ export function resolveSynthesisForNode(
     if (cur.branchSynthesis) return cur.branchSynthesis;
     cur = cur.parentId ? state.nodes[cur.parentId] : undefined;
   }
-  return state.synthesis;
+  return undefined;
 }
 
 export function summarizeAnswerChoice(selected: string[], answer: string): string {

@@ -637,6 +637,16 @@ export class BriefingHub {
           const treeExpandMatch = pathname.match(/^\/api\/briefings\/([^/]+)\/tree\/expand$/);
           if (treeExpandMatch && method === "POST") {
             const id = decodeURIComponent(treeExpandMatch[1]);
+            // Read request body BEFORE fetching the authoritative store record so concurrent writes
+            // arriving during body parsing are never missed by the expectedTreeUpdatedAt check.
+            const body = (await readJsonBody(req, MAX_SUBMISSION_BYTES)) as {
+              nodeId?: unknown;
+              selected?: unknown;
+              answer?: unknown;
+              forceDynamic?: unknown;
+              expectedTreeUpdatedAt?: unknown;
+              mode?: unknown;
+            };
             const rec = store.get(id);
             if (!rec) {
               sendJson(res, 404, { error: "Briefing not found" });
@@ -655,14 +665,6 @@ export class BriefingHub {
               return;
             }
 
-            const body = (await readJsonBody(req, MAX_SUBMISSION_BYTES)) as {
-              nodeId?: unknown;
-              selected?: unknown;
-              answer?: unknown;
-              forceDynamic?: unknown;
-              expectedTreeUpdatedAt?: unknown;
-              mode?: unknown;
-            };
             const nodeId = typeof body.nodeId === "string" ? body.nodeId.trim() : "";
             const currentTree = rec.draft.decisionTree ?? initDecisionTreeState(treeSpec);
             const currentNode = currentTree.nodes[nodeId];

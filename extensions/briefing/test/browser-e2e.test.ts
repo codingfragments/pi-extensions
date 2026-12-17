@@ -545,7 +545,8 @@ describe("Browser SPA end-to-end (Playwright)", () => {
         onTreeExpandRequest: (req) => {
           llmRound += 1;
           const round = llmRound;
-          const delayMs = round === 1 ? 350 : 120;
+          // Round 2 deliberately exceeds the 450ms autosave debounce (650ms) to prove autosave never collides!
+          const delayMs = round === 1 ? 350 : round === 2 ? 650 : 120;
           setTimeout(() => {
             void treeClient
               .replyTreeExpand(req.briefingId, req.requestId, {
@@ -622,6 +623,9 @@ describe("Browser SPA end-to-end (Playwright)", () => {
           true,
           "Cancel button must notify Pi via tree_expand_cancel",
         );
+        // Focus must be cleanly restored to the active decision card control after modal cancel + rerender
+        const focusedClass = await treePage.evaluate(() => document.activeElement?.className ?? "");
+        assert.match(focusedClass, /tree-expand-btn|tree-answer-textarea/);
         // User's typed answer must STILL be preserved in the textarea after cancelling!
         const preservedText = await treePage.evaluate(
           () =>

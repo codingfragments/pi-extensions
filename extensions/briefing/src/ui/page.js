@@ -66,27 +66,63 @@
         briefingId,
         renderMarkdownHtml: (md) => renderMarkdownHtml(md),
         getLiveNode: (nodeId) => state.draft.decisionTree?.nodes?.[nodeId] || null,
-        getTreeUpdatedAt: () => state.serverTreeUpdatedAt ?? undefined,
+        getLocalVersion: () => state.localVersion,
+        prepareForTreeExpand: async () => {
+          if (state.saveTimer) {
+            clearTimeout(state.saveTimer);
+            state.saveTimer = null;
+          }
+          if (state.savingPromise) {
+            await state.savingPromise;
+          }
+          if (state.localVersion > state.syncedVersion) {
+            await flushDraftSave();
+          }
+          return state.serverTreeUpdatedAt ?? undefined;
+        },
         onNodeDraftChange: (nodeId, patch) => {
           const node = state.draft.decisionTree?.nodes?.[nodeId];
           if (!node) return;
-          node.selected = Array.isArray(patch.selected) ? [...patch.selected] : [];
-          node.answer = typeof patch.answer === "string" ? patch.answer : "";
+          const nextSelected = Array.isArray(patch.selected) ? [...patch.selected] : [];
+          const nextAnswer = typeof patch.answer === "string" ? patch.answer : "";
+          node.selected = nextSelected;
+          node.answer = nextAnswer;
+          const hasContent = nextSelected.length > 0 || nextAnswer.trim().length > 0;
+          node.status = hasContent ? "answered" : "unanswered";
+          // Invalidate previous decisionSummary so edited nodes never submit stale summaries
+          // (historical outgoing edge snapshots remain immutable).
+          node.decisionSummary = undefined;
           node.updatedAt = Date.now();
           state.draft.decisionTree.updatedAt = node.updatedAt;
           scheduleDraftSave();
         },
-        onTreeUpdated: (tree, updatedDraft) => {
-          state.draft.decisionTree = tree;
+        onTreeUpdated: (tree, updatedDraft, dispatchedVersion) => {
           if (typeof tree?.updatedAt === "number") {
             state.serverTreeUpdatedAt = tree.updatedAt;
           }
           if (updatedDraft && typeof updatedDraft.revision === "number") {
             state.draft.revision = Math.max(state.draft.revision || 0, updatedDraft.revision);
           }
-          state.syncedVersion = state.localVersion;
-          persistLocalCache();
-          setSyncText("Saved");
+          const hasNewerLocalEdits =
+            typeof dispatchedVersion === "number" && state.localVersion > dispatchedVersion;
+          if (hasNewerLocalEdits) {
+            // Preserve edits typed while a non-blocking save-only request was in flight!
+            state.draft.decisionTree = mergeDecisionTreesClient(tree, state.draft.decisionTree);
+            state.syncedVersion = Math.max(state.syncedVersion, dispatchedVersion);
+            persistLocalCache();
+            setSyncText("Saving...");
+          } else {
+            state.draft.decisionTree = tree;
+            if (typeof dispatchedVersion === "number") {
+              state.syncedVersion = Math.max(state.syncedVersion, dispatchedVersion);
+            }
+            persistLocalCache();
+            if (state.localVersion > state.syncedVersion) {
+              setSyncText("Saving...");
+            } else {
+              setSyncText("Saved");
+            }
+          }
           renderSidebar();
           renderCurrentScreen();
         },

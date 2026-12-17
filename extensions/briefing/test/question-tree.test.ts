@@ -15,8 +15,10 @@ import {
   validateBriefingSpec,
 } from "../src/schema.ts";
 import {
+  applyLlmExpansion,
   collectTreePath,
   expandTreeNodeWithPiModel,
+  initDecisionTreeState,
   parseLlmTreeResponse,
   resolveSynthesisForNode,
 } from "../src/tree-expander.ts";
@@ -237,6 +239,34 @@ describe("Decision tree schema, cycle detection, and LLM parser", () => {
     assert.equal(capturedReasoning, "low");
     assert.equal(adapterRes.ok, true);
     assert.equal(adapterRes.nextNode?.title, "Refresh Rotation");
+
+    // Branch synthesis isolation: a sibling branch without synthesis must NEVER inherit a sibling's synthesis!
+    const spec = validateBriefingSpec(sampleTreeBriefing("dynamic"));
+    const treeSpec = spec.decisionTree;
+    assert.ok(treeSpec);
+    const seedTree = initDecisionTreeState(treeSpec);
+    const branchA = applyLlmExpansion(treeSpec, seedTree, "root", ["OAuth2 PKCE"], "", {
+      ok: true,
+      decisionSummary: "PKCE",
+      synthesis: "Branch A synthesis only",
+      done: false,
+      nextNode: { title: "Child A", question: "QA?" },
+    });
+    const branchB = applyLlmExpansion(treeSpec, branchA.tree, "root", ["API Keys"], "", {
+      ok: true,
+      decisionSummary: "Keys",
+      done: false,
+      nextNode: { title: "Child B", question: "QB?" },
+    });
+    assert.equal(
+      resolveSynthesisForNode(branchB.tree, branchA.nextNodeId),
+      "Branch A synthesis only",
+    );
+    assert.equal(
+      resolveSynthesisForNode(branchB.tree, branchB.nextNodeId),
+      undefined,
+      "Sibling without synthesis must not leak Branch A synthesis",
+    );
   });
 });
 

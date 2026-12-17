@@ -48,7 +48,7 @@
       if (cur.branchSynthesis) return cur.branchSynthesis;
       cur = cur.parentId ? tree.nodes[cur.parentId] : null;
     }
-    return tree.synthesis;
+    return undefined;
   }
 
   function computeTreeLayout(tree, rootId) {
@@ -228,6 +228,14 @@
       if (busyModal) busyModal.classList.add("hidden");
       if (returnFocusEl && typeof returnFocusEl.focus === "function" && returnFocusEl.isConnected) {
         returnFocusEl.focus();
+      } else {
+        // After rerender detaches the original trigger, restore focus to the active decision card control
+        const fallback =
+          document.querySelector(".tree-expand-btn") ||
+          document.querySelector(".tree-answer-textarea");
+        if (fallback && typeof fallback.focus === "function") {
+          fallback.focus();
+        }
       }
       returnFocusEl = null;
     }
@@ -285,7 +293,6 @@
 
       const mode = options?.mode || "expand";
       const forceDynamic = Boolean(options?.forceDynamic);
-      const expectedTreeUpdatedAt = options?.expectedTreeUpdatedAt;
       pendingNotice = "";
 
       if (mode === "expand") {
@@ -300,6 +307,12 @@
       activeAbort = controller;
 
       try {
+        // Flush any pending/in-flight autosave BEFORE capturing expectedTreeUpdatedAt and dispatching
+        // so this tab's own debounced PUT can never collide with its own in-flight LLM expansion.
+        const expectedTreeUpdatedAt = await deps.prepareForTreeExpand();
+        if (inFlightToken !== myToken || controller.signal.aborted) return;
+        const dispatchedVersion = deps.getLocalVersion();
+
         const res = await fetch(
           `/api/briefings/${encodeURIComponent(deps.briefingId)}/tree/expand`,
           {
@@ -321,7 +334,7 @@
         if (res.status === 409 && data?.code === "tree_conflict" && data.tree) {
           pendingNotice =
             "Another tab updated this decision tree — refreshed to latest graph. Review and click again.";
-          deps.onTreeUpdated(data.tree, data.draft);
+          deps.onTreeUpdated(data.tree, data.draft, dispatchedVersion);
           return;
         }
         if (!res.ok) {
@@ -331,7 +344,7 @@
           pendingNotice = data.notice;
         }
         if (data.tree) {
-          deps.onTreeUpdated(data.tree, data.draft);
+          deps.onTreeUpdated(data.tree, data.draft, dispatchedVersion);
         }
       } catch (err) {
         if (inFlightToken !== myToken) return;
@@ -680,7 +693,6 @@
           }
           void expandNode(activeNodeId, sel, ans, {
             mode: "save",
-            expectedTreeUpdatedAt: deps.getTreeUpdatedAt(),
           });
         });
 
@@ -706,7 +718,6 @@
           void expandNode(activeNodeId, sel, ans, {
             mode: activeNode.terminal ? "save" : "expand",
             forceDynamic,
-            expectedTreeUpdatedAt: deps.getTreeUpdatedAt(),
           });
         });
 

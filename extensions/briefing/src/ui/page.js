@@ -6,6 +6,7 @@
     feedback: null,
     step: 0, // 0..chunks.length-1 are chunks, chunks.length is review
     draft: { revision: 0, step: 0, answers: {}, annotations: [], notes: [], markups: {} },
+    serverTreeUpdatedAt: null,
     localVersion: 0,
     syncedVersion: 0,
     renderGen: 0,
@@ -64,18 +65,35 @@
     ? window.BriefingQuestionTree.create({
         briefingId,
         renderMarkdownHtml: (md) => renderMarkdownHtml(md),
+        getLiveNode: (nodeId) => state.draft.decisionTree?.nodes?.[nodeId] || null,
+        getTreeUpdatedAt: () => state.serverTreeUpdatedAt ?? undefined,
+        onNodeDraftChange: (nodeId, patch) => {
+          const node = state.draft.decisionTree?.nodes?.[nodeId];
+          if (!node) return;
+          node.selected = Array.isArray(patch.selected) ? [...patch.selected] : [];
+          node.answer = typeof patch.answer === "string" ? patch.answer : "";
+          node.updatedAt = Date.now();
+          state.draft.decisionTree.updatedAt = node.updatedAt;
+          scheduleDraftSave();
+        },
         onTreeUpdated: (tree, updatedDraft) => {
           state.draft.decisionTree = tree;
+          if (typeof tree?.updatedAt === "number") {
+            state.serverTreeUpdatedAt = tree.updatedAt;
+          }
           if (updatedDraft && typeof updatedDraft.revision === "number") {
             state.draft.revision = Math.max(state.draft.revision || 0, updatedDraft.revision);
           }
+          state.syncedVersion = state.localVersion;
           persistLocalCache();
           setSyncText("Saved");
           renderSidebar();
           renderCurrentScreen();
         },
-        onTreeNodeSelected: (tree) => {
-          state.draft.decisionTree = tree;
+        onTreeNodeSelected: (nodeId) => {
+          if (!state.draft.decisionTree?.nodes?.[nodeId]) return;
+          state.draft.decisionTree.activeNodeId = nodeId;
+          state.draft.decisionTree.updatedAt = Date.now();
           scheduleDraftSave();
           renderSidebar();
           renderCurrentScreen();
@@ -745,6 +763,9 @@
           // Merge server response with any newer local edits made while PUT was in flight
           state.draft = mergeDraftSnapshots(data.draft, state.draft);
           state.draft.revision = data.draft.revision;
+          if (typeof data.draft.decisionTree?.updatedAt === "number") {
+            state.serverTreeUpdatedAt = data.draft.decisionTree.updatedAt;
+          }
           const afterJson = JSON.stringify({
             answers: state.draft.answers,
             annotations: state.draft.annotations,
@@ -2168,6 +2189,10 @@
         markups: {},
       };
       if (!state.draft.markups) state.draft.markups = {};
+      state.serverTreeUpdatedAt =
+        typeof data.draft?.decisionTree?.updatedAt === "number"
+          ? data.draft.decisionTree.updatedAt
+          : null;
 
       // Merge any unsynced localStorage draft even when server revision is equal
       let restoredDirty = false;

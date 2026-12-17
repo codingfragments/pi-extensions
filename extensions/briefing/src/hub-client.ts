@@ -488,6 +488,7 @@ export class HubClient {
     options: {
       onReady?: () => void;
       onTreeExpandRequest?: (req: TreeExpandRequestPayload) => void;
+      onTreeExpandCancel?: (cancel: { briefingId: string; requestId: string }) => void;
       onError?: (err: unknown) => void;
     } = {},
   ): () => void {
@@ -500,7 +501,10 @@ export class HubClient {
         activeAbort = new AbortController();
         try {
           const origin = await this.ensureHub();
-          const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
+          const params = new URLSearchParams();
+          if (sessionId) params.set("sessionId", sessionId);
+          if (options.onTreeExpandRequest) params.set("expand", "1");
+          const qs = params.toString() ? `?${params.toString()}` : "";
           const res = await fetch(`${origin}/agent/events${qs}`, {
             headers: { Accept: "text/event-stream" },
             signal: activeAbort.signal,
@@ -532,6 +536,16 @@ export class HubClient {
                       options.onTreeExpandRequest?.(parsed);
                     } catch {
                       // Ignore malformed tree expand request.
+                    }
+                  } else if (currentEvent === "tree_expand_cancel") {
+                    try {
+                      const parsed = JSON.parse(dataLines.join("\n")) as {
+                        briefingId: string;
+                        requestId: string;
+                      };
+                      options.onTreeExpandCancel?.(parsed);
+                    } catch {
+                      // Ignore malformed cancel event.
                     }
                   } else {
                     try {

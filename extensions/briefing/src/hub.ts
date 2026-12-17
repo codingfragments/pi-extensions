@@ -47,7 +47,9 @@ import {
   collectTreePath,
   findStaticNextNodeSpec,
   initDecisionTreeState,
+  isTreeAtLimit,
   summarizeAnswerChoice,
+  validateTreeExpandResponsePayload,
 } from "./tree-expander.ts";
 
 export const HUB_PROTOCOL_VERSION = "1.2.0";
@@ -354,9 +356,17 @@ type ManagedMcpSession = {
   inFlight: number;
 };
 
+type SseClient = {
+  res: ServerResponse;
+  sessionId?: string;
+  canExpand: boolean;
+};
+
 type PendingTreeExpansion = {
   briefingId: string;
+  targetClient: SseClient;
   resolve: (res: TreeExpandResponsePayload) => void;
+  cancel: (reason: string) => void;
   timer: ReturnType<typeof setTimeout>;
 };
 
@@ -366,7 +376,7 @@ export class BriefingHub {
   readonly meta: HubMetadata;
   private readonly stateDir: string;
   private readonly releaseLock: () => void;
-  private readonly sseClients = new Set<{ res: ServerResponse; sessionId?: string }>();
+  private readonly sseClients = new Set<SseClient>();
   private readonly mcpTransports = new Map<string, ManagedMcpSession>();
   private readonly pendingTreeExpansions = new Map<string, PendingTreeExpansion>();
   private readonly sweepTimer: ReturnType<typeof setInterval>;
@@ -392,6 +402,12 @@ export class BriefingHub {
 
     this.unsubscribeStore = this.store.subscribe((event) => {
       this.lastActivityAt = Date.now();
+      if (event.type === "cancelled" || event.type === "completed" || event.type === "expired") {
+        this.cancelTreeExpansionsForBriefing(
+          event.briefingId,
+          `Briefing ${event.briefingId} ${event.type}`,
+        );
+      }
       this.broadcastSse(event);
     });
 
@@ -643,7 +659,8 @@ export class BriefingHub {
               nodeId?: unknown;
               selected?: unknown;
               answer?: unknown;
-              forceFork?: unknown;
+              forceDynamic?: unknown;
+              expectedTreeUpdatedAt?: unknown;
               mode?: unknown;
             };
             const nodeId = typeof body.nodeId === "string" ? body.nodeId.trim() : "";
@@ -651,6 +668,19 @@ export class BriefingHub {
             const currentNode = currentTree.nodes[nodeId];
             if (!currentNode) {
               sendJson(res, 404, { error: `Tree node not found: ${nodeId}` });
+              return;
+            }
+            if (
+              typeof body.expectedTreeUpdatedAt === "number" &&
+              Number.isFinite(body.expectedTreeUpdatedAt) &&
+              currentTree.updatedAt !== body.expectedTreeUpdatedAt
+            ) {
+              sendJson(res, 409, {
+                error: "Decision tree was updated in another tab",
+                code: "tree_conflict",
+                tree: currentTree,
+                draft: rec.draft,
+              });
               return;
             }
 
@@ -684,9 +714,10 @@ export class BriefingHub {
             }
 
             const actionMode = body.mode === "save" ? "save" : "expand";
-            const forceFork = Boolean(body.forceFork);
+            const forceDynamic = Boolean(body.forceDynamic);
+            const baseTreeUpdatedAt = currentTree.updatedAt;
 
-            // 1. Save-only mode (record answer without expanding next level)
+            // 1. Save-only mode or terminal node (record answer without expanding next level)
             if (actionMode === "save" || currentNode.terminal) {
               const now = Date.now();
               const branchLabel = summarizeAnswerChoice(selected, answer);
@@ -717,8 +748,8 @@ export class BriefingHub {
               return;
             }
 
-            // 2. Static branch match (static or hybrid mode when not forcing a dynamic fork)
-            if (!forceFork) {
+            // 2. Static branch match: ALWAYS honored in static mode; honored in hybrid mode unless forceDynamic
+            if (treeSpec.mode === "static" || !forceDynamic) {
               const staticNext = findStaticNextNodeSpec(treeSpec, currentNode, selected, answer);
               if (staticNext) {
                 const applied = applyStaticBranch(
@@ -735,7 +766,8 @@ export class BriefingHub {
                   draft: saved.draft,
                   nextNodeId: applied.nextNodeId,
                   mode: "static",
-                  done: Boolean(staticNext.terminal),
+                  done: applied.done,
+                  ...(applied.notice ? { notice: applied.notice } : {}),
                 });
                 return;
               }
@@ -772,8 +804,48 @@ export class BriefingHub {
               return;
             }
 
-            // 4. Dynamic LLM pass via live Pi SSE expander for this briefing's session
-            if (!hub || !hub.hasSseClientForSession(rec.sessionId)) {
+            // 4. Enforce depth and runtime node limits centrally BEFORE dispatching to LLM
+            const limitCheck = isTreeAtLimit(treeSpec, currentTree, currentNode);
+            if (limitCheck.atLimit) {
+              const now = Date.now();
+              const branchLabel = summarizeAnswerChoice(selected, answer);
+              const synthesis = `Concluded at ${currentNode.title}: ${branchLabel}`;
+              const nextTree = {
+                ...currentTree,
+                activeNodeId: nodeId,
+                nodes: {
+                  ...currentTree.nodes,
+                  [nodeId]: {
+                    ...currentNode,
+                    selected,
+                    answer,
+                    decisionSummary: branchLabel,
+                    branchSynthesis: synthesis,
+                    status: "answered" as const,
+                    updatedAt: now,
+                  },
+                },
+                synthesis,
+                updatedAt: now,
+              };
+              const saved = store.updateDecisionTree(id, nextTree);
+              sendJson(res, 200, {
+                tree: saved.tree,
+                draft: saved.draft,
+                nextNodeId: nodeId,
+                mode: "saved",
+                done: true,
+                notice: limitCheck.reason,
+              });
+              return;
+            }
+
+            // 5. Dynamic LLM pass ONLY for Pi-owned briefings with an expansion-capable matching session SSE client
+            const expanderClient =
+              rec.harness === "pi" && rec.sessionId
+                ? hub?.findExpanderClient(rec.sessionId)
+                : undefined;
+            if (!hub || !expanderClient) {
               const now = Date.now();
               const branchLabel = summarizeAnswerChoice(selected, answer);
               const nextTree = {
@@ -838,12 +910,12 @@ export class BriefingHub {
 
             const timeoutMs = options.treeExpandTimeoutMs ?? DEFAULT_TREE_EXPAND_TIMEOUT_MS;
             const reply = await hub.requestTreeExpansion(
-              rec.sessionId,
+              expanderClient,
               expandPayload,
               timeoutMs,
-              req,
+              res,
             );
-            if (res.writableEnded) return;
+            if (res.writableEnded || res.destroyed) return;
 
             if (!reply.ok) {
               const status = reply.error === "Tree expansion timed out" ? 504 : 502;
@@ -851,7 +923,7 @@ export class BriefingHub {
               return;
             }
 
-            // Re-read latest record in case another tab modified unrelated fields while LLM ran
+            // Re-read latest record and verify optimistic tree concurrency precondition!
             const freshRec = store.get(id);
             if (!freshRec || freshRec.status !== "active") {
               sendJson(res, 409, {
@@ -861,14 +933,24 @@ export class BriefingHub {
               return;
             }
             const baseTree = freshRec.draft.decisionTree ?? currentTree;
-            const applied = applyLlmExpansion(baseTree, nodeId, selected, answer, reply);
+            if (baseTree.updatedAt !== baseTreeUpdatedAt) {
+              sendJson(res, 409, {
+                error: "Decision tree changed in another tab while expanding",
+                code: "tree_conflict",
+                tree: baseTree,
+                draft: freshRec.draft,
+              });
+              return;
+            }
+            const applied = applyLlmExpansion(treeSpec, baseTree, nodeId, selected, answer, reply);
             const saved = store.updateDecisionTree(id, applied.tree);
             sendJson(res, 200, {
               tree: saved.tree,
               draft: saved.draft,
               nextNodeId: applied.nextNodeId,
               mode: "llm",
-              done: Boolean(reply.done),
+              done: applied.done,
+              ...(applied.notice ? { notice: applied.notice } : {}),
             });
             return;
           }
@@ -1012,6 +1094,7 @@ export class BriefingHub {
         if (pathname.startsWith("/agent/")) {
           if (method === "GET" && pathname === "/agent/events") {
             const sessionFilter = parsedUrl.searchParams.get("sessionId") || undefined;
+            const canExpand = parsedUrl.searchParams.get("expand") === "1";
             res.writeHead(200, {
               "Content-Type": "text/event-stream; charset=utf-8",
               "Cache-Control": "no-cache, no-transform",
@@ -1021,7 +1104,7 @@ export class BriefingHub {
             res.write(
               `event: ready\ndata: ${JSON.stringify({ ok: true, instanceId, origin })}\n\n`,
             );
-            const client = { res, sessionId: sessionFilter };
+            const client: SseClient = { res, sessionId: sessionFilter, canExpand };
             hub?.sseClients.add(client);
             req.on("close", () => {
               hub?.sseClients.delete(client);
@@ -1074,11 +1157,14 @@ export class BriefingHub {
           if (agentTreeReplyMatch && method === "POST") {
             const id = decodeURIComponent(agentTreeReplyMatch[1]);
             const requestId = decodeURIComponent(agentTreeReplyMatch[2]);
-            const body = (await readJsonBody(
-              req,
-              MAX_SUBMISSION_BYTES,
-            )) as TreeExpandResponsePayload;
-            const matched = hub?.resolveTreeExpansion(id, requestId, body) ?? false;
+            const rawBody = await readJsonBody(req, MAX_SUBMISSION_BYTES);
+            let validatedReply: TreeExpandResponsePayload;
+            try {
+              validatedReply = validateTreeExpandResponsePayload(rawBody);
+            } catch (err) {
+              throw new ValidationError(err instanceof Error ? err.message : String(err));
+            }
+            const matched = hub?.resolveTreeExpansion(id, requestId, validatedReply) ?? false;
             if (!matched) {
               sendJson(res, 404, { error: "Tree expansion request not found or already settled" });
               return;
@@ -1288,62 +1374,81 @@ export class BriefingHub {
     }
   }
 
-  private hasSseClientForSession(sessionId?: string): boolean {
+  private findExpanderClient(sessionId: string): SseClient | undefined {
     for (const client of this.sseClients) {
-      if (!client.sessionId || !sessionId || client.sessionId === sessionId) {
-        return true;
+      if (client.canExpand && client.sessionId === sessionId) {
+        return client;
       }
     }
-    return false;
+    return undefined;
+  }
+
+  private notifyTreeExpandCancel(client: SseClient, briefingId: string, requestId: string): void {
+    try {
+      client.res.write(
+        `event: tree_expand_cancel\ndata: ${JSON.stringify({ briefingId, requestId })}\n\n`,
+      );
+    } catch {
+      this.sseClients.delete(client);
+    }
+  }
+
+  private cancelTreeExpansionsForBriefing(briefingId: string, reason: string): void {
+    for (const [reqId, entry] of this.pendingTreeExpansions.entries()) {
+      if (entry.briefingId !== briefingId) continue;
+      entry.cancel(reason);
+      this.pendingTreeExpansions.delete(reqId);
+    }
   }
 
   private requestTreeExpansion(
-    sessionId: string | undefined,
+    targetClient: SseClient,
     payload: TreeExpandRequestPayload,
     timeoutMs: number,
-    req: IncomingMessage,
+    res: ServerResponse,
   ): Promise<TreeExpandResponsePayload> {
     return new Promise<TreeExpandResponsePayload>((resolve) => {
       let settled = false;
-      const finish = (result: TreeExpandResponsePayload) => {
+      const finish = (result: TreeExpandResponsePayload, notifyAgentCancel: boolean) => {
         if (settled) return;
         settled = true;
+        res.off("close", onResponseClose);
         const entry = this.pendingTreeExpansions.get(payload.requestId);
         if (entry) {
           clearTimeout(entry.timer);
           this.pendingTreeExpansions.delete(payload.requestId);
         }
+        if (notifyAgentCancel) {
+          this.notifyTreeExpandCancel(targetClient, payload.briefingId, payload.requestId);
+        }
         resolve(result);
       };
 
+      const onResponseClose = () => {
+        if (!res.writableEnded) {
+          finish({ ok: false, error: "Client cancelled expansion" }, true);
+        }
+      };
+
       const timer = setTimeout(() => {
-        finish({ ok: false, error: "Tree expansion timed out" });
+        finish({ ok: false, error: "Tree expansion timed out" }, true);
       }, timeoutMs);
 
       this.pendingTreeExpansions.set(payload.requestId, {
         briefingId: payload.briefingId,
-        resolve: finish,
+        targetClient,
+        resolve: (reply) => finish(reply, false),
+        cancel: (reason) => finish({ ok: false, error: reason }, true),
         timer,
       });
 
-      req.on("close", () => {
-        finish({ ok: false, error: "Client cancelled expansion" });
-      });
+      res.on("close", onResponseClose);
 
-      const sseFrame = `event: tree_expand_request\ndata: ${JSON.stringify(payload)}\n\n`;
-      let delivered = false;
-      for (const client of this.sseClients) {
-        if (client.sessionId && sessionId && client.sessionId !== sessionId) continue;
-        try {
-          client.res.write(sseFrame);
-          delivered = true;
-          break;
-        } catch {
-          this.sseClients.delete(client);
-        }
-      }
-      if (!delivered) {
-        finish({ ok: false, error: "No reachable Pi session connected" });
+      try {
+        targetClient.res.write(`event: tree_expand_request\ndata: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        this.sseClients.delete(targetClient);
+        finish({ ok: false, error: "Owning Pi session disconnected" }, false);
       }
     });
   }
@@ -1384,7 +1489,7 @@ export class BriefingHub {
 
     for (const pending of this.pendingTreeExpansions.values()) {
       clearTimeout(pending.timer);
-      pending.resolve({ ok: false, error: "Briefing hub shutting down" });
+      pending.cancel("Briefing hub shutting down");
     }
     this.pendingTreeExpansions.clear();
 

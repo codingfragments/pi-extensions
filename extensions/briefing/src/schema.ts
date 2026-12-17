@@ -99,6 +99,7 @@ export type DecisionTreeNodeState = {
   selected: string[];
   answer: string;
   decisionSummary?: string;
+  branchSynthesis?: string;
   status: "unanswered" | "answered";
   source: "seed" | "static" | "llm";
   depth: number;
@@ -109,6 +110,9 @@ export type DecisionTreeEdge = {
   from: string;
   to: string;
   label?: string;
+  parentSelected?: string[];
+  parentAnswer?: string;
+  parentDecisionSummary?: string;
 };
 
 export type DecisionTreeState = {
@@ -792,7 +796,9 @@ function validateDecisionTreeSpec(raw: unknown, path: string): DecisionTreeSpec 
       `${path}.rootId ${JSON.stringify(rootId)} not found in ${path}.nodes`,
     );
   }
+  const nodeById = new Map<string, DecisionTreeNodeSpec>();
   for (const node of nodes) {
+    nodeById.set(node.id, node);
     for (const opt of node.options ?? []) {
       if (opt.nextNodeId && !seenIds.has(opt.nextNodeId)) {
         throw new ValidationError(
@@ -800,6 +806,27 @@ function validateDecisionTreeSpec(raw: unknown, path: string): DecisionTreeSpec 
         );
       }
     }
+  }
+
+  // Reject static cycles via 3-color DFS so static branching cannot loop infinitely.
+  const color = new Map<string, 0 | 1 | 2>();
+  const dfsCycle = (id: string) => {
+    color.set(id, 1);
+    const n = nodeById.get(id);
+    for (const opt of n?.options ?? []) {
+      if (!opt.nextNodeId) continue;
+      const c = color.get(opt.nextNodeId) ?? 0;
+      if (c === 1) {
+        throw new ValidationError(
+          `Static cycle detected in ${path}.nodes involving ${JSON.stringify(id)} -> ${JSON.stringify(opt.nextNodeId)}`,
+        );
+      }
+      if (c === 0) dfsCycle(opt.nextNodeId);
+    }
+    color.set(id, 2);
+  };
+  for (const node of nodes) {
+    if ((color.get(node.id) ?? 0) === 0) dfsCycle(node.id);
   }
 
   return {
@@ -1566,7 +1593,10 @@ export function summarizeFeedback(feedback: BriefingFeedback): string {
   const answered = feedback.questions.filter((q) => q.status === "answered").length;
   const unresolved = feedback.questions.length - answered;
   const markupCount = feedback.visualMarkups?.length ?? 0;
-  const treeSteps = feedback.decisionTree?.activePath.length ?? 0;
+  const treeSteps =
+    feedback.decisionTree?.activePath.filter(
+      (s) => s.selected.length > 0 || s.answer.trim().length > 0,
+    ).length ?? 0;
   const parts = [
     `${answered} answered`,
     `${unresolved} unresolved`,

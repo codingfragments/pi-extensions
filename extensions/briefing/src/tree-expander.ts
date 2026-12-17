@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+  type DecisionTreeEdge,
   type DecisionTreeNodeSpec,
   type DecisionTreeNodeState,
   type DecisionTreeOption,
@@ -52,6 +53,8 @@ export type TreeExpandResponsePayload = {
   };
 };
 
+export const MAX_RUNTIME_TREE_NODES = MAX_TREE_NODES * 2;
+
 export function initDecisionTreeState(spec: DecisionTreeSpec): DecisionTreeState {
   const root = spec.nodes.find((n) => n.id === spec.rootId) ?? spec.nodes[0];
   const now = Date.now();
@@ -78,6 +81,10 @@ export function initDecisionTreeState(spec: DecisionTreeSpec): DecisionTreeState
   };
 }
 
+/**
+ * Reconstructs the root-to-target path using immutable edge snapshots for every ancestor
+ * so backtracking and forking a parent node never corrupts an older branch's history.
+ */
 export function collectTreePath(
   state: DecisionTreeState,
   targetNodeId: string,
@@ -91,14 +98,44 @@ export function collectTreePath(
     cur = cur.parentId ? state.nodes[cur.parentId] : undefined;
   }
   chain.reverse();
-  return chain.map((n) => ({
-    nodeId: n.id,
-    title: n.title,
-    question: n.question,
-    selected: n.selected,
-    answer: n.answer,
-    ...(n.decisionSummary ? { decisionSummary: n.decisionSummary } : {}),
-  }));
+
+  const edgeByPair = new Map<string, DecisionTreeEdge>();
+  for (const e of state.edges) {
+    edgeByPair.set(`${e.from}->${e.to}`, e);
+  }
+
+  return chain.map((node, idx) => {
+    const nextNode = chain[idx + 1];
+    const outgoing = nextNode ? edgeByPair.get(`${node.id}->${nextNode.id}`) : undefined;
+    const selected = outgoing?.parentSelected ? [...outgoing.parentSelected] : [...node.selected];
+    const answer = outgoing?.parentAnswer !== undefined ? outgoing.parentAnswer : node.answer;
+    const decisionSummary =
+      outgoing?.parentDecisionSummary !== undefined
+        ? outgoing.parentDecisionSummary
+        : node.decisionSummary;
+    return {
+      nodeId: node.id,
+      title: node.title,
+      question: node.question,
+      selected,
+      answer,
+      ...(decisionSummary ? { decisionSummary } : {}),
+    };
+  });
+}
+
+export function resolveSynthesisForNode(
+  state: DecisionTreeState,
+  targetNodeId: string,
+): string | undefined {
+  const visited = new Set<string>();
+  let cur: DecisionTreeNodeState | undefined = state.nodes[targetNodeId];
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    if (cur.branchSynthesis) return cur.branchSynthesis;
+    cur = cur.parentId ? state.nodes[cur.parentId] : undefined;
+  }
+  return state.synthesis;
 }
 
 export function summarizeAnswerChoice(selected: string[], answer: string): string {
@@ -124,13 +161,31 @@ export function findStaticNextNodeSpec(
   answer: string,
 ): DecisionTreeNodeSpec | undefined {
   if (spec.mode === "dynamic") return undefined;
-  // In hybrid mode, if the user wrote a custom override alongside or instead of a choice,
-  // prefer dynamic LLM expansion when available unless an exact single static option matches without custom text.
+  // In hybrid mode, if the user supplied custom rationale text, prefer dynamic LLM expansion;
+  // in static mode, always honor matching static nextNodeId targets.
   if (spec.mode === "hybrid" && answer.trim().length > 0) return undefined;
   if (selected.length !== 1) return undefined;
   const chosen = (currentNode.options ?? []).find((o) => o.label === selected[0]);
   if (!chosen?.nextNodeId) return undefined;
   return spec.nodes.find((n) => n.id === chosen.nextNodeId);
+}
+
+export function isTreeAtLimit(
+  spec: DecisionTreeSpec,
+  state: DecisionTreeState,
+  node: DecisionTreeNodeState,
+): { atLimit: boolean; reason?: string } {
+  const maxDepth = Math.min(MAX_TREE_DEPTH, Math.max(1, spec.maxDepth ?? 4));
+  if (node.depth + 1 >= maxDepth) {
+    return { atLimit: true, reason: `Reached maximum decision depth (${maxDepth}).` };
+  }
+  if (Object.keys(state.nodes).length >= MAX_RUNTIME_TREE_NODES) {
+    return {
+      atLimit: true,
+      reason: `Reached maximum explored tree node limit (${MAX_RUNTIME_TREE_NODES}).`,
+    };
+  }
+  return { atLimit: false };
 }
 
 export function applyStaticBranch(
@@ -140,49 +195,90 @@ export function applyStaticBranch(
   selected: string[],
   answer: string,
   targetSpec: DecisionTreeNodeSpec,
-): { tree: DecisionTreeState; nextNodeId: string } {
+): { tree: DecisionTreeState; nextNodeId: string; done: boolean; notice?: string } {
   const now = Date.now();
   const nodes: Record<string, DecisionTreeNodeState> = { ...state.nodes };
   const edges = [...state.edges];
   const parent = nodes[nodeId];
   if (!parent) throw new Error(`Tree node not found: ${nodeId}`);
 
-  const branchLabel = summarizeAnswerChoice(selected, answer);
-  const updatedParent: DecisionTreeNodeState = {
+  const trimmedAnswer = answer.trim();
+  const branchLabel = summarizeAnswerChoice(selected, trimmedAnswer);
+
+  // Enforce depth and node limits centrally before creating any static child.
+  const limit = isTreeAtLimit(spec, state, parent);
+  if (limit.atLimit) {
+    const synthesis = `Concluded at ${parent.title}: ${branchLabel}`;
+    nodes[nodeId] = {
+      ...parent,
+      selected: [...selected],
+      answer: trimmedAnswer,
+      decisionSummary: branchLabel,
+      branchSynthesis: synthesis,
+      status: "answered",
+      updatedAt: now,
+    };
+    return {
+      tree: {
+        activeNodeId: nodeId,
+        nodes,
+        edges,
+        synthesis,
+        updatedAt: now,
+      },
+      nextNodeId: nodeId,
+      done: true,
+      notice: limit.reason,
+    };
+  }
+
+  nodes[nodeId] = {
     ...parent,
     selected: [...selected],
-    answer: answer.trim(),
-    decisionSummary: parent.decisionSummary ?? branchLabel,
+    answer: trimmedAnswer,
+    decisionSummary: branchLabel,
     status: "answered",
     updatedAt: now,
   };
-  nodes[nodeId] = updatedParent;
 
-  // Reuse an already-attached child matching this static target if it already exists under parent;
-  // otherwise instantiate a fresh branch node (allowing safe re-entry on forks without cycles).
+  // Reuse an already-attached static branch only if both label and exact parent answer match.
   const existingEdge = edges.find(
     (e) =>
       e.from === nodeId &&
       (e.to === targetSpec.id || nodes[e.to]?.title === targetSpec.title) &&
-      e.label === branchLabel,
+      e.label === branchLabel &&
+      (e.parentAnswer ?? "") === trimmedAnswer,
   );
   if (existingEdge && nodes[existingEdge.to]) {
+    const targetNode = nodes[existingEdge.to];
+    const synthesis = resolveSynthesisForNode({ ...state, nodes, edges }, targetNode.id);
     return {
       tree: {
-        ...state,
         activeNodeId: existingEdge.to,
         nodes,
         edges,
+        ...(synthesis ? { synthesis } : {}),
         updatedAt: now,
       },
       nextNodeId: existingEdge.to,
+      done: Boolean(targetNode.terminal),
     };
   }
 
   const childId = nodes[targetSpec.id]
     ? nextUniqueNodeId({ ...state, nodes }, targetSpec.id)
     : targetSpec.id;
-  const childNode: DecisionTreeNodeState = {
+  const edge: DecisionTreeEdge = {
+    from: nodeId,
+    to: childId,
+    label: branchLabel,
+    parentSelected: [...selected],
+    parentAnswer: trimmedAnswer,
+    parentDecisionSummary: branchLabel,
+  };
+  edges.push(edge);
+
+  const tentativeChild: DecisionTreeNodeState = {
     id: childId,
     parentId: nodeId,
     branchLabel,
@@ -199,8 +295,7 @@ export function applyStaticBranch(
     depth: parent.depth + 1,
     updatedAt: now,
   };
-  nodes[childId] = childNode;
-  edges.push({ from: nodeId, to: childId, label: branchLabel });
+  nodes[childId] = tentativeChild;
 
   const path = collectTreePath({ ...state, nodes, edges }, childId);
   const synthesis =
@@ -209,6 +304,9 @@ export function applyStaticBranch(
       .filter((p) => p.decisionSummary)
       .map((p) => `${p.title}: ${p.decisionSummary}`)
       .join(" → ")}`;
+  if (synthesis) {
+    nodes[childId] = { ...tentativeChild, branchSynthesis: synthesis };
+  }
 
   return {
     tree: {
@@ -219,35 +317,46 @@ export function applyStaticBranch(
       updatedAt: now,
     },
     nextNodeId: childId,
+    done: Boolean(targetSpec.terminal),
   };
 }
 
 export function applyLlmExpansion(
+  spec: DecisionTreeSpec,
   state: DecisionTreeState,
   nodeId: string,
   selected: string[],
   answer: string,
   response: TreeExpandResponsePayload,
-): { tree: DecisionTreeState; nextNodeId: string } {
+): { tree: DecisionTreeState; nextNodeId: string; done: boolean; notice?: string } {
   const now = Date.now();
   const nodes: Record<string, DecisionTreeNodeState> = { ...state.nodes };
   const edges = [...state.edges];
   const parent = nodes[nodeId];
   if (!parent) throw new Error(`Tree node not found: ${nodeId}`);
 
-  const branchLabel = summarizeAnswerChoice(selected, answer);
-  const decisionSummary = response.decisionSummary?.trim() || branchLabel;
+  const trimmedAnswer = answer.trim();
+  const branchLabel = summarizeAnswerChoice(selected, trimmedAnswer);
+  const decisionSummary = (response.decisionSummary?.trim() || branchLabel).slice(0, 240);
+  const branchSynthesis = response.synthesis?.trim()
+    ? response.synthesis.trim().slice(0, 2000)
+    : resolveSynthesisForNode(state, nodeId);
+
+  const limit = isTreeAtLimit(spec, state, parent);
+  const canCreateChild = !response.done && Boolean(response.nextNode) && !limit.atLimit;
+
   nodes[nodeId] = {
     ...parent,
     selected: [...selected],
-    answer: answer.trim(),
-    decisionSummary: decisionSummary.slice(0, 240),
+    answer: trimmedAnswer,
+    decisionSummary,
+    ...(branchSynthesis && !canCreateChild ? { branchSynthesis } : {}),
     status: "answered",
     updatedAt: now,
   };
 
   let activeNodeId = nodeId;
-  if (!response.done && response.nextNode && Object.keys(nodes).length < MAX_TREE_NODES * 2) {
+  if (canCreateChild && response.nextNode) {
     const childId = nextUniqueNodeId({ ...state, nodes }, "n");
     const next = response.nextNode;
     nodes[childId] = {
@@ -261,6 +370,7 @@ export function applyLlmExpansion(
         ? { options: next.options.slice(0, MAX_OPTIONS) }
         : {}),
       ...(next.multiSelect ? { multiSelect: true } : {}),
+      ...(branchSynthesis ? { branchSynthesis } : {}),
       selected: [],
       answer: "",
       status: "unanswered",
@@ -268,7 +378,14 @@ export function applyLlmExpansion(
       depth: parent.depth + 1,
       updatedAt: now,
     };
-    edges.push({ from: nodeId, to: childId, label: branchLabel.slice(0, 90) });
+    edges.push({
+      from: nodeId,
+      to: childId,
+      label: branchLabel.slice(0, 90),
+      parentSelected: [...selected],
+      parentAnswer: trimmedAnswer,
+      parentDecisionSummary: decisionSummary,
+    });
     activeNodeId = childId;
   }
 
@@ -277,57 +394,68 @@ export function applyLlmExpansion(
       activeNodeId,
       nodes,
       edges,
-      ...(response.synthesis?.trim()
-        ? { synthesis: response.synthesis.trim().slice(0, 2000) }
-        : state.synthesis
-          ? { synthesis: state.synthesis }
-          : {}),
+      ...(branchSynthesis ? { synthesis: branchSynthesis } : {}),
       updatedAt: now,
     },
     nextNodeId: activeNodeId,
+    done: !canCreateChild,
+    ...(limit.atLimit && !response.done ? { notice: limit.reason } : {}),
   };
 }
 
-export function parseLlmTreeResponse(rawText: string): TreeExpandResponsePayload {
-  let cleaned = rawText.trim();
-  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch) cleaned = fenceMatch[1].trim();
-  const firstBrace = cleaned.indexOf("{");
-  const lastBrace = cleaned.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+export function validateTreeExpandResponsePayload(raw: unknown): TreeExpandResponsePayload {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Tree expansion reply must be a JSON object");
   }
-  const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("LLM response was not a JSON object");
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.ok !== "boolean") {
+    throw new Error("Tree expansion reply requires boolean `ok`");
   }
-
+  if (!obj.ok) {
+    return {
+      ok: false,
+      error:
+        typeof obj.error === "string" && obj.error.trim()
+          ? obj.error.trim().slice(0, 500)
+          : "Dynamic tree expansion failed",
+    };
+  }
+  if (obj.done !== undefined && typeof obj.done !== "boolean") {
+    throw new Error("Tree expansion reply `done` must be a boolean");
+  }
+  const done = obj.done === true;
   const decisionSummary =
-    typeof parsed.decisionSummary === "string" && parsed.decisionSummary.trim()
-      ? parsed.decisionSummary.trim().slice(0, 240)
+    typeof obj.decisionSummary === "string" && obj.decisionSummary.trim()
+      ? obj.decisionSummary.trim().slice(0, 240)
       : undefined;
   const synthesis =
-    typeof parsed.synthesis === "string" && parsed.synthesis.trim()
-      ? parsed.synthesis.trim().slice(0, 2000)
+    typeof obj.synthesis === "string" && obj.synthesis.trim()
+      ? obj.synthesis.trim().slice(0, 2000)
       : undefined;
-  const done = Boolean(parsed.done);
 
   let nextNode: TreeExpandResponsePayload["nextNode"];
-  if (
-    !done &&
-    parsed.nextNode &&
-    typeof parsed.nextNode === "object" &&
-    !Array.isArray(parsed.nextNode)
-  ) {
-    const n = parsed.nextNode as Record<string, unknown>;
+  if (!done) {
+    if (!obj.nextNode || typeof obj.nextNode !== "object" || Array.isArray(obj.nextNode)) {
+      throw new Error("Tree expansion reply must provide `nextNode` when `done` is not true");
+    }
+    const n = obj.nextNode as Record<string, unknown>;
     const title = typeof n.title === "string" ? n.title.trim() : "";
     const question = typeof n.question === "string" ? n.question.trim() : "";
-    if (title && question) {
-      const context =
-        typeof n.context === "string" && n.context.trim() ? n.context.trim() : undefined;
-      const multiSelect = typeof n.multiSelect === "boolean" ? n.multiSelect : undefined;
-      let options: DecisionTreeOption[] | undefined;
-      if (Array.isArray(n.options) && n.options.length >= 2) {
+    if (!title || !question) {
+      throw new Error("Tree expansion `nextNode` requires non-empty `title` and `question`");
+    }
+    const context =
+      typeof n.context === "string" && n.context.trim() ? n.context.trim() : undefined;
+    const multiSelect = typeof n.multiSelect === "boolean" ? n.multiSelect : undefined;
+    let options: DecisionTreeOption[] | undefined;
+    if (n.options !== undefined && n.options !== null) {
+      if (!Array.isArray(n.options)) {
+        throw new Error("Tree expansion `nextNode.options` must be an array");
+      }
+      if (n.options.length > 0 && n.options.length < 2) {
+        throw new Error("Tree expansion `nextNode.options` must have at least 2 options");
+      }
+      if (n.options.length >= 2) {
         const seen = new Set<string>();
         const cleanedOpts: DecisionTreeOption[] = [];
         for (const rawOpt of n.options.slice(0, MAX_OPTIONS)) {
@@ -354,25 +482,46 @@ export function parseLlmTreeResponse(rawText: string): TreeExpandResponsePayload
             ...(recommended ? { recommended: true } : {}),
           });
         }
-        if (cleanedOpts.length >= 2) options = cleanedOpts;
+        if (cleanedOpts.length < 2) {
+          throw new Error(
+            "Tree expansion `nextNode.options` must contain at least 2 distinct labels",
+          );
+        }
+        options = cleanedOpts;
       }
-      nextNode = {
-        title: title.slice(0, 120),
-        question: question.slice(0, 1000),
-        ...(context ? { context: context.slice(0, 2000) } : {}),
-        ...(options ? { options } : {}),
-        ...(multiSelect ? { multiSelect: true } : {}),
-      };
     }
+    nextNode = {
+      title: title.slice(0, 120),
+      question: question.slice(0, 1000),
+      ...(context ? { context: context.slice(0, 2000) } : {}),
+      ...(options ? { options } : {}),
+      ...(multiSelect ? { multiSelect: true } : {}),
+    };
   }
 
   return {
     ok: true,
     ...(decisionSummary ? { decisionSummary } : {}),
     ...(synthesis ? { synthesis } : {}),
-    done: done || !nextNode,
+    done,
     ...(nextNode ? { nextNode } : {}),
   };
+}
+
+export function parseLlmTreeResponse(rawText: string): TreeExpandResponsePayload {
+  let cleaned = rawText.trim();
+  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch) cleaned = fenceMatch[1].trim();
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  }
+  const parsed: unknown = JSON.parse(cleaned);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("LLM response was not a JSON object");
+  }
+  return validateTreeExpandResponsePayload({ ok: true, ...(parsed as Record<string, unknown>) });
 }
 
 export async function expandTreeNodeWithPiModel(

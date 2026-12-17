@@ -533,31 +533,47 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       });
       const treeClient = new HubClient(treeCfg);
       let llmRound = 0;
+      let sseReady = false;
+      let cancelledByBrowser = false;
       const stopTreeSse = treeClient.subscribeEvents("e2e-tree", () => {}, {
+        onReady: () => {
+          sseReady = true;
+        },
+        onTreeExpandCancel: () => {
+          cancelledByBrowser = true;
+        },
         onTreeExpandRequest: (req) => {
           llmRound += 1;
           const round = llmRound;
+          const delayMs = round === 1 ? 350 : 120;
           setTimeout(() => {
-            void treeClient.replyTreeExpand(req.briefingId, req.requestId, {
-              ok: true,
-              decisionSummary: `LLM summary #${round}`,
-              synthesis: `Live synthesis after round ${round}`,
-              done: false,
-              nextNode: {
-                title: `Dynamic Level ${round}`,
-                question: `Dynamic follow-up #${round} based on ${req.answer || req.selected.join(", ")}?`,
-                options: [
-                  { label: `Dynamic A${round}`, recommended: true },
-                  { label: `Dynamic B${round}` },
-                ],
-              },
-            });
-          }, 90);
+            void treeClient
+              .replyTreeExpand(req.briefingId, req.requestId, {
+                ok: true,
+                decisionSummary: `LLM summary #${round}`,
+                synthesis: `Live synthesis after round ${round}`,
+                done: false,
+                nextNode: {
+                  title: `Dynamic Level ${round}`,
+                  question: `Dynamic follow-up #${round} based on ${req.answer || req.selected.join(", ")}?`,
+                  options: [
+                    { label: `Dynamic A${round}`, recommended: true },
+                    { label: `Dynamic B${round}` },
+                  ],
+                },
+              })
+              .catch(() => {});
+          }, delayMs);
         },
       });
 
       try {
-        await new Promise((r) => setTimeout(r, 120));
+        const sseDeadline = Date.now() + 2_000;
+        while (!sseReady && Date.now() < sseDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(sseReady, true, "Tree SSE client should connect");
+
         const treeRec = hub.store.create(extractedDemo.spec, {
           sessionId: "e2e-tree",
           harness: "pi",
@@ -579,16 +595,49 @@ describe("Browser SPA end-to-end (Playwright)", () => {
           () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 2,
         );
 
-        // 13b. Dynamic LLM pass on canary-gate -> shows modal busy dialog & adds 3rd node + synthesis banner!
+        // 13b. Dynamic LLM pass -> assert blocking modal (#tree-busy-modal) IS visible, background is inert,
+        // and Cancel aborts the request while preserving the user's typed answer!
         await treePage.click(".tree-active-card .option-card >> nth=0");
         await treePage.fill(".tree-answer-textarea", "Strict p99 budget for search-idx");
+        await treePage.click(".tree-expand-btn");
+        await treePage.waitForSelector("#tree-busy-modal:not(.hidden)");
+        const workspaceInert = await treePage.evaluate(() =>
+          Boolean(
+            (document.querySelector(".workspace") as HTMLElement & { inert?: boolean })?.inert,
+          ),
+        );
+        assert.equal(
+          workspaceInert,
+          true,
+          "Background workspace must be inert while busy modal is open",
+        );
+        await treePage.click("#btn-tree-busy-cancel");
+        await treePage.waitForSelector("#tree-busy-modal", { state: "hidden" });
+        const cancelDeadline = Date.now() + 2_000;
+        while (!cancelledByBrowser && Date.now() < cancelDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(
+          cancelledByBrowser,
+          true,
+          "Cancel button must notify Pi via tree_expand_cancel",
+        );
+        // User's typed answer must STILL be preserved in the textarea after cancelling!
+        const preservedText = await treePage.evaluate(
+          () =>
+            (document.querySelector(".tree-answer-textarea") as HTMLTextAreaElement | null)
+              ?.value ?? "",
+        );
+        assert.equal(preservedText, "Strict p99 budget for search-idx");
+
+        // Now expand cleanly (round 2) -> adds 3rd node + synthesis banner!
         await treePage.click(".tree-expand-btn");
         await treePage.waitForFunction(
           () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 3,
         );
         await treePage.waitForSelector(".tree-synthesis-banner");
 
-        // 13c. Backtrack by clicking root node in the live SVG graph, then FORK a new branch -> 4 nodes total!
+        // 13c. Backtrack to root in SVG graph, FORK a second branch -> 4 nodes total!
         await treePage.click(".tree-graph-svg g.tree-node[data-tree-node-id='root']");
         await treePage.waitForSelector(".tree-expand-btn:has-text('Fork new branch')");
         await treePage.click(".tree-active-card .option-card >> nth=1");
@@ -598,7 +647,12 @@ describe("Browser SPA end-to-end (Playwright)", () => {
           () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 4,
         );
 
-        // 13d. Reload page -> all 4 tree nodes & synthesis persist!
+        // 13d. Revisit the FIRST branch's node (canary-gate) -> reload -> submit ->
+        // verify Branch 1's immutable historical root choice ("Fastest safe canary") was NOT corrupted by the fork!
+        await treePage.click(".tree-graph-svg g.tree-node[data-tree-node-id='canary-gate']");
+        await treePage.waitForFunction(
+          () => document.getElementById("sync-status")?.textContent === "Saved",
+        );
         await treePage.reload({ waitUntil: "networkidle" });
         await treePage.waitForSelector(".tree-graph-svg g.tree-node");
         assert.equal(await treePage.locator(".tree-graph-svg g.tree-node").count(), 4);
@@ -620,10 +674,10 @@ describe("Browser SPA end-to-end (Playwright)", () => {
         assert.equal(savedTreeRec?.status, "completed");
         assert.ok(savedTreeRec?.feedback?.decisionTree, "DecisionTree feedback must be stored");
         assert.equal(savedTreeRec.feedback.decisionTree.exploredNodes.length, 4);
-        assert.ok(savedTreeRec.feedback.decisionTree.activePath.length >= 2);
-        assert.match(
-          savedTreeRec.feedback.decisionTree.synthesis ?? "",
-          /Live synthesis after round 2/,
+        assert.deepEqual(
+          savedTreeRec.feedback.decisionTree.activePath[0].selected,
+          ["Fastest safe canary"],
+          "Revisiting branch 1 must preserve branch 1's original root decision!",
         );
         assert.deepEqual(treeErrors, [], `Unexpected tree page errors: ${treeErrors.join("; ")}`);
       } finally {

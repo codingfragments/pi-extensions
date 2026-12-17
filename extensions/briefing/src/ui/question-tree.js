@@ -40,6 +40,17 @@
     return ids;
   }
 
+  function resolveBranchSynthesis(tree, nodeId) {
+    const seen = new Set();
+    let cur = tree.nodes[nodeId];
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      if (cur.branchSynthesis) return cur.branchSynthesis;
+      cur = cur.parentId ? tree.nodes[cur.parentId] : null;
+    }
+    return tree.synthesis;
+  }
+
   function computeTreeLayout(tree, rootId) {
     const childrenByParent = new Map();
     for (const edge of tree.edges || []) {
@@ -112,22 +123,56 @@
     };
   }
 
+  /**
+   * Builds structured feedback from immutable edge snapshots along the active path
+   * so revisiting an older branch always reports that branch's true historical answers.
+   * Returns undefined if the user never answered any node in the tree.
+   */
   function buildDecisionTreeFeedback(tree) {
     if (!tree || !tree.nodes) return undefined;
-    const pathIds = collectPathIds(tree, tree.activeNodeId);
-    const activePath = pathIds
-      .map((id) => tree.nodes[id])
-      .filter(Boolean)
-      .map((n) => ({
-        nodeId: n.id,
-        title: n.title,
-        question: n.question,
-        selected: Array.isArray(n.selected) ? [...n.selected] : [],
-        answer: (n.answer || "").trim(),
-        ...(n.decisionSummary ? { decisionSummary: n.decisionSummary } : {}),
-      }));
+    const allNodes = Object.values(tree.nodes);
+    const anyAnswered = allNodes.some(
+      (n) =>
+        n.status === "answered" ||
+        (Array.isArray(n.selected) && n.selected.length > 0) ||
+        Boolean(n.answer?.trim()),
+    );
+    if (!anyAnswered) return undefined;
 
-    const exploredNodes = Object.values(tree.nodes).map((n) => ({
+    const edgeByPair = new Map();
+    for (const e of tree.edges || []) {
+      edgeByPair.set(`${e.from}->${e.to}`, e);
+    }
+
+    const pathIds = collectPathIds(tree, tree.activeNodeId);
+    const activePath = [];
+    for (let i = 0; i < pathIds.length; i += 1) {
+      const node = tree.nodes[pathIds[i]];
+      if (!node) continue;
+      const nextId = pathIds[i + 1];
+      const outgoing = nextId ? edgeByPair.get(`${node.id}->${nextId}`) : null;
+      const selected = outgoing?.parentSelected
+        ? [...outgoing.parentSelected]
+        : Array.isArray(node.selected)
+          ? [...node.selected]
+          : [];
+      const answer =
+        outgoing?.parentAnswer !== undefined ? outgoing.parentAnswer : (node.answer || "").trim();
+      const decisionSummary =
+        outgoing?.parentDecisionSummary !== undefined
+          ? outgoing.parentDecisionSummary
+          : node.decisionSummary;
+      activePath.push({
+        nodeId: node.id,
+        title: node.title,
+        question: node.question,
+        selected,
+        answer,
+        ...(decisionSummary ? { decisionSummary } : {}),
+      });
+    }
+
+    const exploredNodes = allNodes.map((n) => ({
       nodeId: n.id,
       ...(n.parentId ? { parentId: n.parentId } : {}),
       ...(n.branchLabel ? { branchLabel: n.branchLabel } : {}),
@@ -139,10 +184,11 @@
       status: n.status === "answered" ? "answered" : "unanswered",
     }));
 
+    const synthesis = resolveBranchSynthesis(tree, tree.activeNodeId);
     return {
       activePath,
       exploredNodes,
-      ...(tree.synthesis ? { synthesis: tree.synthesis } : {}),
+      ...(synthesis ? { synthesis } : {}),
     };
   }
 
@@ -152,27 +198,48 @@
     const btnBusyCancel = document.getElementById("btn-tree-busy-cancel");
 
     let activeAbort = null;
+    let inFlightToken = null;
+    let expandSeq = 0;
     let busyOpen = false;
     let pendingNotice = "";
+    let returnFocusEl = null;
+
+    function setBackgroundInert(inert) {
+      const topbar = document.querySelector(".topbar");
+      const workspace = document.querySelector(".workspace");
+      if (topbar) topbar.inert = inert;
+      if (workspace) workspace.inert = inert;
+    }
 
     function showBusy(message) {
       busyOpen = true;
-      if (busyText)
+      returnFocusEl = document.activeElement;
+      if (busyText) {
         busyText.textContent = message || "Thinking through the next level of decisions...";
+      }
+      setBackgroundInert(true);
       if (busyModal) busyModal.classList.remove("hidden");
+      if (btnBusyCancel) btnBusyCancel.focus();
     }
 
     function hideBusy() {
       busyOpen = false;
-      activeAbort = null;
+      setBackgroundInert(false);
       if (busyModal) busyModal.classList.add("hidden");
+      if (returnFocusEl && typeof returnFocusEl.focus === "function" && returnFocusEl.isConnected) {
+        returnFocusEl.focus();
+      }
+      returnFocusEl = null;
+    }
+
+    function cancelInFlight() {
+      if (activeAbort) {
+        activeAbort.abort();
+      }
     }
 
     if (btnBusyCancel) {
-      btnBusyCancel.addEventListener("click", () => {
-        if (activeAbort) activeAbort.abort();
-        hideBusy();
-      });
+      btnBusyCancel.addEventListener("click", cancelInFlight);
     }
 
     function ensureTreeState(spec, draft) {
@@ -211,13 +278,19 @@
     }
 
     async function expandNode(nodeId, selected, answer, options) {
+      // Strict single-flight guard: prevent keyboard/double-click duplicate calls while modal is busy
+      if (inFlightToken !== null) return;
+      const myToken = ++expandSeq;
+      inFlightToken = myToken;
+
       const mode = options?.mode || "expand";
-      const forceFork = Boolean(options?.forceFork);
+      const forceDynamic = Boolean(options?.forceDynamic);
+      const expectedTreeUpdatedAt = options?.expectedTreeUpdatedAt;
       pendingNotice = "";
 
       if (mode === "expand") {
         showBusy(
-          forceFork
+          forceDynamic
             ? "Forking a new decision branch with the LLM..."
             : "Exploring the next level of decisions...",
         );
@@ -237,12 +310,20 @@
               nodeId,
               selected,
               answer,
-              forceFork,
+              forceDynamic,
+              ...(typeof expectedTreeUpdatedAt === "number" ? { expectedTreeUpdatedAt } : {}),
               mode,
             }),
           },
         );
+        if (inFlightToken !== myToken) return;
         const data = await res.json().catch(() => ({}));
+        if (res.status === 409 && data?.code === "tree_conflict" && data.tree) {
+          pendingNotice =
+            "Another tab updated this decision tree — refreshed to latest graph. Review and click again.";
+          deps.onTreeUpdated(data.tree, data.draft);
+          return;
+        }
         if (!res.ok) {
           throw new Error(data.error || `Tree expansion failed (${res.status})`);
         }
@@ -253,6 +334,7 @@
           deps.onTreeUpdated(data.tree, data.draft);
         }
       } catch (err) {
+        if (inFlightToken !== myToken) return;
         if (err && err.name === "AbortError") {
           pendingNotice = "Expansion cancelled — your local selections are preserved.";
           deps.rerender();
@@ -261,7 +343,11 @@
         pendingNotice = err instanceof Error ? err.message : String(err);
         deps.rerender();
       } finally {
-        hideBusy();
+        if (inFlightToken === myToken) {
+          inFlightToken = null;
+          activeAbort = null;
+          if (busyOpen) hideBusy();
+        }
       }
     }
 
@@ -276,8 +362,9 @@
         tree.nodes[tree.activeNodeId] ||
         tree.nodes[treeSpec.rootId] ||
         Object.values(tree.nodes)[0];
-      const activePathIds = new Set(collectPathIds(tree, activeNode.id));
-      const orderedPath = collectPathIds(tree, activeNode.id);
+      const activeNodeId = activeNode.id;
+      const activePathIds = new Set(collectPathIds(tree, activeNodeId));
+      const orderedPath = collectPathIds(tree, activeNodeId);
 
       const header = el("div", "tree-header");
       header.appendChild(el("p", "chunk-purpose", "Interactive Decision Tree"));
@@ -291,11 +378,12 @@
       }
       container.appendChild(header);
 
-      // Live synthesis banner updated after each decision
-      if (tree.synthesis) {
+      // Live branch-specific synthesis banner
+      const branchSynthesis = resolveBranchSynthesis(tree, activeNodeId);
+      if (branchSynthesis) {
         const synth = el("div", "tree-synthesis-banner");
         synth.appendChild(el("strong", "", "Current synthesis: "));
-        synth.appendChild(document.createTextNode(tree.synthesis));
+        synth.appendChild(document.createTextNode(branchSynthesis));
         container.appendChild(synth);
       }
 
@@ -373,7 +461,7 @@
       for (const [id, pos] of layout.positions.entries()) {
         const node = tree.nodes[id];
         if (!node) continue;
-        const isCurrent = id === activeNode.id;
+        const isCurrent = id === activeNodeId;
         const onPath = activePathIds.has(id);
         const g = svgEl("g", {
           class: `tree-node${isCurrent ? " current" : ""}${onPath ? " on-path" : " off-path"} status-${node.status}`,
@@ -427,10 +515,8 @@
         );
 
         const selectNode = () => {
-          tree.activeNodeId = id;
-          tree.updatedAt = Date.now();
           pendingNotice = "";
-          deps.onTreeNodeSelected(tree);
+          deps.onTreeNodeSelected(id);
         };
         g.addEventListener("click", selectNode);
         g.addEventListener("keydown", (ev) => {
@@ -446,6 +532,17 @@
       graphSection.appendChild(graphWrap);
       container.appendChild(graphSection);
 
+      // Auto-scroll graph container to keep the active node visible without shifting page scroll
+      const activePos = layout.positions.get(activeNodeId);
+      if (activePos) {
+        requestAnimationFrame(() => {
+          const targetLeft = Math.max(0, activePos.cx - graphWrap.clientWidth / 2);
+          const targetTop = Math.max(0, activePos.cy - graphWrap.clientHeight / 2);
+          graphWrap.scrollLeft = targetLeft;
+          graphWrap.scrollTop = targetTop;
+        });
+      }
+
       // Clickable breadcrumb trail for quick backtracking
       const crumbs = el("nav", "tree-breadcrumbs");
       crumbs.setAttribute("aria-label", "Decision path breadcrumbs");
@@ -455,15 +552,13 @@
         if (idx > 0) crumbs.appendChild(el("span", "tree-crumb-sep", "›"));
         const btn = el(
           "button",
-          `tree-crumb-btn${pid === activeNode.id ? " active" : ""}`,
+          `tree-crumb-btn${pid === activeNodeId ? " active" : ""}`,
           pn.title,
         );
         btn.type = "button";
         btn.addEventListener("click", () => {
-          tree.activeNodeId = pid;
-          tree.updatedAt = Date.now();
           pendingNotice = "";
-          deps.onTreeNodeSelected(tree);
+          deps.onTreeNodeSelected(pid);
         });
         crumbs.appendChild(btn);
       });
@@ -471,7 +566,7 @@
 
       // Active Node decision card
       const nodeCard = el("section", "question-card tree-active-card");
-      nodeCard.dataset.activeNodeId = activeNode.id;
+      nodeCard.dataset.activeNodeId = activeNodeId;
 
       const cardHead = el("div", "dash-card-top");
       cardHead.appendChild(
@@ -492,8 +587,7 @@
         nodeCard.appendChild(ctxDiv);
       }
 
-      let draftSelected = [...(activeNode.selected || [])];
-      let draftAnswer = activeNode.answer || "";
+      const readLiveNode = () => deps.getLiveNode(activeNodeId) || activeNode;
 
       if (Array.isArray(activeNode.options) && activeNode.options.length > 0) {
         const list = el("div", "options-list");
@@ -501,7 +595,7 @@
           const optBtn = el("button", "option-card");
           optBtn.type = "button";
           optBtn.disabled = readOnly;
-          if (draftSelected.includes(opt.label)) optBtn.classList.add("selected");
+          if ((activeNode.selected || []).includes(opt.label)) optBtn.classList.add("selected");
 
           const head = el("div", "option-head");
           head.appendChild(el("span", "", opt.label));
@@ -517,20 +611,21 @@
 
           optBtn.addEventListener("click", () => {
             if (readOnly) return;
-            if (activeNode.multiSelect) {
-              draftSelected = draftSelected.includes(opt.label)
-                ? draftSelected.filter((x) => x !== opt.label)
-                : [...draftSelected, opt.label];
-            } else {
-              draftSelected = draftSelected.includes(opt.label) ? [] : [opt.label];
-            }
-            activeNode.selected = [...draftSelected];
-            activeNode.updatedAt = Date.now();
+            const live = readLiveNode();
+            const curSel = Array.isArray(live.selected) ? live.selected : [];
+            const nextSel = activeNode.multiSelect
+              ? curSel.includes(opt.label)
+                ? curSel.filter((x) => x !== opt.label)
+                : [...curSel, opt.label]
+              : curSel.includes(opt.label)
+                ? []
+                : [opt.label];
+            deps.onNodeDraftChange(activeNodeId, {
+              selected: nextSel,
+              answer: live.answer || "",
+            });
             Array.from(list.children).forEach((child, idx) => {
-              child.classList.toggle(
-                "selected",
-                draftSelected.includes(activeNode.options[idx].label),
-              );
+              child.classList.toggle("selected", nextSel.includes(activeNode.options[idx].label));
             });
           });
 
@@ -549,12 +644,15 @@
       const ta = el("textarea", "question-textarea tree-answer-textarea");
       ta.rows = 3;
       ta.disabled = readOnly;
-      ta.value = draftAnswer;
+      ta.value = activeNode.answer || "";
       ta.placeholder = readOnly ? "" : "Explain your choice or explore a custom direction...";
       ta.addEventListener("input", () => {
-        draftAnswer = ta.value;
-        activeNode.answer = draftAnswer;
-        activeNode.updatedAt = Date.now();
+        if (readOnly) return;
+        const live = readLiveNode();
+        deps.onNodeDraftChange(activeNodeId, {
+          selected: Array.isArray(live.selected) ? [...live.selected] : [],
+          answer: ta.value,
+        });
       });
       nodeCard.appendChild(ownLabel);
       nodeCard.appendChild(ta);
@@ -564,7 +662,7 @@
         nodeCard.appendChild(noticeEl);
       }
 
-      const hasExistingChildren = (tree.edges || []).some((e) => e.from === activeNode.id);
+      const hasExistingChildren = (tree.edges || []).some((e) => e.from === activeNodeId);
 
       if (!readOnly) {
         const actions = el("div", "tree-card-actions");
@@ -572,12 +670,18 @@
         const saveOnlyBtn = el("button", "ghost-btn", "Save answer only");
         saveOnlyBtn.type = "button";
         saveOnlyBtn.addEventListener("click", () => {
-          if (draftSelected.length === 0 && !draftAnswer.trim()) {
+          const live = readLiveNode();
+          const sel = Array.isArray(live.selected) ? live.selected : [];
+          const ans = live.answer || "";
+          if (sel.length === 0 && !ans.trim()) {
             pendingNotice = "Select an option or enter an answer first.";
             deps.rerender();
             return;
           }
-          void expandNode(activeNode.id, draftSelected, draftAnswer, { mode: "save" });
+          void expandNode(activeNodeId, sel, ans, {
+            mode: "save",
+            expectedTreeUpdatedAt: deps.getTreeUpdatedAt(),
+          });
         });
 
         const expandLabel = activeNode.terminal
@@ -588,14 +692,21 @@
         const expandBtn = el("button", "primary-btn tree-expand-btn", expandLabel);
         expandBtn.type = "button";
         expandBtn.addEventListener("click", () => {
-          if (draftSelected.length === 0 && !draftAnswer.trim()) {
+          const live = readLiveNode();
+          const sel = Array.isArray(live.selected) ? live.selected : [];
+          const ans = live.answer || "";
+          if (sel.length === 0 && !ans.trim()) {
             pendingNotice = "Select an option or enter an answer first.";
             deps.rerender();
             return;
           }
-          void expandNode(activeNode.id, draftSelected, draftAnswer, {
+          // Never suppress static matching in static mode; only force dynamic if hybrid/dynamic AND user requested fork on an already-matching edge
+          const isStaticTree = treeSpec.mode === "static";
+          const forceDynamic = !isStaticTree && hasExistingChildren && ans.trim().length > 0;
+          void expandNode(activeNodeId, sel, ans, {
             mode: activeNode.terminal ? "save" : "expand",
-            forceFork: hasExistingChildren,
+            forceDynamic,
+            expectedTreeUpdatedAt: deps.getTreeUpdatedAt(),
           });
         });
 
@@ -612,10 +723,7 @@
       ensureTreeState,
       buildDecisionTreeFeedback,
       isBusy: () => busyOpen,
-      cancelBusy: () => {
-        if (activeAbort) activeAbort.abort();
-        hideBusy();
-      },
+      cancelBusy: cancelInFlight,
     };
   }
 

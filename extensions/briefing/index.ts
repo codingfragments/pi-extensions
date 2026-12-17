@@ -221,8 +221,10 @@ export function formatFeedbackForModel(
     }
     lines.push("### Chosen Path");
     feedback.decisionTree.activePath.forEach((step, idx) => {
-      const choice =
-        [step.selected.join(", "), step.answer].filter(Boolean).join(" — ") || "(unanswered)";
+      const answered = step.selected.length > 0 || step.answer.trim().length > 0;
+      const choice = answered
+        ? [step.selected.join(", "), step.answer].filter(Boolean).join(" — ")
+        : "(unresolved)";
       const sum = step.decisionSummary ? ` (${step.decisionSummary})` : "";
       lines.push(`${idx + 1}. **${step.title}** — ${step.question}`);
       lines.push(`   - Decision: ${choice}${sum}`);
@@ -346,16 +348,18 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
 
     async function handleTreeExpandRequest(req: TreeExpandRequestPayload): Promise<void> {
       if (isShutDown || !latestCtx || !currentSessionId) return;
-      if (req.sessionId && req.sessionId !== currentSessionId) return;
+      // Strict ownership: require exact sessionId match AND that this session tracks the briefing.
+      if (!req.sessionId || req.sessionId !== currentSessionId) return;
+      if (!openBriefings.has(req.briefingId)) return;
       const gen = sessionGen;
       const abort = new AbortController();
       activeTreeExpansions.set(req.requestId, abort);
       try {
         const result = await expandTreeNodeFn(latestCtx, req, abort.signal);
-        if (isShutDown || gen !== sessionGen) return;
+        if (isShutDown || gen !== sessionGen || abort.signal.aborted) return;
         await hubClient.replyTreeExpand(req.briefingId, req.requestId, result);
       } catch (err) {
-        if (isShutDown || gen !== sessionGen) return;
+        if (isShutDown || gen !== sessionGen || abort.signal.aborted) return;
         await hubClient
           .replyTreeExpand(req.briefingId, req.requestId, {
             ok: false,
@@ -381,6 +385,13 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
           },
           onTreeExpandRequest: (req) => {
             void handleTreeExpandRequest(req);
+          },
+          onTreeExpandCancel: (cancel) => {
+            const ctrl = activeTreeExpansions.get(cancel.requestId);
+            if (ctrl) {
+              ctrl.abort();
+              activeTreeExpansions.delete(cancel.requestId);
+            }
           },
         },
       );

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AttachmentPayload } from "./attachments.ts";
 import type { BriefingConfig } from "./config.ts";
@@ -67,6 +67,25 @@ export function isCompatibleHubVersion(runningVersion: string, clientVersion = H
   const parseMajor = (v: string) => Number((v.match(/^(\d+)\./) ?? ["", "0"])[1]);
   // Accept same major version as long as running hub is >= client version (never downgrade newer compatible hub).
   return parseMajor(runningVersion) === parseMajor(clientVersion) && compareSemver(runningVersion, clientVersion) >= 0;
+}
+
+/**
+ * Resolves the Node.js executable for spawning the detached hub daemon.
+ * Pi 1.8+ ships as a compiled standalone binary (`process.execPath` is `pi`, not `node`),
+ * so we only reuse `process.execPath` when it actually points to `node`.
+ */
+export function resolveNodeExecutable(
+  execPath = process.execPath,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (env.BRIEFING_NODE && env.BRIEFING_NODE.trim()) {
+    return env.BRIEFING_NODE.trim();
+  }
+  const base = basename(execPath).toLowerCase();
+  if (base === "node" || base === "node.exe" || /^node(\d+|\.\d+)*(\.exe)?$/.test(base)) {
+    return execPath;
+  }
+  return "node";
 }
 
 export function openInSystemBrowser(url: string): boolean {
@@ -195,20 +214,41 @@ export class HubClient {
     }
 
     let spawnError: Error | undefined;
-    const child = spawn(process.execPath, args, {
-      detached: true,
-      stdio: "ignore",
-      env: process.env,
-    });
+    let earlyExitCode: number | null | undefined;
+    const nodeBin = resolveNodeExecutable();
+    mkdirSync(this.config.stateDir, { recursive: true, mode: 0o700 });
+    const logPath = join(this.config.stateDir, ".hub-startup.log");
+    const logFd = openSync(logPath, "w", 0o600);
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(nodeBin, args, {
+        detached: true,
+        stdio: ["ignore", "ignore", logFd],
+        env: process.env,
+      });
+    } finally {
+      closeSync(logFd);
+    }
     child.on("error", (err) => {
       spawnError = err;
     });
+    child.on("exit", (code) => {
+      earlyExitCode = code;
+    });
     child.unref();
+
+    const readStartupLog = (): string => {
+      try {
+        return readFileSync(logPath, "utf8").trim().slice(0, 1000);
+      } catch {
+        return "";
+      }
+    };
 
     const startDeadline = Date.now() + 8_000;
     while (Date.now() < startDeadline) {
       if (spawnError) {
-        throw new Error(`Failed to spawn briefing hub daemon: ${spawnError.message}`);
+        throw new Error(`Failed to spawn briefing hub daemon (${nodeBin}): ${spawnError.message}`);
       }
       const meta = readHubMeta(this.config.stateDir);
       if (meta) {
@@ -222,10 +262,19 @@ export class HubClient {
           return meta.origin;
         }
       }
+      if (earlyExitCode !== undefined) {
+        const snippet = readStartupLog();
+        const detail = snippet ? `: ${snippet}` : "";
+        throw new Error(`Briefing hub daemon exited early (code ${earlyExitCode})${detail}`);
+      }
       await sleep(80);
     }
 
-    throw new Error(`Timed out waiting for briefing hub daemon to start on ${this.config.bind}:${this.config.port}`);
+    const snippet = readStartupLog();
+    const detail = snippet ? ` (${snippet})` : "";
+    throw new Error(
+      `Timed out waiting for briefing hub daemon to start on ${this.config.bind}:${this.config.port}${detail}`,
+    );
   }
 
   async create(

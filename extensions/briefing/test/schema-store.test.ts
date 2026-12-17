@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import { extractLocalAttachments, MAX_TOTAL_ATTACHMENTS_BYTES } from "../src/attachments.ts";
 import { loadConfig } from "../src/config.ts";
 import { MAX_AGENT_CREATE_BYTES } from "../src/hub.ts";
-import { compareSemver, isCompatibleHubVersion } from "../src/hub-client.ts";
+import { compareSemver, isCompatibleHubVersion, resolveNodeExecutable } from "../src/hub-client.ts";
 import {
   MAX_BRIEFING_BYTES,
   validateBriefingSpec,
@@ -203,6 +203,11 @@ describe("attachments and config", () => {
       assert.equal(isCompatibleHubVersion("1.0.0-beta.1", "1.0.0"), false);
       assert.equal(isCompatibleHubVersion("0.9.0", "1.0.0"), false);
       assert.equal(isCompatibleHubVersion("2.0.0", "1.0.0"), false);
+
+      // Compiled standalone Pi binary must resolve to "node" rather than spawning `pi` as the hub daemon
+      assert.equal(resolveNodeExecutable("/Users/me/.local/share/mise/installs/pi/1.8.0/pi/pi", {}), "node");
+      assert.equal(resolveNodeExecutable("/usr/local/bin/node", {}), "/usr/local/bin/node");
+      assert.equal(resolveNodeExecutable("/opt/pi/pi", { BRIEFING_NODE: "/custom/node" }), "/custom/node");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

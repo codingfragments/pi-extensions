@@ -301,12 +301,7 @@
   function syncVisibleControlsFromDraft() {
     if (!state.spec) return;
     renderSidebar();
-    // If currently on Review screen, re-render the review summary so answers/notes/comments stay authoritative
-    if (state.step >= state.spec.chunks.length) {
-      renderCurrentScreen();
-      return;
-    }
-    // Sync question cards on the active chunk without clobbering a textarea the user is actively typing into
+    // Sync question cards in place on both chunk and review screens without clobbering focused textareas
     card.querySelectorAll(".question-card").forEach((qCard) => {
       const key = qCard.dataset.questionKey;
       if (!key) return;
@@ -322,6 +317,77 @@
         ta.value = ans.answer || "";
       }
     });
+    // On Review screen, refresh ONLY the read-only summary container so focused inputs and scroll stay intact
+    const reviewSummaryHost = document.getElementById("review-summary-blocks");
+    if (reviewSummaryHost) {
+      populateReviewSummaryBlocks(reviewSummaryHost);
+    }
+  }
+
+  function populateReviewSummaryBlocks(host) {
+    host.replaceChildren();
+    const payload = state.status === "completed" && state.feedback ? state.feedback : buildSubmissionPayload();
+
+    // Summary of questions
+    const qBlock = el("div", "review-block");
+    qBlock.appendChild(el("h3", "", "Questions (" + payload.questions.length + ")"));
+    if (payload.questions.length === 0) {
+      qBlock.appendChild(el("p", "muted", "No questions in this briefing."));
+    } else {
+      payload.questions.forEach((q) => {
+        const item = el("div", "review-item");
+        const top = el("div", "dash-card-top");
+        top.appendChild(el("strong", "", (q.section ? "[" + q.section + "] " : "") + q.question));
+        top.appendChild(el("span", "pill pill-" + q.status, q.status));
+        item.appendChild(top);
+        if (q.selected.length > 0) {
+          item.appendChild(el("div", "", "Selected: " + q.selected.join(", ")));
+        }
+        if (q.answer) {
+          item.appendChild(el("div", "muted", "Answer: " + q.answer));
+        }
+        qBlock.appendChild(item);
+      });
+    }
+    host.appendChild(qBlock);
+
+    // Inline comments summary
+    const cBlock = el("div", "review-block");
+    cBlock.appendChild(el("h3", "", "Inline comments (" + payload.annotations.length + ")"));
+    if (payload.annotations.length === 0) {
+      cBlock.appendChild(el("p", "muted", "No inline comments."));
+    } else {
+      payload.annotations.forEach((a) => {
+        const item = el("div", "review-item");
+        item.appendChild(el("strong", "", a.location));
+        item.appendChild(el("div", "comment-quote-mini", "“" + a.quote + "”"));
+        item.appendChild(el("div", "", a.comment));
+        cBlock.appendChild(item);
+      });
+    }
+    host.appendChild(cBlock);
+
+    // Free-standing notes summary + quick add
+    const nBlock = el("div", "review-block");
+    nBlock.appendChild(el("h3", "", "Notes (" + payload.notes.length + ")"));
+    if (payload.notes.length === 0) {
+      nBlock.appendChild(el("p", "muted", "No briefing-wide notes."));
+    } else {
+      payload.notes.forEach((n) => {
+        nBlock.appendChild(el("div", "review-item", n));
+      });
+    }
+    if (state.status === "active") {
+      const quickAddBtn = el("button", "ghost-btn small", "+ Add a note");
+      quickAddBtn.type = "button";
+      quickAddBtn.addEventListener("click", () => {
+        toggleSidebar(true);
+        selectTab("notes");
+        noteInput.focus();
+      });
+      nBlock.appendChild(quickAddBtn);
+    }
+    host.appendChild(nBlock);
   }
 
   function persistLocalCache() {
@@ -1249,68 +1315,10 @@
         card.appendChild(qSection);
       }
 
-      const payload = state.status === "completed" && state.feedback ? state.feedback : buildSubmissionPayload();
-
-      // Summary of questions
-      const qBlock = el("div", "review-block");
-      qBlock.appendChild(el("h3", "", "Questions (" + payload.questions.length + ")"));
-      if (payload.questions.length === 0) {
-        qBlock.appendChild(el("p", "muted", "No questions in this briefing."));
-      } else {
-        payload.questions.forEach((q) => {
-          const item = el("div", "review-item");
-          const top = el("div", "dash-card-top");
-          top.appendChild(el("strong", "", (q.section ? "[" + q.section + "] " : "") + q.question));
-          top.appendChild(el("span", "pill pill-" + q.status, q.status));
-          item.appendChild(top);
-          if (q.selected.length > 0) {
-            item.appendChild(el("div", "", "Selected: " + q.selected.join(", ")));
-          }
-          if (q.answer) {
-            item.appendChild(el("div", "muted", "Answer: " + q.answer));
-          }
-          qBlock.appendChild(item);
-        });
-      }
-      card.appendChild(qBlock);
-
-      // Inline comments summary
-      const cBlock = el("div", "review-block");
-      cBlock.appendChild(el("h3", "", "Inline comments (" + payload.annotations.length + ")"));
-      if (payload.annotations.length === 0) {
-        cBlock.appendChild(el("p", "muted", "No inline comments."));
-      } else {
-        payload.annotations.forEach((a) => {
-          const item = el("div", "review-item");
-          item.appendChild(el("strong", "", a.location));
-          item.appendChild(el("div", "comment-quote-mini", "“" + a.quote + "”"));
-          item.appendChild(el("div", "", a.comment));
-          cBlock.appendChild(item);
-        });
-      }
-      card.appendChild(cBlock);
-
-      // Free-standing notes summary + quick add
-      const nBlock = el("div", "review-block");
-      nBlock.appendChild(el("h3", "", "Notes (" + payload.notes.length + ")"));
-      if (payload.notes.length === 0) {
-        nBlock.appendChild(el("p", "muted", "No briefing-wide notes."));
-      } else {
-        payload.notes.forEach((n) => {
-          nBlock.appendChild(el("div", "review-item", n));
-        });
-      }
-      if (state.status === "active") {
-        const quickAddBtn = el("button", "ghost-btn small", "+ Add a note");
-        quickAddBtn.type = "button";
-        quickAddBtn.addEventListener("click", () => {
-          toggleSidebar(true);
-          selectTab("notes");
-          noteInput.focus();
-        });
-        nBlock.appendChild(quickAddBtn);
-      }
-      card.appendChild(nBlock);
+      const summaryHost = el("div");
+      summaryHost.id = "review-summary-blocks";
+      populateReviewSummaryBlocks(summaryHost);
+      card.appendChild(summaryHost);
 
       if (state.status === "active") {
         const errP = el("p", "error-text");

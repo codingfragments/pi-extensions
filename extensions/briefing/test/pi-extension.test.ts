@@ -528,4 +528,62 @@ describe("Pi non-blocking briefing extension", () => {
       rmSync(config.stateDir, { recursive: true, force: true });
     }
   });
+
+  it("suppresses in-flight reconciliation delivery after session_shutdown or session replacement", async () => {
+    const config = loadConfig({
+      stateDir: mkdtempSync(join(tmpdir(), "briefing-shutdown-race-")),
+      hubUrl: "http://127.0.0.1:9",
+      openBrowser: false,
+      env: {},
+    });
+
+    let triggerReady: (() => void) | undefined;
+    let resolveInFlight: ((v: any) => void) | undefined;
+    const fakeClient = {
+      async create() {
+        return { briefingId: "bid-inflight-123456", url: "http://127.0.0.1:9/briefing/bid-inflight-123456", status: "active" as const, openedBrowser: false };
+      },
+      async getOutcome() {
+        return await new Promise((resolve) => {
+          resolveInFlight = resolve;
+        });
+      },
+      subscribeEvents(_sid: string | undefined, _onEvent: unknown, opts?: { onReady?: () => void }) {
+        triggerReady = opts?.onReady;
+        return () => {};
+      },
+    } as unknown as HubClient;
+
+    const host = createMockPiHost("sess-inflight");
+    try {
+      createBriefingExtension({ config, hubClient: fakeClient, openBrowser: () => true })(host.pi);
+      await host.emit("session_start", { reason: "new" });
+      const tool = host.tools.get("brief_user") as {
+        execute: (...args: unknown[]) => Promise<{ details: { briefingId: string } }>;
+      };
+      await tool.execute("c-inf", sampleBriefingInput("InFlight"), undefined, undefined, host.ctx);
+      triggerReady!();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(resolveInFlight);
+
+      // Shut down AND start a new session BEFORE the old in-flight getOutcome resolves
+      await host.emit("session_shutdown");
+      await host.emit("session_start", { reason: "new" });
+
+      resolveInFlight!({
+        briefingId: "bid-inflight-123456",
+        status: "completed",
+        feedback: {
+          questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Late", status: "answered" }],
+          annotations: [],
+          notes: ["Stale"],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(host.sentMessages.length, 0, "Stale in-flight outcome must not deliver after shutdown/session switch");
+      await host.emit("session_shutdown");
+    } finally {
+      rmSync(config.stateDir, { recursive: true, force: true });
+    }
+  });
 });

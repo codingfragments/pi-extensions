@@ -64,8 +64,9 @@ function rewriteNonCodeMarkdown(
   };
 
   for (const line of lines) {
+    const matchLine = line.endsWith("\r") ? line.slice(0, -1) : line;
     if (openFenceChar === null) {
-      const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      const openMatch = matchLine.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
       if (openMatch) {
         const marker = openMatch[1];
         const info = openMatch[2];
@@ -82,7 +83,7 @@ function rewriteNonCodeMarkdown(
     } else {
       out.push(line);
       const closeRe = openFenceChar === "`" ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/;
-      const closeMatch = line.match(closeRe);
+      const closeMatch = matchLine.match(closeRe);
       if (closeMatch && closeMatch[1].length >= openFenceLen) {
         openFenceChar = null;
         openFenceLen = 0;

@@ -175,7 +175,8 @@ describe("attachments and config", () => {
           {
             title: "Screenshots",
             mainPoint: "Local image ![local](shot.png?v=1) and remote ![remote](https://example.com/a.png)",
-            details: "```markdown\n![example](shot.png)\n```\n\n   ~~~markdown\n![indented](shot.png)\n~~~~",
+            details:
+              "```markdown\n![example](shot.png)\n```\n\n   ~~~markdown\n![indented](shot.png)\n~~~~\n\n```markdown\r\n![crlf-inside](shot.png)\r\n```\r\n![crlf-outside](shot.png)",
           },
         ],
       });
@@ -184,9 +185,11 @@ describe("attachments and config", () => {
       assert.equal(attachments[0].mime, "image/png");
       assert.match(rewritten.chunks[0].mainPoint, /__BRIEFING_MEDIA__\/[a-f0-9]{16}\.png/);
       assert.match(rewritten.chunks[0].mainPoint, /https:\/\/example\.com\/a\.png/);
-      // Fenced code block examples (including indented & longer closing fences) must remain untouched
+      // Fenced code block examples (including indented, longer closing fences, and CRLF) must remain untouched
       assert.match(rewritten.chunks[0].details!, /!\[example\]\(shot\.png\)/);
       assert.match(rewritten.chunks[0].details!, /!\[indented\]\(shot\.png\)/);
+      assert.match(rewritten.chunks[0].details!, /!\[crlf-inside\]\(shot\.png\)/);
+      assert.match(rewritten.chunks[0].details!, /!\[crlf-outside\]\(__BRIEFING_MEDIA__\/[a-f0-9]{16}\.png\)/);
 
       // Hub HTTP body budget must accommodate base64-expanded max attachments + spec
       assert.ok(

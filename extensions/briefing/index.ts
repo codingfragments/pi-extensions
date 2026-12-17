@@ -155,6 +155,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     let reconcileRetryTimer: ReturnType<typeof setTimeout> | undefined;
     let retryDelayMs = 1_000;
     let isShutDown = false;
+    let sessionGen = 0;
 
     function clearReconcileRetry(): void {
       if (reconcileRetryTimer) {
@@ -292,6 +293,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
         return;
       }
       if (openBriefings.size === 0) return;
+      const gen = sessionGen;
       reconciling = true;
       clearReconcileRetry();
       let hadTransientError = false;
@@ -301,13 +303,14 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
           hadTransientError = false;
           const snapshot = Array.from(openBriefings.values());
           for (const item of snapshot) {
-            if (isShutDown) return;
+            if (isShutDown || gen !== sessionGen) return;
             if (deliveredIds.has(item.id)) {
               openBriefings.delete(item.id);
               continue;
             }
             try {
               const outcome = await hubClient.getOutcome(item.id);
+              if (isShutDown || gen !== sessionGen) return;
               if (outcome.status === "completed") {
                 deliverCompleted(item.id, item.title, outcome.feedback);
               } else if (outcome.status === "cancelled") {
@@ -316,6 +319,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
                 openBriefings.set(item.id, { ...item, url: outcome.url });
               }
             } catch (err) {
+              if (isShutDown || gen !== sessionGen) return;
               if (err instanceof HubNotFoundError) {
                 dropExpired(item.id);
               } else {
@@ -323,8 +327,9 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
               }
             }
           }
-        } while (reconcileQueued && !isShutDown && openBriefings.size > 0);
+        } while (reconcileQueued && !isShutDown && gen === sessionGen && openBriefings.size > 0);
 
+        if (isShutDown || gen !== sessionGen) return;
         if (!hadTransientError) {
           retryDelayMs = 1_000;
         } else if (openBriefings.size > 0) {
@@ -486,7 +491,9 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     });
 
     pi.on("session_start", async (event, ctx) => {
+      sessionGen += 1;
       isShutDown = false;
+      clearReconcileRetry();
       latestCtx = ctx;
       currentSessionId = ctx.sessionManager.getSessionId();
       openBriefings.clear();
@@ -515,6 +522,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     });
 
     pi.on("session_shutdown", async () => {
+      sessionGen += 1;
       isShutDown = true;
       forcedCommandPrompt = undefined;
       clearReconcileRetry();

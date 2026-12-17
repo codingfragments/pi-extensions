@@ -331,6 +331,13 @@ describe("Stdio MCP (bin/briefing-mcp) integration", () => {
       const elapsed = Date.now() - t0;
       assert.equal(outcome.status, "pending");
       assert.ok(elapsed < 1_000, `Expected bounded wait (<1000ms), got ${elapsed}ms`);
+
+      // Hub discovery failures (e.g. incompatible hub protocol) must propagate, never silently become pending
+      const failingClient = new HubClient(loadConfig({ stateDir, openBrowser: false, env: {} }));
+      failingClient.ensureHub = async () => {
+        throw new Error("Running briefing hub protocol 2.0.0 is incompatible");
+      };
+      await assert.rejects(() => failingClient.wait("any-id-1234567890", 500), /incompatible/);
     } finally {
       stalled.closeAllConnections?.();
       await new Promise<void>((resolve) => stalled.close(() => resolve()));

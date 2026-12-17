@@ -338,15 +338,27 @@ export class HubClient {
           return { briefingId: id, status: "pending" };
         }
         const sliceSecs = Math.max(1, Math.min(55, Math.ceil(remainingMs / 1000)));
-        const origin = await Promise.race([
-          this.ensureHub(),
-          new Promise<never>((_resolve, reject) => {
-            if (combinedSignal.aborted) reject(new Error("aborted"));
-            else combinedSignal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-          }),
-        ]).catch(() => undefined);
-        if (!origin || combinedSignal.aborted) {
-          return { briefingId: id, status: "pending" };
+        let origin: string;
+        let onAbortEnsure: (() => void) | undefined;
+        try {
+          origin = await new Promise<string>((resolve, reject) => {
+            if (combinedSignal.aborted) {
+              reject(new Error("aborted"));
+              return;
+            }
+            onAbortEnsure = () => reject(new Error("aborted"));
+            combinedSignal.addEventListener("abort", onAbortEnsure, { once: true });
+            this.ensureHub().then(resolve, reject);
+          });
+        } catch (err) {
+          if (combinedSignal.aborted || Date.now() >= deadline) {
+            return { briefingId: id, status: "pending" };
+          }
+          throw err;
+        } finally {
+          if (onAbortEnsure) {
+            combinedSignal.removeEventListener("abort", onAbortEnsure);
+          }
         }
 
         try {

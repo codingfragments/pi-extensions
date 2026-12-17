@@ -40,5 +40,6 @@ Use `brief_user` to present complex, multi-part explanations or contextual decis
 When completed feedback arrives, respond **only** to that feedback:
 - Act on answered questions.
 - Treat every `unresolved` question as still open — never as approval.
-- Address every inline comment using its `location` and `quote`.
+- Address every context-rooted inline or element comment using its `location`, `context` (`targetMode`, `elementKind`, `headingPath`, `surroundingText`), and `quote`.
+- Act on any `visualMarkups` on images or Mermaid diagrams — inspect the numbered markup items (`#1`, `#2`, …, including snapped Mermaid `nodeId`/`nodeLabel` or edge targets) and the attached annotated PNG snapshots (`annotatedImagePath` / inline image blocks).
 - Treat free-standing `notes` as first-class feedback.

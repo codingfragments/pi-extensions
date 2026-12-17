@@ -78,6 +78,12 @@
           if (state.localVersion > state.syncedVersion) {
             await flushDraftSave();
           }
+          if (state.status !== "active") {
+            throw new Error(`Briefing is already ${state.status}`);
+          }
+          if (state.localVersion > state.syncedVersion) {
+            throw new Error("Could not sync pending draft edits before expanding — please retry.");
+          }
           return state.serverTreeUpdatedAt ?? undefined;
         },
         onNodeDraftChange: (nodeId, patch) => {
@@ -96,7 +102,7 @@
           state.draft.decisionTree.updatedAt = node.updatedAt;
           scheduleDraftSave();
         },
-        onTreeUpdated: (tree, updatedDraft, dispatchedVersion) => {
+        onTreeUpdated: (tree, updatedDraft, dispatchedVersion, editedNodeId) => {
           if (typeof tree?.updatedAt === "number") {
             state.serverTreeUpdatedAt = tree.updatedAt;
           }
@@ -107,21 +113,21 @@
             typeof dispatchedVersion === "number" && state.localVersion > dispatchedVersion;
           if (hasNewerLocalEdits) {
             // Preserve edits typed while a non-blocking save-only request was in flight!
-            state.draft.decisionTree = mergeDecisionTreesClient(tree, state.draft.decisionTree);
-            state.syncedVersion = Math.max(state.syncedVersion, dispatchedVersion);
+            const liveEdited =
+              editedNodeId && state.draft.decisionTree?.nodes?.[editedNodeId]
+                ? { ...state.draft.decisionTree.nodes[editedNodeId] }
+                : null;
+            const merged = mergeDecisionTreesClient(tree, state.draft.decisionTree);
+            if (liveEdited && merged?.nodes?.[editedNodeId]) {
+              merged.nodes[editedNodeId] = liveEdited;
+            }
+            state.draft.decisionTree = merged;
             persistLocalCache();
             setSyncText("Saving...");
           } else {
             state.draft.decisionTree = tree;
-            if (typeof dispatchedVersion === "number") {
-              state.syncedVersion = Math.max(state.syncedVersion, dispatchedVersion);
-            }
             persistLocalCache();
-            if (state.localVersion > state.syncedVersion) {
-              setSyncText("Saving...");
-            } else {
-              setSyncText("Saved");
-            }
+            setSyncText(state.localVersion > state.syncedVersion ? "Saving..." : "Saved");
           }
           renderSidebar();
           renderCurrentScreen();

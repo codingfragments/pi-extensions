@@ -32,6 +32,14 @@ type PlaywrightPage = {
   textContent(selector: string): Promise<string | null>;
   evaluate<T = unknown>(fn: () => T): Promise<T>;
   locator(selector: string): PlaywrightLocator;
+  route(
+    url: string | RegExp,
+    handler: (route: {
+      fulfill(opts: { status: number; contentType?: string; body?: string }): Promise<void>;
+      continue(): Promise<void>;
+    }) => Promise<void> | void,
+  ): Promise<void>;
+  unroute(url: string | RegExp): Promise<void>;
   keyboard: {
     press(key: string): Promise<void>;
   };
@@ -589,8 +597,25 @@ describe("Browser SPA end-to-end (Playwright)", () => {
         await treePage.waitForSelector(".tree-graph-svg g.tree-node");
         assert.equal(await treePage.locator(".tree-graph-svg g.tree-node").count(), 1);
 
-        // 13a. Static hybrid option on root -> expands canary-gate immediately (2 nodes)
+        // 13a. Failed preparatory PUT (HTTP 500) must block expansion and preserve dirty cache across reload!
+        await treePage.route(/\/draft$/, async (route) => {
+          await route.fulfill({
+            status: 500,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "injected failure" }),
+          });
+        });
         await treePage.click(".tree-active-card .option-card >> nth=0");
+        await treePage.click(".tree-expand-btn");
+        await treePage.waitForSelector(".tree-notice");
+        // Must NOT have expanded past 1 node while draft sync failed
+        assert.equal(await treePage.locator(".tree-graph-svg g.tree-node").count(), 1);
+        await treePage.unroute(/\/draft$/);
+        // Reload restores dirty localStorage cache so the selected option survived!
+        await treePage.reload({ waitUntil: "networkidle" });
+        await treePage.waitForSelector(".tree-active-card .option-card.selected");
+
+        // 13b. Static hybrid option on root -> expands canary-gate immediately (2 nodes)
         await treePage.click(".tree-expand-btn");
         await treePage.waitForFunction(
           () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 2,

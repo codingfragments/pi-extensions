@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -13,17 +13,23 @@ import { join } from "node:path";
 import {
   type AttachmentPayload,
   MAX_ATTACHMENT_BYTES,
+  MAX_SNAPSHOT_BYTES,
   MAX_TOTAL_ATTACHMENTS_BYTES,
   bindAttachmentUrls,
+  isPngBuffer,
   isValidAttachmentName,
+  isValidSnapshotName,
 } from "./attachments.ts";
 import { ACTIVE_TTL_MS, FINISHED_TTL_MS } from "./config.ts";
 import {
+  type AnnotationContext,
   type BriefingFeedback,
   type BriefingOutcome,
   type BriefingSpec,
   type BriefingStatus,
   type BriefingSummary,
+  ValidationError,
+  type VisualMarkupItem,
   collectExpectedQuestions,
   emptyFeedbackFor,
   validateBriefingSpec,
@@ -35,6 +41,7 @@ export type DraftAnnotation = {
   location: string;
   sectionIndex?: number;
   region?: string;
+  elementId?: string;
   startOffset?: number;
   endOffset?: number;
   prefix?: string;
@@ -42,6 +49,22 @@ export type DraftAnnotation = {
   quote: string;
   comment: string;
   target?: Record<string, string>;
+  context?: AnnotationContext;
+  updatedAt: number;
+  deleted?: boolean;
+};
+
+export type DraftVisualMarkup = {
+  mediaKey: string;
+  location: string;
+  sectionIndex?: number;
+  mediaKind: "image" | "mermaid";
+  sourceAlt?: string;
+  sourceSrc?: string;
+  mermaidSource?: string;
+  annotatedImageName?: string;
+  annotatedImageUrl?: string;
+  items: VisualMarkupItem[];
   updatedAt: number;
   deleted?: boolean;
 };
@@ -65,6 +88,7 @@ export type BriefingDraft = {
   answers: Record<string, DraftAnswer>;
   annotations: DraftAnnotation[];
   notes: DraftNote[];
+  markups?: Record<string, DraftVisualMarkup>;
   composerDraft?: string;
 };
 
@@ -117,7 +141,7 @@ function atomicWriteJson(filePath: string, data: unknown): void {
 }
 
 function emptyDraft(): BriefingDraft {
-  return { revision: 0, step: 0, answers: {}, annotations: [], notes: [] };
+  return { revision: 0, step: 0, answers: {}, annotations: [], notes: [], markups: {} };
 }
 
 export function mergeDrafts(
@@ -173,16 +197,38 @@ export function mergeDrafts(
     }
   }
 
+  const markups: Record<string, DraftVisualMarkup> = { ...(current.markups ?? {}) };
+  if (incoming.markups && typeof incoming.markups === "object") {
+    for (const [key, val] of Object.entries(incoming.markups)) {
+      if (!val || typeof val !== "object") continue;
+      const prev = markups[key];
+      const nextTs = typeof val.updatedAt === "number" ? val.updatedAt : Date.now();
+      if (!prev || nextTs >= prev.updatedAt) {
+        markups[key] = { ...val, mediaKey: key, updatedAt: nextTs };
+      }
+    }
+  }
+
   return {
     revision: current.revision + 1,
     step: typeof incoming.step === "number" && incoming.step >= 0 ? incoming.step : current.step,
     answers,
     annotations: Array.from(annMap.values()),
     notes: Array.from(noteMap.values()),
+    markups,
     ...(typeof incoming.composerDraft === "string"
       ? { composerDraft: incoming.composerDraft }
       : {}),
   };
+}
+
+export class DraftConflictError extends Error {
+  readonly draft: BriefingDraft;
+  constructor(draft: BriefingDraft) {
+    super(`Draft revision conflict (current revision ${draft.revision})`);
+    this.name = "DraftConflictError";
+    this.draft = draft;
+  }
 }
 
 export class BriefingStore {
@@ -381,13 +427,58 @@ export class BriefingStore {
     return merged;
   }
 
-  complete(id: string, rawSubmission: unknown): StoredBriefing {
+  saveSnapshot(id: string, pngBuffer: Buffer): { name: string; diskPath: string } {
     const rec = this.get(id);
     if (!rec) throw new Error(`Briefing not found: ${id}`);
     if (rec.status !== "active") {
       throw new Error(`Briefing ${id} is already ${rec.status}`);
     }
-    const feedback = validateFeedbackSubmission(rec.spec, rawSubmission);
+    if (pngBuffer.length === 0 || pngBuffer.length > MAX_SNAPSHOT_BYTES) {
+      throw new ValidationError(
+        `Snapshot size ${pngBuffer.length} bytes must be between 1 and ${MAX_SNAPSHOT_BYTES} bytes`,
+      );
+    }
+    if (!isPngBuffer(pngBuffer)) {
+      throw new ValidationError("Snapshot payload must be a valid PNG image");
+    }
+    const hash = createHash("sha256").update(pngBuffer).digest("hex").slice(0, 16);
+    const name = `annotated-${hash}.png`;
+    const dir = join(this.mediaDir, id);
+    ensurePrivateDir(dir);
+    const diskPath = join(dir, name);
+    writeFileSync(diskPath, pngBuffer, { mode: 0o600 });
+    return { name, diskPath };
+  }
+
+  complete(
+    id: string,
+    rawSubmission: unknown,
+    origin?: string,
+    expectedRevision?: number,
+  ): StoredBriefing {
+    const rec = this.get(id);
+    if (!rec) throw new Error(`Briefing not found: ${id}`);
+    if (rec.status !== "active") {
+      throw new Error(`Briefing ${id} is already ${rec.status}`);
+    }
+    if (expectedRevision !== undefined && rec.draft.revision !== expectedRevision) {
+      throw new DraftConflictError(rec.draft);
+    }
+    const feedback = validateFeedbackSubmission(rec.spec, rawSubmission, {
+      resolveSnapshot: (name) => {
+        if (!isValidSnapshotName(name)) return undefined;
+        const diskPath = this.getAttachmentPath(id, name);
+        if (!diskPath) return undefined;
+        return {
+          path: diskPath,
+          ...(origin
+            ? {
+                url: `${origin}/briefing/${encodeURIComponent(id)}/media/${encodeURIComponent(name)}`,
+              }
+            : {}),
+        };
+      },
+    });
     const now = Date.now();
     const updated: StoredBriefing = {
       ...rec,

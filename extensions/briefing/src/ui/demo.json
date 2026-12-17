@@ -1,38 +1,43 @@
 {
-  "title": "Non-Blocking Briefing Architecture",
-  "goal": "Demonstrate paced browser reading, rich diagrams & charts, inline passage commenting, and structured decision capture.",
+  "title": "Pi Briefing — Full Capability Showcase",
+  "goal": "Demonstrate every implemented capability: non-blocking SSE wakeup, Mermaid node & edge markup, visual image markup with baked PNGs, context-rooted element & selection commenting, tables, code, Vega-Lite charts, Context panel, and single/multi-select/open questions.",
   "tray": {
-    "runningSummary": "Pi stays interactive while you read. Submitting this briefing pushes structured feedback back into Pi automatically via SSE.",
+    "runningSummary": "Pi stays interactive while you read. Submitting this briefing pushes structured answers, context-rooted comments, and baked annotated PNG markups back into Pi automatically via SSE.",
     "keyContext": [
-      "Local hub daemon runs on 127.0.0.1:7789 and survives Pi reloads.",
-      "Inline comments anchor to passage offsets and survive refreshes.",
+      "Local hub daemon runs on 127.0.0.1:7789 and survives Pi /reload and restarts.",
+      "Click Markup on any image or Mermaid diagram to drop Pins, Boxes, Arrows, Freehand strokes, or snap Mermaid nodes & edges.",
+      "Hover any paragraph, bullet, table row, code block, or Context item to reveal its gutter + comment button — or select any passage.",
       "Unanswered questions return as unresolved — never treated as approval."
     ],
-    "openQuestions": ["Which default rendering density feels best for daily reviews?"]
+    "openQuestions": [
+      "Which markup tools and question patterns are most valuable for your daily plan & discovery reviews?"
+    ]
   },
   "chunks": [
     {
-      "title": "Why Non-Blocking Push Wakeup Beats Blocking Tools",
-      "purpose": "Establish how Pi stays responsive while a briefing is open.",
-      "mainPoint": "Returning the URL immediately frees Pi's turn loop; an SSE subscription from the local hub wakes Pi automatically the moment you click Submit.",
+      "title": "Non-Blocking Push Wakeup & Mermaid Node/Edge Markup",
+      "purpose": "Try snapping semantic comments onto Mermaid nodes & connector edges while Pi stays interactive.",
+      "mainPoint": "Returning the URL immediately frees Pi's turn loop; clicking Markup on the Mermaid diagram below lets you snap numbered pins directly onto nodes and edges (exported as a baked PNG).",
       "keyPoints": [
-        "No frozen spinner: keep chatting, ask quick side questions, or open multiple briefings at once.",
-        "Drafts auto-save to the local hub so refreshes and Pi restarts never lose your annotations.",
-        "External MCP harnesses (Claude Code, Codex, Cowork) talk to the exact same hub over stdio or Streamable HTTP."
+        "No frozen spinner: keep chatting in Pi, ask side questions, or open multiple briefings at once.",
+        "Click **Markup** on the flowchart below and click any node (`Browser SPA`, `Local Hub`) or labeled edge (`SSE wakeup`, `POST /complete`) to attach semantic annotations.",
+        "Click **Expand** for a full-screen read-only view, or select any sentence here to attach an inline comment."
       ],
-      "details": "```mermaid\nsequenceDiagram\n  participant Pi\n  participant Hub as Local Hub Daemon\n  participant Browser\n  Pi->>Hub: POST /agent/briefings\n  Hub-->>Pi: { briefingId, url } (returns immediately)\n  Hub->>Browser: Open paced briefing SPA\n  Note over Pi: Pi stays idle & interactive\n  Browser->>Hub: POST /api/briefings/:id/complete\n  Hub-->>Pi: SSE event: completed\n  Pi->>Pi: sendMessage(triggerTurn: true)\n```",
-      "remember": ["Try selecting any sentence on this page to attach an inline comment."],
+      "details": "```mermaid\nflowchart LR\n  Pi[Pi Session] -->|POST /agent/briefings| Hub[Local Hub Daemon]\n  Hub -->|Open URL| Browser[Browser SPA]\n  Browser -->|PUT /draft & POST /complete| Hub\n  Hub -->|SSE wakeup| Pi\n  MCP[Claude / Codex / Cowork] -->|stdio or /mcp| Hub\n  Hub -->|0600 atomic JSON + PNGs| Store[(Local Store)]\n```",
+      "remember": [
+        "Try clicking Markup on the Mermaid diagram above — then snap a node AND an edge to see both captured semantically."
+      ],
       "questions": [
         {
           "question": "How do you expect to use Pi while a briefing is open?",
-          "context": "This helps calibrate default TUI hints and status visibility.",
+          "context": "Single-select choice with recommended badge, tradeoffs, and optional custom text below.",
           "options": [
             {
               "label": "Read in browser, chat in Pi if questions arise",
-              "description": "Use the browser for deep reading while keeping Pi free for quick lookups or side tasks.",
+              "description": "Use the browser for paced reading while keeping Pi free for quick lookups or side tasks.",
               "recommended": true,
               "tradeoffs": [
-                "Needs a clear TUI reminder of open briefings",
+                "Footer status + 1-line widget keep open briefings visible",
                 "Feedback queues cleanly as a followUp if Pi is mid-turn"
               ]
             },
@@ -40,8 +45,16 @@
               "label": "Open multiple briefings in parallel",
               "description": "Compare two design proposals side by side before submitting either.",
               "tradeoffs": [
-                "Dashboard at / becomes your inbox",
+                "Hub dashboard at / acts as your inbox",
                 "Each submission wakes only its owning Pi session"
+              ]
+            },
+            {
+              "label": "Review asynchronously across restarts",
+              "description": "Close Pi, annotate later in Chrome, and auto-deliver feedback on session resume.",
+              "tradeoffs": [
+                "Drafts persist across browser refreshes and Pi restarts",
+                "Forked sessions stay isolated and never double-deliver"
               ]
             }
           ]
@@ -49,25 +62,105 @@
       ]
     },
     {
-      "title": "Rich Content & Inline Feedback",
-      "purpose": "Verify tables, syntax-highlighted code, and Vega-Lite charts render cleanly offline.",
-      "mainPoint": "Tables, fenced code, Mermaid diagrams, and Vega-Lite charts render directly from local hub assets with zero external CDN calls.",
+      "title": "Visual Image Markup Editor (Sample UI Mockup)",
+      "purpose": "Click the mockup image below to draw Boxes, Arrows, Pins, and Freehand highlights.",
+      "mainPoint": "Any local or HTTPS image opens in the popup markup editor — every numbered shape pairs with a comment in the side rail and exports a baked annotated PNG straight into the agent's multimodal feedback.",
       "keyPoints": [
-        "GFM tables compare trade-offs cleanly without wall-of-text prose.",
-        "Vega-Lite charts use the CSP-safe AST evaluator (`ast: true`).",
-        "Check [Section 1](#section-1) anytime via in-text section links or the Outline sidebar."
+        "Click the **Deployment Control Center** mockup below (or its **Markup** button) to open the visual editor.",
+        "Try drawing a **Box** around the amber `search-idx` bar, an **Arrow** to `Promote to 50%`, or a **Pin** on the `EU-West Canary 15%` pill.",
+        "Saved markups persist across page reloads and appear as thumbnail previews on the final Review screen."
       ],
-      "details": "| Harness | Transport | Wait mechanism |\n|---|---|---|\n| Pi | Native extension + SSE | Instant return + push wakeup |\n| Claude Code | stdio / HTTP MCP | `await_briefing` + 10s progress heartbeats |\n| Codex | stdio / HTTP MCP | `await_briefing` + MCP elicitation hold |\n| Cowork / Short-timeout | HTTP / stdio MCP | Bounded wait + `get_briefing_result` |\n\n```vega-lite\n{\n  \"$schema\": \"https://vega.github.io/schema/vega-lite/v5.json\",\n  \"description\": \"Illustrative latency saved per reading session\",\n  \"width\": \"container\",\n  \"height\": 180,\n  \"data\": {\n    \"values\": [\n      {\"stage\": \"Open URL\", \"ms\": 35},\n      {\"stage\": \"Draft Save\", \"ms\": 18},\n      {\"stage\": \"SSE Wakeup\", \"ms\": 12}\n    ]\n  },\n  \"mark\": {\"type\": \"bar\", \"cornerRadiusEnd\": 4},\n  \"encoding\": {\n    \"x\": {\"field\": \"stage\", \"type\": \"nominal\", \"title\": null},\n    \"y\": {\"field\": \"ms\", \"type\": \"quantitative\", \"title\": \"Milliseconds\"},\n    \"color\": {\"value\": \"#4f46e5\"}\n  }\n}\n```\n\n```typescript\n// Pi wakes cleanly when the browser submits:\npi.sendMessage(\n  { customType: \"briefing-feedback\", content: formatted, display: true },\n  { triggerTurn: true, deliverAs: \"followUp\" },\n);\n```",
+      "details": "![Deployment Control Center UI mockup](demo-mockup.png)",
       "remember": [
-        "Press `n` to open Notes, `c` after selecting text to comment, and Arrow keys to navigate."
+        "Both Pi and MCP harnesses receive the annotated PNG as an inline multimodal image block alongside exact normalized coordinates."
+      ],
+      "questions": [
+        {
+          "question": "Which markup & commenting tools will you reach for most during design reviews?",
+          "context": "Multi-select choice — pick any combination that fits your workflow.",
+          "multiSelect": true,
+          "options": [
+            {
+              "label": "Image boxes & arrows",
+              "description": "Circle layout bugs, highlight chart spikes, or point to specific UI controls on screenshots.",
+              "recommended": true
+            },
+            {
+              "label": "Mermaid node & edge pins",
+              "description": "Attach feedback directly to named architecture components and data-flow arrows."
+            },
+            {
+              "label": "Block-level gutter comments",
+              "description": "Hover any paragraph, bullet, table row, or code block and click + without dragging a selection."
+            },
+            {
+              "label": "Inline text-selection highlights",
+              "description": "Pinpoint an exact phrase inside prose or the Context panel."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Context-Rooted Comments, Tables, Code & Charts",
+      "purpose": "Exercise hover gutter comments on headings, table rows, and code blocks, plus offline Vega-Lite charts.",
+      "mainPoint": "Every element comment and text selection captures structured context (`targetMode`, `elementKind`, `headingPath`, and surrounding text), while tables, code, and Vega-Lite charts render offline under strict CSP.",
+      "keyPoints": [
+        "Hover over the subheadings, table rows, or TypeScript code block below and click the subtle left-margin **+** button to attach a context-rooted comment.",
+        "Add a **second** comment to the same block via `+ Add` to try the per-block Edit / Delete thread popover.",
+        "Jump [back to Section 1](#section-1) anytime via cross-section links or the Outline sidebar."
+      ],
+      "details": "### Harness Comparison\n\n| Harness | Transport | Wait / Wakeup Mechanism |\n|---|---|---|\n| Pi | Native extension + SSE | Instant return + push wakeup (`triggerTurn: true`) |\n| Claude Code | stdio / HTTP MCP | `await_briefing` + 10s progress heartbeats |\n| Codex | stdio / HTTP MCP | `await_briefing` + MCP form elicitation hold |\n| Cowork / Antithesis | HTTP / stdio MCP | Bounded wait + non-blocking `get_briefing_result` |\n\n### Wakeup Handler\n\n```typescript\n// Pi wakes cleanly with multimodal text + annotated PNG blocks:\npi.sendMessage(\n  { customType: \"briefing-feedback\", content: buildFeedbackMessageContent(id, title, feedback), display: true },\n  { triggerTurn: true, deliverAs: \"followUp\" },\n);\n```\n\n### Latency Profile\n\n```vega-lite\n{\n  \"$schema\": \"https://vega.github.io/schema/vega-lite/v5.json\",\n  \"description\": \"Local hub operation latency\",\n  \"width\": \"container\",\n  \"height\": 180,\n  \"data\": {\n    \"values\": [\n      {\"stage\": \"Open Briefing\", \"ms\": 32},\n      {\"stage\": \"Save Snapshot PNG\", \"ms\": 24},\n      {\"stage\": \"Draft Merge PUT\", \"ms\": 15},\n      {\"stage\": \"SSE Wakeup\", \"ms\": 11}\n    ]\n  },\n  \"mark\": {\"type\": \"bar\", \"cornerRadiusEnd\": 4},\n  \"encoding\": {\n    \"x\": {\"field\": \"stage\", \"type\": \"nominal\", \"title\": null},\n    \"y\": {\"field\": \"ms\", \"type\": \"quantitative\", \"title\": \"Milliseconds\"},\n    \"color\": {\"value\": \"#4f46e5\"}\n  }\n}\n```",
+      "remember": [
+        "Press `n` to open Notes, `c` after selecting text to comment, and Arrow keys to navigate between pages."
+      ],
+      "questions": [
+        {
+          "question": "If you hovered a table row or code block above, what additional context (if any) would help the agent act faster?",
+          "context": "Chunk-level open-ended question — optional, returns as unresolved if left blank."
+        }
+      ]
+    },
+    {
+      "title": "Context Panel, Multi-Tab Sync & Next Horizon",
+      "purpose": "Explore the on-demand Context drawer and confirm priorities before reviewing and submitting.",
+      "mainPoint": "Open the **Context** panel in the top bar (it supports inline & gutter comments too!), test multi-tab draft persistence, and click Next to preview everything — including annotated PNG thumbnails — on the Review screen.",
+      "keyPoints": [
+        "Multi-tab edits merge by timestamp and enforce `X-Briefing-Draft-Revision` on Submit so no tab silently overwrites another tab's saved markups or answers.",
+        "Clicking **Cancel** on the Review screen logs a quiet non-triggering note in Pi without burning an LLM turn.",
+        "Run `/brief-setup` in Pi (or `briefing setup` in your shell) anytime for copy-paste Claude Code, Codex, and Streamable HTTP MCP configs."
+      ],
+      "questions": [
+        {
+          "question": "What should we prioritize right after this visual markup & context-commenting release?",
+          "options": [
+            {
+              "label": "PR 2: Interactive Dynamic Question Trees",
+              "description": "Live branching decision graph where each answered node runs a fast Pi modelRegistry pass (with modal busy indicator) and lets you backtrack or fork earlier nodes.",
+              "recommended": true,
+              "tradeoffs": [
+                "Turns briefings into live interactive brainstorm sessions",
+                "Uses Pi modelRegistry directly so main chat stays clean"
+              ]
+            },
+            {
+              "label": "Polish & live dogfooding first",
+              "description": "Use visual markups and element comments on real plans for a few days before adding dynamic trees.",
+              "tradeoffs": [
+                "Surfaces real UX paper cuts early",
+                "Keeps scope focused before adding live LLM tree state"
+              ]
+            }
+          ]
+        }
       ]
     }
   ],
   "questions": [
     {
-      "question": "Any adjustments you'd like to see in the reading layout or keyboard shortcuts?",
-      "context": "Leave blank to test how unresolved questions return cleanly to the agent."
+      "question": "Any overall impressions, rough edges, or ideas from walking through this full showcase?",
+      "context": "Whole-briefing open question on the final Review screen (leave blank to verify unresolved handling)."
     }
   ],
-  "completionPrompt": "Review your answers, inline comments, and notes before submitting."
+  "completionPrompt": "Review your answers, context-rooted comments, annotated PNG markups, and notes before submitting."
 }

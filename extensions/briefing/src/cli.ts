@@ -244,7 +244,8 @@ export async function runCli(argv: string[]): Promise<void> {
   if (command === "demo") {
     const raw = JSON.parse(readFileSync(DEMO_PATH, "utf8")) as unknown;
     const spec = validateBriefingSpec(raw);
-    const created = await client.create(spec, { sessionId, harness });
+    const { spec: rewritten, attachments } = extractLocalAttachments(spec, dirname(DEMO_PATH));
+    const created = await client.create(rewritten, { sessionId, harness, attachments });
     if (asJson) {
       console.log(JSON.stringify(created));
     } else {

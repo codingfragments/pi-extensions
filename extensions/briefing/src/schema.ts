@@ -15,6 +15,11 @@ export const MAX_ANNOTATIONS = 500;
 export const MAX_QUOTE_CHARS = 2_000;
 export const MAX_COMMENT_CHARS = 4_000;
 export const MAX_LOCATION_CHARS = 300;
+export const MAX_SURROUNDING_CHARS = 1_000;
+export const MAX_HEADING_PATH = 6;
+export const MAX_VISUAL_MARKUPS = 50;
+export const MAX_MARKUP_ITEMS = 100;
+export const MAX_FREEHAND_POINTS = 500;
 export const MAX_NOTES = 100;
 export const MAX_USER_TEXT_CHARS = 20_000;
 export const MAX_SUBMISSION_BYTES = 8 * 1024 * 1024; // 8 MiB
@@ -66,6 +71,13 @@ export type QuestionAnswer = {
   status: "answered" | "unresolved";
 };
 
+export type AnnotationContext = {
+  targetMode: "selection" | "element";
+  elementKind?: string;
+  headingPath?: string[];
+  surroundingText?: string;
+};
+
 export type InlineAnnotation = {
   id?: string;
   location: string;
@@ -78,12 +90,53 @@ export type InlineAnnotation = {
   quote: string;
   comment: string;
   target?: Record<string, string>;
+  context?: AnnotationContext;
+};
+
+export type VisualMarkupKind =
+  | "pin"
+  | "box"
+  | "arrow"
+  | "freehand"
+  | "mermaid-node"
+  | "mermaid-edge";
+
+export type VisualMarkupItem = {
+  number: number;
+  kind: VisualMarkupKind;
+  color: string;
+  comment: string;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  x2?: number;
+  y2?: number;
+  points?: Array<{ x: number; y: number }>;
+  nodeId?: string;
+  nodeLabel?: string;
+};
+
+export type VisualMarkup = {
+  id?: string;
+  location: string;
+  sectionIndex?: number;
+  mediaKind: "image" | "mermaid";
+  mediaKey?: string;
+  sourceAlt?: string;
+  sourceSrc?: string;
+  mermaidSource?: string;
+  annotatedImageName?: string;
+  annotatedImageUrl?: string;
+  annotatedImagePath?: string;
+  items: VisualMarkupItem[];
 };
 
 export type BriefingFeedback = {
   questions: QuestionAnswer[];
   annotations: InlineAnnotation[];
   notes: string[];
+  visualMarkups?: VisualMarkup[];
 };
 
 export type BriefingStatus = "active" | "completed" | "cancelled";
@@ -570,7 +623,282 @@ export function collectExpectedQuestions(spec: BriefingSpec): ExpectedQuestion[]
   return out;
 }
 
-export function validateFeedbackSubmission(spec: BriefingSpec, raw: unknown): BriefingFeedback {
+export type FeedbackValidationOptions = {
+  resolveSnapshot?: (name: string) => { path: string; url?: string } | undefined;
+};
+
+const MARKUP_KINDS = new Set<VisualMarkupKind>([
+  "pin",
+  "box",
+  "arrow",
+  "freehand",
+  "mermaid-node",
+  "mermaid-edge",
+]);
+const SNAPSHOT_NAME_RE = /^annotated-[a-f0-9]{16}\.png$/;
+
+function assertUnitCoord(value: unknown, path: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < -0.05 || value > 1.05) {
+    throw new ValidationError(`${path} must be a normalized coordinate in [0, 1]`);
+  }
+  return Math.max(0, Math.min(1, value));
+}
+
+function validateAnnotationContext(raw: unknown, path: string): AnnotationContext {
+  const obj = assertObject(raw, path);
+  assertAllowedKeys(obj, ["targetMode", "elementKind", "headingPath", "surroundingText"], path);
+  if (obj.targetMode !== "selection" && obj.targetMode !== "element") {
+    throw new ValidationError(`${path}.targetMode must be "selection" or "element"`);
+  }
+  let elementKind: string | undefined;
+  if (obj.elementKind !== undefined) {
+    if (
+      typeof obj.elementKind !== "string" ||
+      obj.elementKind.trim().length === 0 ||
+      obj.elementKind.length > 64
+    ) {
+      throw new ValidationError(`${path}.elementKind must be a non-empty string <= 64 chars`);
+    }
+    elementKind = obj.elementKind.trim();
+  }
+  let headingPath: string[] | undefined;
+  if (obj.headingPath !== undefined) {
+    if (!Array.isArray(obj.headingPath) || obj.headingPath.length > MAX_HEADING_PATH) {
+      throw new ValidationError(
+        `${path}.headingPath must be an array of <= ${MAX_HEADING_PATH} strings`,
+      );
+    }
+    headingPath = obj.headingPath.map((h, i) => {
+      if (typeof h !== "string" || h.trim().length === 0 || h.length > MAX_LOCATION_CHARS) {
+        throw new ValidationError(`${path}.headingPath[${i}] must be a non-empty string`);
+      }
+      return h.trim();
+    });
+  }
+  let surroundingText: string | undefined;
+  if (obj.surroundingText !== undefined) {
+    if (
+      typeof obj.surroundingText !== "string" ||
+      obj.surroundingText.length > MAX_SURROUNDING_CHARS
+    ) {
+      throw new ValidationError(
+        `${path}.surroundingText must be a string <= ${MAX_SURROUNDING_CHARS} chars`,
+      );
+    }
+    const trimmed = obj.surroundingText.trim();
+    if (trimmed) surroundingText = trimmed;
+  }
+  return {
+    targetMode: obj.targetMode,
+    ...(elementKind ? { elementKind } : {}),
+    ...(headingPath && headingPath.length > 0 ? { headingPath } : {}),
+    ...(surroundingText ? { surroundingText } : {}),
+  };
+}
+
+function validateVisualMarkup(
+  raw: unknown,
+  path: string,
+  options?: FeedbackValidationOptions,
+): VisualMarkup {
+  const obj = assertObject(raw, path);
+  assertAllowedKeys(
+    obj,
+    [
+      "id",
+      "location",
+      "sectionIndex",
+      "mediaKind",
+      "mediaKey",
+      "sourceAlt",
+      "sourceSrc",
+      "mermaidSource",
+      "annotatedImageName",
+      "items",
+    ],
+    path,
+  );
+
+  if (
+    typeof obj.location !== "string" ||
+    obj.location.trim().length === 0 ||
+    obj.location.length > MAX_LOCATION_CHARS
+  ) {
+    throw new ValidationError(
+      `${path}.location must be a non-empty string <= ${MAX_LOCATION_CHARS} chars`,
+    );
+  }
+  if (obj.mediaKind !== "image" && obj.mediaKind !== "mermaid") {
+    throw new ValidationError(`${path}.mediaKind must be "image" or "mermaid"`);
+  }
+  let sectionIndex: number | undefined;
+  if (obj.sectionIndex !== undefined) {
+    if (
+      typeof obj.sectionIndex !== "number" ||
+      !Number.isInteger(obj.sectionIndex) ||
+      obj.sectionIndex < 0
+    ) {
+      throw new ValidationError(`${path}.sectionIndex must be a non-negative integer`);
+    }
+    sectionIndex = obj.sectionIndex;
+  }
+  let sourceAlt: string | undefined;
+  if (obj.sourceAlt !== undefined) {
+    if (typeof obj.sourceAlt !== "string" || obj.sourceAlt.length > MAX_LOCATION_CHARS) {
+      throw new ValidationError(
+        `${path}.sourceAlt must be a string <= ${MAX_LOCATION_CHARS} chars`,
+      );
+    }
+    const t = obj.sourceAlt.trim();
+    if (t) sourceAlt = t;
+  }
+  let sourceSrc: string | undefined;
+  if (obj.sourceSrc !== undefined) {
+    if (typeof obj.sourceSrc !== "string" || obj.sourceSrc.length > 2_000) {
+      throw new ValidationError(`${path}.sourceSrc must be a string <= 2000 chars`);
+    }
+    const t = obj.sourceSrc.trim();
+    if (t) sourceSrc = t;
+  }
+  let mermaidSource: string | undefined;
+  if (obj.mermaidSource !== undefined) {
+    if (
+      typeof obj.mermaidSource !== "string" ||
+      obj.mermaidSource.length > MAX_FENCED_BLOCK_BYTES
+    ) {
+      throw new ValidationError(`${path}.mermaidSource exceeds maximum size`);
+    }
+    const t = obj.mermaidSource.trim();
+    if (t) mermaidSource = t;
+  }
+  let annotatedImageName: string | undefined;
+  let annotatedImagePath: string | undefined;
+  let annotatedImageUrl: string | undefined;
+  if (obj.annotatedImageName !== undefined) {
+    if (
+      typeof obj.annotatedImageName !== "string" ||
+      !SNAPSHOT_NAME_RE.test(obj.annotatedImageName)
+    ) {
+      throw new ValidationError(`${path}.annotatedImageName is not a valid snapshot name`);
+    }
+    annotatedImageName = obj.annotatedImageName;
+    if (options?.resolveSnapshot) {
+      const resolved = options.resolveSnapshot(annotatedImageName);
+      if (!resolved) {
+        throw new ValidationError(`${path}.annotatedImageName does not exist for this briefing`);
+      }
+      annotatedImagePath = resolved.path;
+      if (resolved.url) annotatedImageUrl = resolved.url;
+    }
+  }
+
+  if (!Array.isArray(obj.items) || obj.items.length === 0 || obj.items.length > MAX_MARKUP_ITEMS) {
+    throw new ValidationError(`${path}.items must contain 1-${MAX_MARKUP_ITEMS} markup items`);
+  }
+
+  const items: VisualMarkupItem[] = obj.items.map((rawItem, idx) => {
+    const iPath = `${path}.items[${idx}]`;
+    const it = assertObject(rawItem, iPath);
+    assertAllowedKeys(
+      it,
+      [
+        "number",
+        "kind",
+        "color",
+        "comment",
+        "x",
+        "y",
+        "w",
+        "h",
+        "x2",
+        "y2",
+        "points",
+        "nodeId",
+        "nodeLabel",
+      ],
+      iPath,
+    );
+    if (typeof it.number !== "number" || !Number.isInteger(it.number) || it.number < 1) {
+      throw new ValidationError(`${iPath}.number must be a positive integer`);
+    }
+    if (typeof it.kind !== "string" || !MARKUP_KINDS.has(it.kind as VisualMarkupKind)) {
+      throw new ValidationError(`${iPath}.kind is invalid`);
+    }
+    if (typeof it.color !== "string" || it.color.trim().length === 0 || it.color.length > 32) {
+      throw new ValidationError(`${iPath}.color must be a non-empty string <= 32 chars`);
+    }
+    if (typeof it.comment !== "string" || it.comment.length > MAX_COMMENT_CHARS) {
+      throw new ValidationError(`${iPath}.comment must be a string <= ${MAX_COMMENT_CHARS} chars`);
+    }
+    const kind = it.kind as VisualMarkupKind;
+    const out: VisualMarkupItem = {
+      number: it.number,
+      kind,
+      color: it.color.trim(),
+      comment: it.comment.trim(),
+    };
+    if (it.x !== undefined) out.x = assertUnitCoord(it.x, `${iPath}.x`);
+    if (it.y !== undefined) out.y = assertUnitCoord(it.y, `${iPath}.y`);
+    if (it.w !== undefined) out.w = assertUnitCoord(it.w, `${iPath}.w`);
+    if (it.h !== undefined) out.h = assertUnitCoord(it.h, `${iPath}.h`);
+    if (it.x2 !== undefined) out.x2 = assertUnitCoord(it.x2, `${iPath}.x2`);
+    if (it.y2 !== undefined) out.y2 = assertUnitCoord(it.y2, `${iPath}.y2`);
+    if (it.points !== undefined) {
+      if (!Array.isArray(it.points) || it.points.length > MAX_FREEHAND_POINTS) {
+        throw new ValidationError(
+          `${iPath}.points must be an array of <= ${MAX_FREEHAND_POINTS} points`,
+        );
+      }
+      out.points = it.points.map((pt, pIdx) => {
+        const ptObj = assertObject(pt, `${iPath}.points[${pIdx}]`);
+        assertAllowedKeys(ptObj, ["x", "y"], `${iPath}.points[${pIdx}]`);
+        return {
+          x: assertUnitCoord(ptObj.x, `${iPath}.points[${pIdx}].x`),
+          y: assertUnitCoord(ptObj.y, `${iPath}.points[${pIdx}].y`),
+        };
+      });
+    }
+    if (it.nodeId !== undefined) {
+      if (typeof it.nodeId !== "string" || it.nodeId.length > 200) {
+        throw new ValidationError(`${iPath}.nodeId must be a string <= 200 chars`);
+      }
+      const t = it.nodeId.trim();
+      if (t) out.nodeId = t;
+    }
+    if (it.nodeLabel !== undefined) {
+      if (typeof it.nodeLabel !== "string" || it.nodeLabel.length > MAX_LOCATION_CHARS) {
+        throw new ValidationError(
+          `${iPath}.nodeLabel must be a string <= ${MAX_LOCATION_CHARS} chars`,
+        );
+      }
+      const t = it.nodeLabel.trim();
+      if (t) out.nodeLabel = t;
+    }
+    return out;
+  });
+
+  return {
+    location: obj.location.trim(),
+    ...(sectionIndex !== undefined ? { sectionIndex } : {}),
+    mediaKind: obj.mediaKind,
+    ...(typeof obj.mediaKey === "string" && obj.mediaKey.trim()
+      ? { mediaKey: obj.mediaKey.trim().slice(0, 120) }
+      : {}),
+    ...(sourceAlt ? { sourceAlt } : {}),
+    ...(sourceSrc ? { sourceSrc } : {}),
+    ...(mermaidSource ? { mermaidSource } : {}),
+    ...(annotatedImageName ? { annotatedImageName } : {}),
+    ...(annotatedImageUrl ? { annotatedImageUrl } : {}),
+    ...(annotatedImagePath ? { annotatedImagePath } : {}),
+    items,
+  };
+}
+
+export function validateFeedbackSubmission(
+  spec: BriefingSpec,
+  raw: unknown,
+  options?: FeedbackValidationOptions,
+): BriefingFeedback {
   const bytes = Buffer.byteLength(JSON.stringify(raw ?? null), "utf8");
   if (bytes > MAX_SUBMISSION_BYTES) {
     throw new ValidationError(
@@ -578,7 +906,7 @@ export function validateFeedbackSubmission(spec: BriefingSpec, raw: unknown): Br
     );
   }
   const obj = assertObject(raw, "submission");
-  assertAllowedKeys(obj, ["questions", "annotations", "notes"], "submission");
+  assertAllowedKeys(obj, ["questions", "annotations", "notes", "visualMarkups"], "submission");
 
   const expected = collectExpectedQuestions(spec);
   if (!Array.isArray(obj.questions)) {
@@ -666,6 +994,7 @@ export function validateFeedbackSubmission(spec: BriefingSpec, raw: unknown): Br
         "quote",
         "comment",
         "target",
+        "context",
       ],
       p,
     );
@@ -707,11 +1036,16 @@ export function validateFeedbackSubmission(spec: BriefingSpec, raw: unknown): Br
         target[k] = v;
       }
     }
+    let context: AnnotationContext | undefined;
+    if (ann.context !== undefined) {
+      context = validateAnnotationContext(ann.context, `${p}.context`);
+    }
     return {
       location: ann.location.trim(),
       quote: ann.quote.trim(),
       comment: ann.comment.trim(),
       ...(target ? { target } : {}),
+      ...(context ? { context } : {}),
     };
   });
 
@@ -735,7 +1069,27 @@ export function validateFeedbackSubmission(spec: BriefingSpec, raw: unknown): Br
     if (trimmed.length > 0) notes.push(trimmed);
   });
 
-  return { questions, annotations, notes };
+  let visualMarkups: VisualMarkup[] | undefined;
+  if (obj.visualMarkups !== undefined) {
+    if (!Array.isArray(obj.visualMarkups)) {
+      throw new ValidationError("submission.visualMarkups must be an array");
+    }
+    if (obj.visualMarkups.length > MAX_VISUAL_MARKUPS) {
+      throw new ValidationError(`submission.visualMarkups exceeds ${MAX_VISUAL_MARKUPS} items`);
+    }
+    if (obj.visualMarkups.length > 0) {
+      visualMarkups = obj.visualMarkups.map((rawMarkup, idx) =>
+        validateVisualMarkup(rawMarkup, `submission.visualMarkups[${idx}]`, options),
+      );
+    }
+  }
+
+  return {
+    questions,
+    annotations,
+    notes,
+    ...(visualMarkups ? { visualMarkups } : {}),
+  };
 }
 
 export function emptyFeedbackFor(spec: BriefingSpec): BriefingFeedback {
@@ -756,7 +1110,17 @@ export function emptyFeedbackFor(spec: BriefingSpec): BriefingFeedback {
 export function summarizeFeedback(feedback: BriefingFeedback): string {
   const answered = feedback.questions.filter((q) => q.status === "answered").length;
   const unresolved = feedback.questions.length - answered;
-  return `${answered} answered, ${unresolved} unresolved, ${feedback.annotations.length} inline comments, ${feedback.notes.length} notes`;
+  const markupCount = feedback.visualMarkups?.length ?? 0;
+  const parts = [
+    `${answered} answered`,
+    `${unresolved} unresolved`,
+    `${feedback.annotations.length} inline comments`,
+  ];
+  if (markupCount > 0) {
+    parts.push(`${markupCount} visual ${markupCount === 1 ? "markup" : "markups"}`);
+  }
+  parts.push(`${feedback.notes.length} notes`);
+  return parts.join(", ");
 }
 
 export function buildPiGuidelines(proactive: boolean): string[] {
@@ -770,7 +1134,7 @@ export function buildPiGuidelines(proactive: boolean): string[] {
     "Give choices 2-4 distinct options with the recommended option first and marked (`recommended: true`), or omit options for open questions. To refer back to an earlier chunk, link `[text](#section-N)` (1-based).",
     "Markdown fields support GFM tables, fenced code blocks, ```mermaid diagrams, ```vega-lite charts, and `![alt](path)` images/videos (https URL or local PNG/JPEG/GIF/WebP/MP4/MOV/WebM path). Use rich blocks only when they clarify.",
     "brief_user returns immediately with the briefing URL so Pi stays interactive — do NOT repeat the briefing content in chat and do NOT act on unanswered questions yet. Share the link in one short sentence and wait; submitted feedback arrives automatically in a follow-up message.",
-    "When briefing feedback arrives, respond ONLY to the feedback: act on question answers, treat any `unresolved` question as still open (never as approval), address every inline comment using its location and quote, and act on free-standing notes.",
+    "When briefing feedback arrives, respond ONLY to the feedback: act on question answers, treat any `unresolved` question as still open (never as approval), address every context-rooted inline comment using its location, element context, and quote, act on any image/Mermaid visual markups (numbered annotations and annotated PNG snapshots), and act on free-standing notes.",
   ];
 }
 

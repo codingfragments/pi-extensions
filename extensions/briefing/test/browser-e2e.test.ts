@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { extractLocalAttachments } from "../src/attachments.ts";
 import { BriefingHub } from "../src/hub.ts";
+import { validateBriefingSpec } from "../src/schema.ts";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const DEMO_PATH = join(TEST_DIR, "..", "src", "ui", "demo.json");
@@ -13,7 +15,9 @@ const DEMO_PATH = join(TEST_DIR, "..", "src", "ui", "demo.json");
 type PlaywrightLocator = {
   count(): Promise<number>;
   textContent(): Promise<string | null>;
+  getAttribute(name: string): Promise<string | null>;
   isVisible(): Promise<boolean>;
+  boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
   evaluate<T = unknown>(fn: (el: never) => T): Promise<T>;
 };
 
@@ -28,6 +32,15 @@ type PlaywrightPage = {
   textContent(selector: string): Promise<string | null>;
   evaluate<T = unknown>(fn: () => T): Promise<T>;
   locator(selector: string): PlaywrightLocator;
+  keyboard: {
+    press(key: string): Promise<void>;
+  };
+  mouse: {
+    move(x: number, y: number): Promise<void>;
+    down(): Promise<void>;
+    up(): Promise<void>;
+    click(x: number, y: number): Promise<void>;
+  };
 };
 
 type PlaywrightModule = {
@@ -93,8 +106,14 @@ describe("Browser SPA end-to-end (Playwright)", () => {
     }
 
     try {
-      const demoSpec = JSON.parse(readFileSync(DEMO_PATH, "utf8")) as Record<string, unknown>;
-      const rec = hub.store.create(demoSpec, { sessionId: "e2e-sess", harness: "pi" });
+      const validatedDemo = validateBriefingSpec(JSON.parse(readFileSync(DEMO_PATH, "utf8")));
+      const extractedDemo = extractLocalAttachments(validatedDemo, dirname(DEMO_PATH));
+      assert.equal(extractedDemo.attachments.length, 1, "Demo must bundle sample mockup PNG");
+      const rec = hub.store.create(extractedDemo.spec, {
+        sessionId: "e2e-sess",
+        harness: "pi",
+        attachments: extractedDemo.attachments,
+      });
       const url = `${hub.meta.origin}/briefing/${rec.id}`;
 
       const context = await browser.newContext();
@@ -107,7 +126,7 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       await page.goto(url, { waitUntil: "networkidle" });
       await page.waitForSelector(".chunk-title");
       const topTitle = await page.textContent("#topbar-title");
-      assert.equal(topTitle, "Non-Blocking Briefing Architecture");
+      assert.equal(topTitle, "Pi Briefing — Full Capability Showcase");
       assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join("; ")}`);
 
       // 2. Mermaid diagram rendered to SVG on Chunk 1
@@ -190,7 +209,14 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       const stillSelected = await page.locator(".option-card.selected").count();
       assert.equal(stillSelected, 1, "Selected option must persist across reload");
 
-      // 7. Navigate to Chunk 2 and verify Vega-Lite chart renders under strict CSP (ast: true)
+      // 7. Navigate to Chunk 2 (Image mockup + multiSelect) & Chunk 3 (Vega-Lite chart under strict CSP)
+      await page.click("#btn-next");
+      await page.waitForSelector(".image-markup-wrap img");
+      // Select two options on Chunk 2's multiSelect question
+      await page.click(".option-card >> nth=0");
+      await page.click(".option-card >> nth=1");
+      assert.equal(await page.locator(".option-card.selected").count(), 2);
+
       await page.click("#btn-next");
       await page.waitForSelector(".chart-wrap svg", { timeout: 10_000 });
       const chartSvgCount = await page.locator(".chart-wrap svg").count();
@@ -204,8 +230,9 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       await page.fill("#note-input", "End-to-end Playwright note.");
       await page.click("#btn-add-note");
 
-      // 9. Advance to Review & Submit (first click may nudge an unseen review question; if still enabled, click again)
-      await page.click("#btn-next");
+      // 9. Jump directly to Review & Submit via Outline sidebar and submit
+      await page.click("#tab-outline");
+      await page.click(".outline-item:has-text('Review & Submit')");
       await page.waitForSelector(".review-actions .primary-btn");
       await page.click(".review-actions .primary-btn");
       const bannerAlreadyVisible = await page.locator("#status-banner:not(.hidden)").count();
@@ -219,11 +246,13 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       }
       await page.waitForSelector("#status-banner:not(.hidden)");
 
-      // 10. Confirm hub store persisted exact structured feedback (including EDITED comment) & zero page errors
+      // 10. Confirm hub store persisted exact structured feedback (including EDITED comment & multiSelect!) & zero page errors
       const finalRec = hub.store.get(rec.id);
       assert.equal(finalRec?.status, "completed");
       assert.equal(finalRec?.feedback?.questions[0].status, "answered");
-      assert.equal(finalRec?.feedback?.questions[1].status, "unresolved");
+      assert.equal(finalRec?.feedback?.questions[1].status, "answered");
+      assert.equal(finalRec?.feedback?.questions[1].selected.length, 2);
+      assert.equal(finalRec?.feedback?.questions[2].status, "unresolved");
       assert.equal(finalRec?.feedback?.annotations.length, 2);
       assert.ok(
         finalRec?.feedback?.annotations.some((a) => a.comment === "Edited inline comment!"),
@@ -233,7 +262,11 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join("; ")}`);
 
       // 11. Two-page concurrent draft merge: Tab A's displayed selection must stay synced with merged server state!
-      const rec2 = hub.store.create(demoSpec, { sessionId: "e2e-multi", harness: "pi" });
+      const rec2 = hub.store.create(extractedDemo.spec, {
+        sessionId: "e2e-multi",
+        harness: "pi",
+        attachments: extractedDemo.attachments,
+      });
       const url2 = `${hub.meta.origin}/briefing/${rec2.id}`;
       const tabA = await context.newPage();
       const tabB = await context.newPage();
@@ -278,6 +311,211 @@ describe("Browser SPA end-to-end (Playwright)", () => {
         true,
         "Newer server-merged Option 1 must be visibly selected in Tab A UI",
       );
+
+      // 12. Visual Markup Editor (Image + Mermaid) & Context-Rooted Element Commenting E2E!
+      const tinyPngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAQklEQVR42u3PQQ0AAAwCoNm/9HI83BLk2gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwN4GD4AAAQ+kK6kAAAAASUVORK5CYII=";
+      const visualSpec = {
+        title: "Visual Markup & Element Comments",
+        goal: "Verify image markup, Mermaid node snap, baked PNG export, and element gutter comments.",
+        chunks: [
+          {
+            title: "Design Review",
+            mainPoint: "Inspect both the diagram and the mock screenshot below.",
+            keyPoints: ["First bullet item to comment on"],
+            details:
+              "### Architecture\n\n![Mockup screenshot](__BRIEFING_MEDIA__/abcdef0123456789.png)\n\n```mermaid\nflowchart LR\n  Client[Browser SPA] -->|SSE| Hub[Local Hub]\n```\n\n```typescript\nconst ok = true;\n```",
+          },
+        ],
+      };
+      const rec3 = hub.store.create(visualSpec, {
+        sessionId: "e2e-visual",
+        harness: "pi",
+        attachments: [{ name: "abcdef0123456789.png", mime: "image/png", base64: tinyPngBase64 }],
+      });
+      const vPage = await context.newPage();
+      const vErrors: string[] = [];
+      vPage.on("pageerror", (err: Error) => vErrors.push(err.message));
+      await vPage.goto(`${hub.meta.origin}/briefing/${rec3.id}`, { waitUntil: "networkidle" });
+      await vPage.waitForSelector(".diagram-wrap svg", { timeout: 10_000 });
+      await vPage.waitForSelector(".image-markup-wrap img");
+
+      // 12a. Mark up the local image with a Box + comment and save baked PNG
+      await vPage.click(".image-markup-wrap .markup-open-btn");
+      await vPage.waitForSelector("#markup-modal:not(.hidden)");
+      await vPage.click("#markup-toolbar button[data-tool='box']");
+      const imgStage = await vPage.locator(".markup-stage-inner").boundingBox();
+      assert.ok(imgStage, "Image markup stage must have bounding box");
+      await vPage.mouse.move(imgStage.x + imgStage.width * 0.2, imgStage.y + imgStage.height * 0.2);
+      await vPage.mouse.down();
+      await vPage.mouse.move(imgStage.x + imgStage.width * 0.7, imgStage.y + imgStage.height * 0.7);
+      await vPage.mouse.up();
+      await vPage.waitForSelector(".markup-rail-textarea");
+      await vPage.fill(".markup-rail-textarea", "Tighten spacing inside this card");
+      await vPage.click("#btn-markup-save");
+      await vPage.waitForSelector("#markup-modal", { state: "hidden" });
+      const imgBadge = await vPage
+        .locator(".image-markup-wrap .markup-count-badge")
+        .getAttribute("data-label");
+      assert.equal(imgBadge, "1 markup");
+      // Verify zero text nodes inside .media-action-bar (text offsets remain completely clean)
+      const imgActionText = await vPage.textContent(".image-markup-wrap .media-action-bar");
+      assert.equal((imgActionText ?? "").trim(), "");
+
+      // 12b. Mark up the Mermaid diagram: snap BOTH a Node AND an Edge, test modal keyboard isolation, save baked PNG!
+      await vPage.click(".diagram-wrap .markup-open-btn");
+      await vPage.waitForSelector("#markup-modal:not(.hidden)");
+      await vPage.waitForSelector(".markup-base-svg-host svg g.node");
+      // ArrowRight while modal is open must NOT advance underlying briefing!
+      await vPage.keyboard.press("ArrowRight");
+      assert.equal(await vPage.textContent("#progress-label"), "Step 1 of 1");
+
+      const nodeBox = await vPage
+        .locator(".markup-base-svg-host svg g.node >> nth=0")
+        .boundingBox();
+      assert.ok(nodeBox, "Mermaid node must have bounding box");
+      await vPage.mouse.click(nodeBox.x + nodeBox.width / 2, nodeBox.y + nodeBox.height / 2);
+      await vPage.waitForSelector(".markup-rail-textarea");
+      // Verify pin badge aligns tightly with the clicked Mermaid node center (same coordinate system!)
+      const pinBox = await vPage.locator(".markup-pin-badge >> nth=0").boundingBox();
+      assert.ok(pinBox, "Rendered pin badge must have bounding box");
+      const nodeCx = nodeBox.x + nodeBox.width / 2;
+      const nodeCy = nodeBox.y + nodeBox.height / 2;
+      const pinCx = pinBox.x + pinBox.width / 2;
+      const pinCy = pinBox.y + pinBox.height / 2;
+      assert.ok(
+        Math.abs(pinCx - nodeCx) <= 5 && Math.abs(pinCy - nodeCy) <= 5,
+        `Pin center (${pinCx},${pinCy}) diverged from Mermaid node center (${nodeCx},${nodeCy})`,
+      );
+      await vPage.fill(".markup-rail-textarea", "Add SSE reconnect indicator here");
+
+      // Also click the Mermaid edge label/path to test semantic mermaid-edge snap!
+      const edgeBox = await vPage
+        .locator(".markup-base-svg-host svg g.edgeLabel >> nth=0")
+        .boundingBox();
+      assert.ok(edgeBox, "Mermaid edge label must have bounding box");
+      await vPage.mouse.click(edgeBox.x + edgeBox.width / 2, edgeBox.y + edgeBox.height / 2);
+      await vPage.fill(".markup-rail-textarea >> nth=1", "Encrypt SSE stream");
+
+      await vPage.click("#btn-markup-save");
+      await vPage.waitForSelector("#markup-modal", { state: "hidden" });
+      const mmdBadge = await vPage
+        .locator(".diagram-wrap .markup-count-badge")
+        .getAttribute("data-label");
+      assert.equal(mmdBadge, "2 markups");
+
+      // 12c. Code-block gutter button must be visibly clickable outside scrolling <pre>, and multi-comment block thread must allow editing first & deleting second!
+      const codeBtnBox = await vPage.locator(".code-block-wrap > .block-comment-btn").boundingBox();
+      assert.ok(
+        codeBtnBox && codeBtnBox.width > 10,
+        "Code-block gutter button must be visible and unclipped",
+      );
+      await vPage.click(".code-block-wrap > .block-comment-btn");
+      await vPage.waitForSelector("#comment-popover:not(.hidden) textarea");
+      await vPage.fill("#comment-popover textarea", "Comment 1 on code block");
+      await vPage.click("#comment-popover .primary-btn");
+      await vPage.waitForSelector(".code-block-wrap.has-block-comment");
+
+      // Add a SECOND comment to the same code block via '+ Add'
+      await vPage.click(".code-block-wrap > .block-comment-btn");
+      await vPage.waitForSelector("#comment-popover:not(.hidden) button:has-text('+ Add')");
+      await vPage.click("#comment-popover button:has-text('+ Add')");
+      await vPage.waitForSelector("#comment-popover:not(.hidden) textarea");
+      await vPage.fill("#comment-popover textarea", "Comment 2 on code block");
+      await vPage.click("#comment-popover .primary-btn");
+      assert.equal(
+        await vPage.locator(".code-block-wrap > .block-comment-btn").getAttribute("data-label"),
+        "2",
+      );
+
+      // Open block thread -> edit first comment, delete second comment!
+      await vPage.click(".code-block-wrap > .block-comment-btn");
+      await vPage.waitForSelector("#comment-popover .comment-ref-item");
+      await vPage.click("#comment-popover .comment-ref-item >> nth=0 >> button:has-text('Edit')");
+      await vPage.waitForSelector("#comment-popover textarea");
+      await vPage.fill("#comment-popover textarea", "Comment 1 edited!");
+      await vPage.click("#comment-popover .primary-btn");
+
+      await vPage.click(".code-block-wrap > .block-comment-btn");
+      await vPage.waitForSelector("#comment-popover .comment-ref-item");
+      await vPage.click("#comment-popover .comment-ref-item >> nth=1 >> button:has-text('Delete')");
+      await vPage.click(
+        "#comment-popover .comment-ref-item >> nth=1 >> button:has-text('Confirm delete')",
+      );
+
+      // 12d. Wait for draft save, reload page, confirm markups & edited code-block comment persist!
+      await vPage.waitForFunction(
+        () => document.getElementById("sync-status")?.textContent === "Saved",
+      );
+      await vPage.reload({ waitUntil: "networkidle" });
+      await vPage.waitForSelector(".code-block-wrap.has-block-comment");
+      assert.equal(
+        await vPage.locator(".image-markup-wrap .markup-count-badge").getAttribute("data-label"),
+        "1 markup",
+      );
+      assert.equal(
+        await vPage.locator(".diagram-wrap .markup-count-badge").getAttribute("data-label"),
+        "2 markups",
+      );
+
+      // 12e. Multi-tab submit reconciliation: open Tab 2 already on Review BEFORE a new note is added on Tab 1,
+      // then submit from Tab 2 -> both markups & Tab 1's note MUST be preserved in final submission!
+      const vTab2 = await context.newPage();
+      await vTab2.goto(`${hub.meta.origin}/briefing/${rec3.id}`, { waitUntil: "networkidle" });
+      await vTab2.click("#btn-next");
+      await vTab2.waitForSelector(".review-markup-thumb");
+      const thumbCount = await vTab2.locator(".review-markup-thumb").count();
+      assert.equal(
+        thumbCount,
+        2,
+        "Both image and Mermaid annotated PNG thumbnails must render on Review",
+      );
+
+      // Add a note on Tab 1 and wait for Saved while Tab 2 sits idle on Review
+      await vPage.click("#btn-sidebar");
+      const hiddenV = await vPage.locator("#sidebar.hidden").count();
+      if (hiddenV > 0) await vPage.click("#btn-sidebar");
+      await vPage.click("#tab-notes");
+      await vPage.fill("#note-input", "Note added in Tab 1 before Tab 2 submits");
+      await vPage.click("#btn-add-note");
+      await vPage.waitForFunction(
+        () => document.getElementById("sync-status")?.textContent === "Saved",
+      );
+
+      // Submit from Tab 2 -> reconciles latest server draft first!
+      await vTab2.click(".review-actions .primary-btn");
+      await vTab2.waitForSelector("#status-banner:not(.hidden)");
+
+      const finalVisual = hub.store.get(rec3.id);
+      assert.equal(finalVisual?.status, "completed");
+      const visualFeedback = finalVisual?.feedback;
+      assert.ok(visualFeedback, "Visual feedback must exist");
+      assert.equal(visualFeedback.visualMarkups?.length, 2);
+      const imgMarkup = visualFeedback.visualMarkups?.find((m) => m.mediaKind === "image");
+      const mmdMarkup = visualFeedback.visualMarkups?.find((m) => m.mediaKind === "mermaid");
+      assert.ok(imgMarkup?.annotatedImagePath, "Image markup must have verified on-disk PNG");
+      assert.ok(mmdMarkup?.annotatedImagePath, "Mermaid markup must have verified on-disk PNG");
+      // Verify baked Mermaid PNG is a real non-trivial image (>2KB, not blank)
+      const mmdPngBytes = readFileSync(mmdMarkup.annotatedImagePath);
+      assert.ok(
+        mmdPngBytes.length > 2_000,
+        `Expected non-blank Mermaid PNG (>2KB), got ${mmdPngBytes.length} bytes`,
+      );
+      assert.equal(imgMarkup.items[0].kind, "box");
+      assert.equal(imgMarkup.items[0].comment, "Tighten spacing inside this card");
+      assert.equal(mmdMarkup.items[0].kind, "mermaid-node");
+      assert.ok(mmdMarkup.items[0].nodeLabel, "Mermaid node snap must capture nodeLabel");
+      assert.equal(mmdMarkup.items[1].kind, "mermaid-edge");
+      assert.equal(mmdMarkup.items[1].comment, "Encrypt SSE stream");
+      assert.equal(visualFeedback.annotations.length, 1);
+      assert.equal(visualFeedback.annotations[0].comment, "Comment 1 edited!");
+      assert.equal(visualFeedback.annotations[0].context?.targetMode, "element");
+      assert.equal(visualFeedback.annotations[0].context?.elementKind, "code-block");
+      assert.ok(
+        visualFeedback.notes.includes("Note added in Tab 1 before Tab 2 submits"),
+        "Submitting from stale Review tab must reconcile latest server draft",
+      );
+      assert.deepEqual(vErrors, [], `Unexpected visual page errors: ${vErrors.join("; ")}`);
 
       await context.close();
     } finally {

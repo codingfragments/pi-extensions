@@ -1,6 +1,6 @@
 # briefing
 
-Pi-native **non-blocking** paced browser briefings with an on-demand local hub daemon, rich offline browser SPA (GFM Markdown, syntax highlighting, Mermaid, Vega-Lite, local images/videos, semantic inline passage commenting, draft persistence), CLI, and **stdio + Streamable HTTP MCP** compatibility for Claude Code, Codex, Claude Cowork, Antithesis, and other MCP harnesses.
+Pi-native **non-blocking** paced browser briefings with an on-demand local hub daemon, rich offline browser SPA (GFM Markdown, syntax highlighting, Mermaid, Vega-Lite, local images/videos, **popup visual markup editor for images & Mermaid diagrams**, **context-rooted element & text-selection commenting**, draft persistence), CLI, and **stdio + Streamable HTTP MCP** compatibility for Claude Code, Codex, Claude Cowork, Antithesis, and other MCP harnesses.
 
 ## Why this exists
 
@@ -28,6 +28,16 @@ In Pi, `brief_user` returns **immediately** with the briefing URL:
 - `/brief-open [id]` — Re-open the latest (or specified) active briefing in your browser.
 - `/brief-cancel [id]` — Cancel the latest (or specified) active briefing.
 - `/brief-setup` — Print ready-to-paste MCP setup snippets for Claude Code, Codex, and HTTP MCP clients.
+
+## Visual Markup Editor & Context-Rooted Comments
+
+- **Image & Mermaid popup markup editor:** Click any inline image (or **Markup** on any image or Mermaid diagram, including inside the Context panel) to open the popup canvas editor:
+  - Numbered **Pin**, **Box**, **Arrow**, and **Draw** (freehand) tools with a 4-color palette, Undo/Clear, and a comment rail pairing each numbered shape (`#1`, `#2`, …) with its feedback.
+  - **Mermaid semantic node & edge snap:** Clicking any Mermaid node, cluster, actor, edge path, or edge label snaps a numbered marker capturing its `nodeId` and `nodeLabel` (`mermaid-node` / `mermaid-edge`).
+  - **Baked annotated PNG + multimodal delivery:** Saving exports an annotated PNG snapshot (`POST /api/briefings/:id/markups/snapshot`, validated by Origin + PNG magic bytes + 6 MiB cap, stored `0600` with briefing TTL sweep) and delivers both structured JSON metadata and inline multimodal `image` content blocks to Pi and MCP harnesses.
+- **Context-rooted comments on any element or selection:**
+  - Hover or focus any block element (heading, paragraph, bullet, table row, code block, callout, remember box, or Context panel block) to reveal a subtle gutter `+` comment button (multiple comments per block supported via a per-block Edit/Delete/+Add thread popover), or select any passage to comment inline.
+  - Every comment captures structured `context` (`targetMode`, `elementKind`, `headingPath`, `surroundingText`) alongside `location` and `quote`.
 
 ### Testing in isolation (fish)
 

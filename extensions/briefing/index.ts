@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -84,11 +84,61 @@ export function pendingBriefingsFromEntries(
   return Array.from(open.values());
 }
 
+const MAX_INLINE_FEEDBACK_IMAGES = 6;
+const MAX_INLINE_IMAGE_BYTES = 6 * 1024 * 1024;
+
+type InlineImageAttachmentPlan = {
+  images: Array<{ type: "image"; data: string; mimeType: string }>;
+  inlineIndexByMarkup: Map<number, number>;
+  omissionReasonByMarkup: Map<number, string>;
+};
+
+function collectInlineImages(feedback: BriefingFeedback): InlineImageAttachmentPlan {
+  const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+  const inlineIndexByMarkup = new Map<number, number>();
+  const omissionReasonByMarkup = new Map<number, string>();
+  const markups = feedback.visualMarkups ?? [];
+
+  markups.forEach((vm, idx) => {
+    if (!vm.annotatedImagePath) return;
+    if (images.length >= MAX_INLINE_FEEDBACK_IMAGES) {
+      omissionReasonByMarkup.set(
+        idx,
+        `omitted from inline images due to ${MAX_INLINE_FEEDBACK_IMAGES}-image limit; read from disk path above`,
+      );
+      return;
+    }
+    if (!existsSync(vm.annotatedImagePath)) {
+      omissionReasonByMarkup.set(idx, "snapshot file not found on disk");
+      return;
+    }
+    try {
+      const stat = statSync(vm.annotatedImagePath);
+      if (stat.size === 0 || stat.size > MAX_INLINE_IMAGE_BYTES) {
+        omissionReasonByMarkup.set(
+          idx,
+          "snapshot exceeds inline image size limit; read from disk path above",
+        );
+        return;
+      }
+      const data = readFileSync(vm.annotatedImagePath).toString("base64");
+      images.push({ type: "image", data, mimeType: "image/png" });
+      inlineIndexByMarkup.set(idx, images.length);
+    } catch {
+      omissionReasonByMarkup.set(idx, "snapshot unreadable; read from disk path above");
+    }
+  });
+
+  return { images, inlineIndexByMarkup, omissionReasonByMarkup };
+}
+
 export function formatFeedbackForModel(
   briefingId: string,
   title: string,
   feedback: BriefingFeedback,
+  attachmentPlan?: InlineImageAttachmentPlan,
 ): string {
+  const plan = attachmentPlan ?? collectInlineImages(feedback);
   const lines: string[] = [
     `[briefing-feedback] The user submitted feedback for briefing "${title}" (${briefingId}).`,
     "Respond ONLY to this feedback (do not repeat the briefing). Treat every `unresolved` question as still open, never as approval.",
@@ -111,12 +161,50 @@ export function formatFeedbackForModel(
   }
 
   if (feedback.annotations.length > 0) {
-    lines.push("## Inline Comments");
+    lines.push("## Inline & Context-Rooted Comments");
     for (const ann of feedback.annotations) {
-      lines.push(`- **${ann.location}**`);
+      const ctxParts: string[] = [];
+      if (ann.context?.targetMode) ctxParts.push(ann.context.targetMode);
+      if (ann.context?.elementKind) ctxParts.push(ann.context.elementKind);
+      if (ann.context?.headingPath && ann.context.headingPath.length > 0) {
+        ctxParts.push(ann.context.headingPath.join(" > "));
+      }
+      const ctxLabel = ctxParts.length > 0 ? ` (${ctxParts.join(" · ")})` : "";
+      lines.push(`- **${ann.location}**${ctxLabel}`);
       lines.push(`  - Quote: "${ann.quote}"`);
+      if (ann.context?.surroundingText) {
+        lines.push(`  - Surrounding context: "${ann.context.surroundingText}"`);
+      }
       lines.push(`  - Comment: ${ann.comment}`);
     }
+    lines.push("");
+  }
+
+  if (feedback.visualMarkups && feedback.visualMarkups.length > 0) {
+    lines.push("## Visual Markups (Images & Mermaid Diagrams)");
+    feedback.visualMarkups.forEach((vm, idx) => {
+      const subject = vm.sourceAlt ? ` — ${vm.sourceAlt}` : "";
+      lines.push(`- **${vm.location}** [${vm.mediaKind}]${subject}`);
+      if (vm.annotatedImagePath) {
+        const attachedIdx = plan.inlineIndexByMarkup.get(idx);
+        const omissionReason = plan.omissionReasonByMarkup.get(idx);
+        const inlineNote = attachedIdx
+          ? ` (attached inline as image #${attachedIdx})`
+          : omissionReason
+            ? ` (${omissionReason})`
+            : "";
+        lines.push(`  - Annotated snapshot PNG: ${vm.annotatedImagePath}${inlineNote}`);
+      }
+      for (const item of vm.items) {
+        const targetKind = item.kind === "mermaid-edge" ? "edge" : "node";
+        const nodeMeta =
+          item.nodeLabel || item.nodeId
+            ? ` [${targetKind}: ${item.nodeLabel ?? item.nodeId}${item.nodeId && item.nodeLabel ? ` (${item.nodeId})` : ""}]`
+            : "";
+        const commentText = item.comment || "(visual highlight without text)";
+        lines.push(`  - #${item.number} (${item.kind}, ${item.color})${nodeMeta}: ${commentText}`);
+      }
+    });
     lines.push("");
   }
 
@@ -133,6 +221,19 @@ export function formatFeedbackForModel(
   lines.push(JSON.stringify({ status: "completed", briefingId, title, feedback }));
   lines.push("```");
   return lines.join("\n");
+}
+
+export function buildFeedbackMessageContent(
+  briefingId: string,
+  title: string,
+  feedback: BriefingFeedback,
+):
+  | string
+  | Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> {
+  const plan = collectInlineImages(feedback);
+  const text = formatFeedbackForModel(briefingId, title, feedback, plan);
+  if (plan.images.length === 0) return text;
+  return [{ type: "text", text }, ...plan.images];
 }
 
 export type BriefingExtensionDeps = {
@@ -238,7 +339,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       pi.sendMessage(
         {
           customType: FEEDBACK_MESSAGE_TYPE,
-          content: formatFeedbackForModel(id, title, feedback),
+          content: buildFeedbackMessageContent(id, title, feedback),
           display: true,
           details: { briefingId: id, title, status: "completed", feedback },
         },
@@ -399,6 +500,9 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       }
       for (const a of feedback.annotations) {
         lines.push(`  ✎ [${a.location}] "${a.quote.slice(0, 60)}": ${a.comment}`);
+      }
+      for (const vm of feedback.visualMarkups ?? []) {
+        lines.push(`  🎨 [${vm.location}] ${vm.mediaKind} (${vm.items.length} markups)`);
       }
       for (const n of feedback.notes) {
         lines.push(`  § Note: ${n}`);
@@ -575,15 +679,17 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
         const sid = ctx.sessionManager.getSessionId();
         currentSessionId = sid;
         try {
-          const spec = validateBriefingSpec(JSON.parse(readFileSync(DEMO_PATH, "utf8")));
+          const validated = validateBriefingSpec(JSON.parse(readFileSync(DEMO_PATH, "utf8")));
+          const { spec, attachments } = extractLocalAttachments(validated, dirname(DEMO_PATH));
           const created = await hubClient.create(spec, {
             sessionId: sid,
             harness: "pi",
+            attachments,
             openBrowser: config.openBrowser,
           });
           trackPendingBriefing({
             id: created.briefingId,
-            title: spec.title,
+            title: validated.title,
             url: created.url,
             sessionId: sid,
           });

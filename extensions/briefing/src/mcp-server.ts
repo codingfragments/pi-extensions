@@ -1,3 +1,4 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -128,6 +129,58 @@ export type CreateMcpServerOptions = {
   harness?: string;
   onCreated?: (created: { briefingId: string; url: string }) => void;
 };
+
+const MAX_MCP_INLINE_IMAGES = 6;
+const MAX_MCP_IMAGE_BYTES = 6 * 1024 * 1024;
+
+function buildOutcomeContentBlocks(
+  outcome: BriefingOutcome,
+  pendingHint?: string,
+): Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> {
+  const imageBlocks: Array<{ type: "image"; data: string; mimeType: string }> = [];
+  const omittedSnapshots: string[] = [];
+
+  if (outcome.status === "completed" && outcome.feedback.visualMarkups) {
+    for (const vm of outcome.feedback.visualMarkups) {
+      if (!vm.annotatedImagePath) continue;
+      if (imageBlocks.length >= MAX_MCP_INLINE_IMAGES) {
+        omittedSnapshots.push(vm.annotatedImagePath);
+        continue;
+      }
+      if (!existsSync(vm.annotatedImagePath)) {
+        omittedSnapshots.push(vm.annotatedImagePath);
+        continue;
+      }
+      try {
+        const stat = statSync(vm.annotatedImagePath);
+        if (stat.size === 0 || stat.size > MAX_MCP_IMAGE_BYTES) {
+          omittedSnapshots.push(vm.annotatedImagePath);
+          continue;
+        }
+        imageBlocks.push({
+          type: "image",
+          data: readFileSync(vm.annotatedImagePath).toString("base64"),
+          mimeType: "image/png",
+        });
+      } catch {
+        omittedSnapshots.push(vm.annotatedImagePath);
+      }
+    }
+  }
+
+  const payload =
+    outcome.status === "pending" && pendingHint
+      ? { ...outcome, hint: pendingHint }
+      : omittedSnapshots.length > 0
+        ? {
+            ...outcome,
+            inlineImagesAttached: imageBlocks.length,
+            omittedSnapshotPaths: omittedSnapshots,
+          }
+        : outcome;
+
+  return [{ type: "text", text: JSON.stringify(payload) }, ...imageBlocks];
+}
 
 export function createBriefingMcpServer(options: CreateMcpServerOptions): Server {
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 10_000;
@@ -391,7 +444,7 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
       try {
         const existing = await options.backend.getOutcome(briefingId);
         if (existing.status !== "pending") {
-          return { content: [{ type: "text", text: JSON.stringify(existing) }] };
+          return { content: buildOutcomeContentBlocks(existing) };
         }
 
         const clientVersion = server.getClientVersion();
@@ -448,19 +501,10 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
         }
 
         return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                outcome.status === "pending"
-                  ? {
-                      ...outcome,
-                      hint: "Briefing is still open. Call await_briefing again to keep waiting, or ask the user to tell you when submitted and call get_briefing_result.",
-                    }
-                  : outcome,
-              ),
-            },
-          ],
+          content: buildOutcomeContentBlocks(
+            outcome,
+            "Briefing is still open. Call await_briefing again to keep waiting, or ask the user to tell you when submitted and call get_briefing_result.",
+          ),
         };
       } catch (err) {
         return {
@@ -477,7 +521,7 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
       }
       try {
         const outcome = await options.backend.getOutcome(briefingId);
-        return { content: [{ type: "text", text: JSON.stringify(outcome) }] };
+        return { content: buildOutcomeContentBlocks(outcome) };
       } catch (err) {
         return {
           isError: true,
@@ -493,7 +537,7 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
       }
       try {
         const outcome = await options.backend.cancel(briefingId);
-        return { content: [{ type: "text", text: JSON.stringify(outcome) }] };
+        return { content: buildOutcomeContentBlocks(outcome) };
       } catch (err) {
         return {
           isError: true,

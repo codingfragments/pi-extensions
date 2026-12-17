@@ -16,8 +16,10 @@ jobs:
           # run through Node's native type stripping (22.6+), with no build step.
           node-version: 24
       - run: npm install --ignore-scripts
+      - run: npm --prefix extensions/briefing install --ignore-scripts
       - run: npm run lint
       - run: npm run typecheck
+      - run: npm --prefix extensions/briefing run typecheck
       # Offline suite only: no credentials, no network. The live Drive tier is
       # opt-in via GDRIVE_PUBLISH_E2E=1 and deliberately never runs in CI.
       - run: npm test

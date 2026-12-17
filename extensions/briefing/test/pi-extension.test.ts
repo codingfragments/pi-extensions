@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { describe, it } from "node:test";
 import { join } from "node:path";
+import { describe, it } from "node:test";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   CANCELLED_MESSAGE_TYPE,
   COMMAND_PROMPT_SECTION,
-  createBriefingExtension,
   FEEDBACK_MESSAGE_TYPE,
+  createBriefingExtension,
   pendingBriefingsFromEntries,
 } from "../index.ts";
 import { loadConfig } from "../src/config.ts";
-import { BriefingHub } from "../src/hub.ts";
 import { HubClient } from "../src/hub-client.ts";
+import { BriefingHub } from "../src/hub.ts";
 
 type RecordedSentMessage = {
   message: { customType: string; content: string; display?: boolean; details?: unknown };
@@ -28,7 +28,10 @@ function createMockPiHost(
   const persistSentMessages = options.persistSentMessages ?? true;
   const events = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const tools = new Map<string, Record<string, unknown>>();
-  const commands = new Map<string, { description: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
+  const commands = new Map<
+    string,
+    { description: string; handler: (args: string, ctx: unknown) => Promise<void> }
+  >();
   const renderers = new Map<string, unknown>();
   const entries: SessionEntry[] = [...initialEntries];
   const sentMessages: RecordedSentMessage[] = [];
@@ -62,7 +65,10 @@ function createMockPiHost(
     registerTool(def: Record<string, unknown>) {
       tools.set(String(def.name), def);
     },
-    registerCommand(name: string, def: { description: string; handler: (args: string, ctx: unknown) => Promise<void> }) {
+    registerCommand(
+      name: string,
+      def: { description: string; handler: (args: string, ctx: unknown) => Promise<void> },
+    ) {
       commands.set(name, def);
     },
     registerMessageRenderer(customType: string, renderer: unknown) {
@@ -78,7 +84,10 @@ function createMockPiHost(
         data,
       } as SessionEntry);
     },
-    sendMessage(message: RecordedSentMessage["message"], msgOptions?: RecordedSentMessage["options"]) {
+    sendMessage(
+      message: RecordedSentMessage["message"],
+      msgOptions?: RecordedSentMessage["options"],
+    ) {
       sentMessages.push({ message, options: msgOptions });
       if (persistSentMessages) {
         entries.push({
@@ -163,8 +172,16 @@ describe("Pi non-blocking briefing extension", () => {
     const hostB = createMockPiHost("pi-sess-B");
 
     try {
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(hostA.pi);
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(hostB.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(hostA.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(hostB.pi);
 
       await hostA.emit("session_start", { reason: "new" });
       await hostB.emit("session_start", { reason: "new" });
@@ -173,22 +190,42 @@ describe("Pi non-blocking briefing extension", () => {
       const toolA = hostA.tools.get("brief_user") as {
         exposure: string;
         promptGuidelines: string[];
-        execute: (...args: unknown[]) => Promise<{ details: { briefingId: string; url: string; status: string } }>;
+        execute: (
+          ...args: unknown[]
+        ) => Promise<{ details: { briefingId: string; url: string; status: string } }>;
       };
       assert.equal(toolA.exposure, "model-only");
       assert.match(toolA.promptGuidelines[0], /ONLY when the user explicitly asks/);
 
       // Open TWO briefings in Session A (concurrent non-blocking!) and ONE in Session B
-      const resA1 = await toolA.execute("call-1", sampleBriefingInput("A1"), undefined, undefined, hostA.ctx);
+      const resA1 = await toolA.execute(
+        "call-1",
+        sampleBriefingInput("A1"),
+        undefined,
+        undefined,
+        hostA.ctx,
+      );
       assert.equal(resA1.details.status, "active");
       assert.equal(hostA.statuses.get("briefing"), "Briefing: 1 open");
       assert.ok(hostA.widgets.get("briefing")?.[0].includes(resA1.details.url));
 
-      const resA2 = await toolA.execute("call-2", sampleBriefingInput("A2"), undefined, undefined, hostA.ctx);
+      const resA2 = await toolA.execute(
+        "call-2",
+        sampleBriefingInput("A2"),
+        undefined,
+        undefined,
+        hostA.ctx,
+      );
       assert.equal(hostA.statuses.get("briefing"), "Briefing: 2 open");
 
       const toolB = hostB.tools.get("brief_user") as typeof toolA;
-      const resB1 = await toolB.execute("call-3", sampleBriefingInput("B1"), undefined, undefined, hostB.ctx);
+      const resB1 = await toolB.execute(
+        "call-3",
+        sampleBriefingInput("B1"),
+        undefined,
+        undefined,
+        hostB.ctx,
+      );
       assert.equal(hostB.statuses.get("briefing"), "Briefing: 1 open");
 
       // Let SSE connections settle
@@ -196,7 +233,9 @@ describe("Pi non-blocking briefing extension", () => {
 
       // Submit A1 in browser -> wakes ONLY Session A with triggerTurn: true, deliverAs: "followUp"
       hub.store.complete(resA1.details.briefingId, {
-        questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "LGTM" }],
+        questions: [
+          { question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "LGTM" },
+        ],
         annotations: [],
         notes: ["Ship A1"],
       });
@@ -243,18 +282,30 @@ describe("Pi non-blocking briefing extension", () => {
     try {
       // Session 1 creates a briefing and shuts down before submission
       const host1 = createMockPiHost("sess-resume-1");
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(host1.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(host1.pi);
       await host1.emit("session_start", { reason: "new" });
 
       const tool = host1.tools.get("brief_user") as {
         execute: (...args: unknown[]) => Promise<{ details: { briefingId: string } }>;
       };
-      const created = await tool.execute("c1", sampleBriefingInput("Offline Briefing"), undefined, undefined, host1.ctx);
+      const created = await tool.execute(
+        "c1",
+        sampleBriefingInput("Offline Briefing"),
+        undefined,
+        undefined,
+        host1.ctx,
+      );
       await host1.emit("session_shutdown");
 
       // User submits while Pi is closed!
       hub.store.complete(created.details.briefingId, {
-        questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Offline submit" }],
+        questions: [
+          { question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Offline submit" },
+        ],
         annotations: [],
         notes: ["Done offline"],
       });
@@ -262,13 +313,21 @@ describe("Pi non-blocking briefing extension", () => {
       // Forked session copies parent entries but has a NEW sessionId -> must NOT reattach or deliver!
       const forkedHost = createMockPiHost("sess-forked-2", host1.entries);
       assert.equal(pendingBriefingsFromEntries(host1.entries, "sess-forked-2").length, 0);
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(forkedHost.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(forkedHost.pi);
       await forkedHost.emit("session_start", { reason: "fork" });
       assert.equal(forkedHost.sentMessages.length, 0);
 
       // Original session resumes -> delivers stored feedback ONCE!
       const resumedHost = createMockPiHost("sess-resume-1", host1.entries);
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(resumedHost.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(resumedHost.pi);
       await resumedHost.emit("session_start", { reason: "resume" });
       assert.equal(resumedHost.sentMessages.length, 1);
       assert.equal(resumedHost.sentMessages[0].message.customType, FEEDBACK_MESSAGE_TYPE);
@@ -277,7 +336,11 @@ describe("Pi non-blocking briefing extension", () => {
 
       // Second resume of the same session with delivered entry must NOT deliver a second time!
       const resumedAgain = createMockPiHost("sess-resume-1", resumedHost.entries);
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(resumedAgain.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(resumedAgain.pi);
       await resumedAgain.emit("session_start", { reason: "resume" });
       assert.equal(resumedAgain.sentMessages.length, 0);
 
@@ -308,7 +371,11 @@ describe("Pi non-blocking briefing extension", () => {
     const host = createMockPiHost("sess-cmd");
 
     try {
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(host.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(host.pi);
       await host.emit("session_start", { reason: "new" });
 
       // Proactive flag reflected in guidelines
@@ -316,7 +383,7 @@ describe("Pi non-blocking briefing extension", () => {
       assert.match(tool.promptGuidelines[0], /proactively/);
 
       // /brief sets one-turn command section and clears on agent_settled
-      await host.commands.get("brief")!.handler("Explain our caching strategy", host.ctx);
+      await host.commands.get("brief")?.handler("Explain our caching strategy", host.ctx);
       assert.deepEqual(host.sentUserMessages, ["Explain our caching strategy"]);
 
       const promptEvent = { systemPromptOptions: { sections: {} as Record<string, string> } };
@@ -328,10 +395,10 @@ describe("Pi non-blocking briefing extension", () => {
       assert.equal(promptEvent.systemPromptOptions.sections[COMMAND_PROMPT_SECTION], undefined);
 
       // /brief-demo opens bundled demo directly and /brief-cancel closes it
-      await host.commands.get("brief-demo")!.handler("", host.ctx);
+      await host.commands.get("brief-demo")?.handler("", host.ctx);
       assert.equal(host.statuses.get("briefing"), "Briefing: 1 open");
 
-      await host.commands.get("brief-cancel")!.handler("", host.ctx);
+      await host.commands.get("brief-cancel")?.handler("", host.ctx);
       assert.equal(host.statuses.get("briefing"), undefined);
     } finally {
       await host.emit("session_shutdown");
@@ -353,15 +420,27 @@ describe("Pi non-blocking briefing extension", () => {
     try {
       // 1. Immediate completion right after create (before SSE connects) -> SSE onReady reconciles it!
       const hostFast = createMockPiHost("sess-fast", [], { persistSentMessages: false });
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(hostFast.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(hostFast.pi);
       await hostFast.emit("session_start", { reason: "new" });
       const toolFast = hostFast.tools.get("brief_user") as {
         execute: (...args: unknown[]) => Promise<{ details: { briefingId: string } }>;
       };
-      const fastCreated = await toolFast.execute("c-fast", sampleBriefingInput("Instant"), undefined, undefined, hostFast.ctx);
+      const fastCreated = await toolFast.execute(
+        "c-fast",
+        sampleBriefingInput("Instant"),
+        undefined,
+        undefined,
+        hostFast.ctx,
+      );
       // Complete synchronously immediately after execute returns (SSE handshake hasn't finished yet)
       hub.store.complete(fastCreated.details.briefingId, {
-        questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Fast" }],
+        questions: [
+          { question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Fast" },
+        ],
         annotations: [],
         notes: ["Instant note"],
       });
@@ -370,8 +449,14 @@ describe("Pi non-blocking briefing extension", () => {
       await hostFast.emit("session_shutdown");
 
       // 2. Because hostFast did NOT persist the queued followUp before exiting, resuming sess-fast MUST redeliver it!
-      const hostRecovered = createMockPiHost("sess-fast", hostFast.entries, { persistSentMessages: true });
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(hostRecovered.pi);
+      const hostRecovered = createMockPiHost("sess-fast", hostFast.entries, {
+        persistSentMessages: true,
+      });
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(hostRecovered.pi);
       await hostRecovered.emit("session_start", { reason: "resume" });
       assert.equal(hostRecovered.sentMessages.length, 1);
       assert.equal(hostRecovered.sentMessages[0].message.customType, FEEDBACK_MESSAGE_TYPE);
@@ -379,17 +464,31 @@ describe("Pi non-blocking briefing extension", () => {
 
       // 3. Submit beats /brief-cancel -> /brief-cancel must deliver completed feedback, NOT cancel!
       const hostRace = createMockPiHost("sess-race");
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(hostRace.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(hostRace.pi);
       await hostRace.emit("session_start", { reason: "new" });
       const toolRace = hostRace.tools.get("brief_user") as typeof toolFast;
-      const raceCreated = await toolRace.execute("c-race", sampleBriefingInput("Race"), undefined, undefined, hostRace.ctx);
+      const raceCreated = await toolRace.execute(
+        "c-race",
+        sampleBriefingInput("Race"),
+        undefined,
+        undefined,
+        hostRace.ctx,
+      );
       // Complete on store right before /brief-cancel runs
       hub.store.complete(raceCreated.details.briefingId, {
-        questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Won race" }],
+        questions: [
+          { question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Won race" },
+        ],
         annotations: [],
         notes: ["Winner"],
       });
-      await hostRace.commands.get("brief-cancel")!.handler(raceCreated.details.briefingId, hostRace.ctx);
+      await hostRace.commands
+        .get("brief-cancel")
+        ?.handler(raceCreated.details.briefingId, hostRace.ctx);
       assert.equal(hostRace.sentMessages.length, 1);
       assert.equal(hostRace.sentMessages[0].message.customType, FEEDBACK_MESSAGE_TYPE);
       assert.match(hostRace.sentMessages[0].message.content, /Winner/);
@@ -410,19 +509,33 @@ describe("Pi non-blocking briefing extension", () => {
 
     try {
       const host1 = createMockPiHost("sess-transient");
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(host1.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(host1.pi);
       await host1.emit("session_start", { reason: "new" });
       const tool1 = host1.tools.get("brief_user") as {
         execute: (...args: unknown[]) => Promise<{ details: { briefingId: string } }>;
       };
-      const created = await tool1.execute("c-tr", sampleBriefingInput("Transient"), undefined, undefined, host1.ctx);
+      const created = await tool1.execute(
+        "c-tr",
+        sampleBriefingInput("Transient"),
+        undefined,
+        undefined,
+        host1.ctx,
+      );
       await host1.emit("session_shutdown");
 
       // Stop hub so initial resume query fails transiently
       await hub.close();
 
       const host2 = createMockPiHost("sess-transient", host1.entries);
-      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(host2.pi);
+      createBriefingExtension({
+        config,
+        hubClient: new HubClient(config),
+        openBrowser: () => true,
+      })(host2.pi);
       await host2.emit("session_start", { reason: "resume" });
       // Must still keep briefing tracked while hub is unreachable
       assert.equal(host2.statuses.get("briefing"), "Briefing: 1 open");
@@ -430,7 +543,9 @@ describe("Pi non-blocking briefing extension", () => {
       // Bring hub back on the same port and complete the briefing -> SSE reconnect reconciles & delivers!
       hub = await BriefingHub.start({ stateDir, bind: "127.0.0.1", port, enableMcp: false });
       hub.store.complete(created.details.briefingId, {
-        questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Back online" }],
+        questions: [
+          { question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Back online" },
+        ],
         annotations: [],
         notes: ["Recovered after outage"],
       });
@@ -442,7 +557,13 @@ describe("Pi non-blocking briefing extension", () => {
 
       // TTL expiration clears active widget without triggering an LLM turn
       const tool2 = host2.tools.get("brief_user") as typeof tool1;
-      await tool2.execute("c-exp", sampleBriefingInput("Expiring"), undefined, undefined, host2.ctx);
+      await tool2.execute(
+        "c-exp",
+        sampleBriefingInput("Expiring"),
+        undefined,
+        undefined,
+        host2.ctx,
+      );
       assert.equal(host2.statuses.get("briefing"), "Briefing: 1 open");
       await new Promise((r) => setTimeout(r, 100));
       hub.store.sweep(Date.now() + 30 * 24 * 60 * 60 * 1000);
@@ -467,11 +588,16 @@ describe("Pi non-blocking briefing extension", () => {
 
     let callNum = 0;
     let triggerReady: (() => void) | undefined;
-    let resolveFirstOutcome: ((v: any) => void) | undefined;
+    let resolveFirstOutcome: ((v: unknown) => void) | undefined;
 
     const fakeClient = {
       async create() {
-        return { briefingId: "bid-coalesce-123456", url: "http://127.0.0.1:9/briefing/bid-coalesce-123456", status: "active" as const, openedBrowser: false };
+        return {
+          briefingId: "bid-coalesce-123456",
+          url: "http://127.0.0.1:9/briefing/bid-coalesce-123456",
+          status: "active" as const,
+          openedBrowser: false,
+        };
       },
       async getOutcome(id: string) {
         callNum += 1;
@@ -490,13 +616,25 @@ describe("Pi non-blocking briefing extension", () => {
           briefingId: id,
           status: "completed" as const,
           feedback: {
-            questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Coalesced", status: "answered" as const }],
+            questions: [
+              {
+                question: "Approve?",
+                section: "Chunk 1",
+                selected: ["Yes"],
+                answer: "Coalesced",
+                status: "answered" as const,
+              },
+            ],
             annotations: [],
             notes: ["Coalesced and retried"],
           },
         };
       },
-      subscribeEvents(_sid: string | undefined, _onEvent: unknown, opts?: { onReady?: () => void }) {
+      subscribeEvents(
+        _sid: string | undefined,
+        _onEvent: unknown,
+        opts?: { onReady?: () => void },
+      ) {
         triggerReady = opts?.onReady;
         return () => {};
       },
@@ -513,11 +651,11 @@ describe("Pi non-blocking briefing extension", () => {
 
       // Fire first onReady (starts callNum 1), then fire overlapping onReady while callNum 1 is still pending
       assert.ok(triggerReady);
-      triggerReady!();
+      triggerReady?.();
       await new Promise((r) => setTimeout(r, 15));
-      triggerReady!();
+      triggerReady?.();
       // Resolve first call as pending -> queued trailing pass (callNum 2) runs -> fails transiently -> retry timer runs callNum 3 -> delivers!
-      resolveFirstOutcome!({ briefingId: "bid-coalesce-123456", status: "pending" });
+      resolveFirstOutcome?.({ briefingId: "bid-coalesce-123456", status: "pending" });
 
       await waitFor(() => host.sentMessages.length === 1, 3_000);
       assert.equal(host.sentMessages[0].message.customType, FEEDBACK_MESSAGE_TYPE);
@@ -538,10 +676,15 @@ describe("Pi non-blocking briefing extension", () => {
     });
 
     let triggerReady: (() => void) | undefined;
-    let resolveOldInFlight: ((v: any) => void) | undefined;
+    let resolveOldInFlight: ((v: unknown) => void) | undefined;
     const fakeClient = {
       async create() {
-        return { briefingId: "bid-old-1234567890", url: "http://127.0.0.1:9/briefing/bid-old-1234567890", status: "active" as const, openedBrowser: false };
+        return {
+          briefingId: "bid-old-1234567890",
+          url: "http://127.0.0.1:9/briefing/bid-old-1234567890",
+          status: "active" as const,
+          openedBrowser: false,
+        };
       },
       async getOutcome(id: string) {
         if (id === "bid-old-1234567890") {
@@ -553,13 +696,25 @@ describe("Pi non-blocking briefing extension", () => {
           briefingId: id,
           status: "completed" as const,
           feedback: {
-            questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "New session OK", status: "answered" as const }],
+            questions: [
+              {
+                question: "Approve?",
+                section: "Chunk 1",
+                selected: ["Yes"],
+                answer: "New session OK",
+                status: "answered" as const,
+              },
+            ],
             annotations: [],
             notes: ["New session feedback"],
           },
         };
       },
-      subscribeEvents(_sid: string | undefined, _onEvent: unknown, opts?: { onReady?: () => void }) {
+      subscribeEvents(
+        _sid: string | undefined,
+        _onEvent: unknown,
+        opts?: { onReady?: () => void },
+      ) {
         triggerReady = opts?.onReady;
         return () => {};
       },
@@ -572,8 +727,14 @@ describe("Pi non-blocking briefing extension", () => {
       const tool = host.tools.get("brief_user") as {
         execute: (...args: unknown[]) => Promise<{ details: { briefingId: string } }>;
       };
-      await tool.execute("c-inf", sampleBriefingInput("OldInFlight"), undefined, undefined, host.ctx);
-      triggerReady!();
+      await tool.execute(
+        "c-inf",
+        sampleBriefingInput("OldInFlight"),
+        undefined,
+        undefined,
+        host.ctx,
+      );
+      triggerReady?.();
       await new Promise((r) => setTimeout(r, 15));
       assert.ok(resolveOldInFlight);
 
@@ -586,7 +747,12 @@ describe("Pi non-blocking briefing extension", () => {
         parentId: null,
         timestamp: new Date().toISOString(),
         customType: "briefing-pending",
-        data: { id: "bid-new-9876543210", title: "NewResumed", url: "http://127.0.0.1:9/briefing/bid-new-9876543210", sessionId: "sess-inflight" },
+        data: {
+          id: "bid-new-9876543210",
+          title: "NewResumed",
+          url: "http://127.0.0.1:9/briefing/bid-new-9876543210",
+          sessionId: "sess-inflight",
+        },
       } as SessionEntry);
 
       await host.emit("session_start", { reason: "resume" });
@@ -595,11 +761,19 @@ describe("Pi non-blocking briefing extension", () => {
       assert.match(host.sentMessages[0].message.content, /New session feedback/);
 
       // Now resolve the stale old session's outcome -> must be suppressed completely
-      resolveOldInFlight!({
+      resolveOldInFlight?.({
         briefingId: "bid-old-1234567890",
         status: "completed",
         feedback: {
-          questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Late", status: "answered" }],
+          questions: [
+            {
+              question: "Approve?",
+              section: "Chunk 1",
+              selected: ["Yes"],
+              answer: "Late",
+              status: "answered",
+            },
+          ],
           annotations: [],
           notes: ["Stale"],
         },

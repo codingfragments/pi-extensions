@@ -3,31 +3,31 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import {
-  bindAttachmentUrls,
-  isValidAttachmentName,
+  type AttachmentPayload,
   MAX_ATTACHMENT_BYTES,
   MAX_TOTAL_ATTACHMENTS_BYTES,
-  type AttachmentPayload,
+  bindAttachmentUrls,
+  isValidAttachmentName,
 } from "./attachments.ts";
 import { ACTIVE_TTL_MS, FINISHED_TTL_MS } from "./config.ts";
 import {
-  collectExpectedQuestions,
-  emptyFeedbackFor,
-  validateBriefingSpec,
-  validateFeedbackSubmission,
   type BriefingFeedback,
   type BriefingOutcome,
   type BriefingSpec,
   type BriefingStatus,
   type BriefingSummary,
+  collectExpectedQuestions,
+  emptyFeedbackFor,
+  validateBriefingSpec,
+  validateFeedbackSubmission,
 } from "./schema.ts";
 
 export type DraftAnnotation = {
@@ -120,7 +120,10 @@ function emptyDraft(): BriefingDraft {
   return { revision: 0, step: 0, answers: {}, annotations: [], notes: [] };
 }
 
-export function mergeDrafts(current: BriefingDraft, incoming: Partial<BriefingDraft>): BriefingDraft {
+export function mergeDrafts(
+  current: BriefingDraft,
+  incoming: Partial<BriefingDraft>,
+): BriefingDraft {
   const answers: Record<string, DraftAnswer> = { ...current.answers };
   if (incoming.answers && typeof incoming.answers === "object") {
     for (const [key, val] of Object.entries(incoming.answers)) {
@@ -129,7 +132,9 @@ export function mergeDrafts(current: BriefingDraft, incoming: Partial<BriefingDr
       const nextTs = typeof val.updatedAt === "number" ? val.updatedAt : Date.now();
       if (!prev || nextTs >= prev.updatedAt) {
         answers[key] = {
-          selected: Array.isArray(val.selected) ? val.selected.filter((s): s is string => typeof s === "string") : [],
+          selected: Array.isArray(val.selected)
+            ? val.selected.filter((s): s is string => typeof s === "string")
+            : [],
           answer: typeof val.answer === "string" ? val.answer : "",
           updatedAt: nextTs,
         };
@@ -174,7 +179,9 @@ export function mergeDrafts(current: BriefingDraft, incoming: Partial<BriefingDr
     answers,
     annotations: Array.from(annMap.values()),
     notes: Array.from(noteMap.values()),
-    ...(typeof incoming.composerDraft === "string" ? { composerDraft: incoming.composerDraft } : {}),
+    ...(typeof incoming.composerDraft === "string"
+      ? { composerDraft: incoming.composerDraft }
+      : {}),
   };
 }
 
@@ -187,10 +194,7 @@ export class BriefingStore {
   private readonly activeTtlMs: number;
   private readonly finishedTtlMs: number;
 
-  constructor(
-    stateDir: string,
-    options: { activeTtlMs?: number; finishedTtlMs?: number } = {},
-  ) {
+  constructor(stateDir: string, options: { activeTtlMs?: number; finishedTtlMs?: number } = {}) {
     this.stateDir = stateDir;
     this.briefingsDir = join(stateDir, "briefings");
     this.mediaDir = join(stateDir, "media");
@@ -215,7 +219,12 @@ export class BriefingStore {
       const fullPath = join(this.briefingsDir, file);
       try {
         const parsed = JSON.parse(readFileSync(fullPath, "utf8")) as StoredBriefing;
-        if (parsed && typeof parsed.id === "string" && isValidBriefingId(parsed.id) && parsed.spec) {
+        if (
+          parsed &&
+          typeof parsed.id === "string" &&
+          isValidBriefingId(parsed.id) &&
+          parsed.spec
+        ) {
           this.records.set(parsed.id, parsed);
         }
       } catch {

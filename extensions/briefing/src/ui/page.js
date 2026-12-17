@@ -135,7 +135,10 @@
       const badge = host.querySelector(".markup-count-badge");
       if (badge) {
         const count = existing ? existing.items.length : 0;
-        badge.textContent = count === 1 ? "1 markup" : `${count} markups`;
+        const label = count === 1 ? "1 markup" : `${count} markups`;
+        // Render badge label via CSS ::before (data-label) so zero text nodes pollute text-offset anchoring!
+        badge.dataset.label = count > 0 ? label : "";
+        badge.setAttribute("aria-label", count > 0 ? label : "");
         badge.classList.toggle("hidden", count === 0);
       }
     }
@@ -258,11 +261,15 @@
         wrap.dataset.mediaKey = mKey;
         const target = el("div", "mermaid-host");
         const bar = el("div", "media-action-bar");
-        const countBadge = el("span", "markup-count-badge hidden", "");
-        const markupBtn = el("button", "ghost-btn markup-open-btn", "Markup");
+        const countBadge = el("span", "markup-count-badge hidden");
+        const markupBtn = el("button", "ghost-btn markup-open-btn");
         markupBtn.type = "button";
-        const expandBtn = el("button", "ghost-btn", "Expand");
+        markupBtn.dataset.label = "Markup";
+        markupBtn.setAttribute("aria-label", "Markup Mermaid diagram");
+        const expandBtn = el("button", "ghost-btn");
         expandBtn.type = "button";
+        expandBtn.dataset.label = "Expand";
+        expandBtn.setAttribute("aria-label", "Expand Mermaid diagram");
         bar.appendChild(countBadge);
         if (state.status === "active" && markupEditor) {
           bar.appendChild(markupBtn);
@@ -284,7 +291,7 @@
             markupEditor.open({
               mediaKey: mKey,
               mediaKind: "mermaid",
-              location: `${regionLocation} — Mermaid diagram`,
+              location: `${regionLocation} — Mermaid diagram`.slice(0, 300),
               sectionIndex: sectionIdx,
               mermaidSource: source,
               svgMarkup: rendered.svg,
@@ -340,7 +347,7 @@
       const wrap = el("div", "image-markup-wrap");
       wrap.dataset.mediaKey = iKey;
       const bar = el("div", "media-action-bar");
-      const countBadge = el("span", "markup-count-badge hidden", "");
+      const countBadge = el("span", "markup-count-badge hidden");
       bar.appendChild(countBadge);
 
       const openImageEditor = () => {
@@ -349,18 +356,20 @@
         markupEditor.open({
           mediaKey: iKey,
           mediaKind: "image",
-          location: `${regionLocation} — Image${alt ? `: ${alt}` : ""}`,
+          location: `${regionLocation} — Image${alt ? `: ${alt}` : ""}`.slice(0, 300),
           sectionIndex: sectionIdx,
-          sourceAlt: alt || undefined,
-          sourceSrc: src,
+          sourceAlt: alt ? alt.slice(0, 300) : undefined,
+          sourceSrc: src.slice(0, 2000),
           initialItems: existing ? existing.items : [],
           onSave: saveVisualMarkup,
         });
       };
 
       if (state.status === "active" && markupEditor) {
-        const markupBtn = el("button", "ghost-btn markup-open-btn", "Markup");
+        const markupBtn = el("button", "ghost-btn markup-open-btn");
         markupBtn.type = "button";
+        markupBtn.dataset.label = "Markup";
+        markupBtn.setAttribute("aria-label", "Markup image");
         markupBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           openImageEditor();
@@ -762,30 +771,44 @@
     return tag;
   }
 
+  function headingLevel(node) {
+    const tag = node?.tagName?.toLowerCase() || "";
+    const m = tag.match(/^h([1-6])$/);
+    return m ? Number(m[1]) : null;
+  }
+
   function collectHeadingPath(regionEl, targetEl) {
     const path = [];
     const loc = regionEl.dataset.location;
-    if (loc) path.push(loc);
-    const headings = Array.from(regionEl.querySelectorAll("h2, h3, h4"));
-    let latestH2 = null;
-    let latestH3 = null;
+    if (loc) path.push(loc.slice(0, 300));
+    const headings = Array.from(regionEl.querySelectorAll("h1, h2, h3, h4, h5, h6"));
+    const stack = [];
+    const targetLevel = headingLevel(targetEl);
+
     for (const h of headings) {
       if (h === targetEl) break;
       const pos = h.compareDocumentPosition(targetEl);
-      // h precedes targetEl
       if (!(pos & Node.DOCUMENT_POSITION_FOLLOWING)) break;
-      const txt = (h.textContent || "").replace(/^\+\s*/, "").trim();
+      const lvl = headingLevel(h);
+      if (!lvl) continue;
+      const txt = cleanBlockText(h).slice(0, 300);
       if (!txt) continue;
-      const lvl = h.tagName.toLowerCase();
-      if (lvl === "h2") {
-        latestH2 = txt;
-        latestH3 = null;
-      } else if (lvl === "h3") {
-        latestH3 = txt;
+      while (stack.length > 0 && stack[stack.length - 1].level >= lvl) {
+        stack.pop();
+      }
+      stack.push({ level: lvl, text: txt });
+    }
+
+    // If the target itself is a heading, drop any sibling/deeper headings from its parent path
+    if (targetLevel !== null) {
+      while (stack.length > 0 && stack[stack.length - 1].level >= targetLevel) {
+        stack.pop();
       }
     }
-    if (latestH2 && !path.includes(latestH2)) path.push(latestH2);
-    if (latestH3 && !path.includes(latestH3)) path.push(latestH3);
+
+    for (const entry of stack) {
+      if (!path.includes(entry.text)) path.push(entry.text);
+    }
     return path.slice(0, 6);
   }
 
@@ -815,15 +838,96 @@
     return parts.length > 0 ? parts.join(" | ").slice(0, 500) : undefined;
   }
 
+  function openBlockCommentsPopover(existingAnns, anchorEl, onAddAnother) {
+    if (existingAnns.length === 1) {
+      openAnnotationViewer(existingAnns[0], anchorEl, onAddAnother);
+      return;
+    }
+    closePopover();
+    const listWrap = el("div");
+    listWrap.style.display = "flex";
+    listWrap.style.flexDirection = "column";
+    listWrap.style.gap = "8px";
+    listWrap.style.maxHeight = "300px";
+    listWrap.style.overflowY = "auto";
+
+    for (const ann of existingAnns) {
+      const item = el("div", "comment-ref-item");
+      item.style.marginBottom = "0";
+      item.appendChild(el("div", "", ann.comment));
+      if (state.status === "active") {
+        const acts = el("div", "popover-actions");
+        const editBtn = el("button", "ghost-btn small", "Edit");
+        editBtn.type = "button";
+        editBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          openCommentComposer({ rect: anchorEl.getBoundingClientRect(), region: ann.region }, ann);
+        });
+        const delBtn = el("button", "danger-btn small", "Delete");
+        delBtn.type = "button";
+        delBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (state.deleteArmedId !== ann.id) {
+            state.deleteArmedId = ann.id;
+            delBtn.textContent = "Confirm delete";
+            return;
+          }
+          const live = state.draft.annotations.find((a) => a.id === ann.id);
+          if (live) {
+            live.deleted = true;
+            live.updatedAt = Date.now();
+          }
+          closePopover();
+          scheduleDraftSave();
+          renderSidebar();
+          if (ann.region === "context") renderContextPanel();
+          else renderCurrentScreen();
+        });
+        acts.appendChild(editBtn);
+        acts.appendChild(delBtn);
+        item.appendChild(acts);
+      }
+      listWrap.appendChild(item);
+    }
+
+    const footer = el("div", "popover-actions");
+    if (onAddAnother) {
+      const addBtn = el("button", "primary-btn small", "+ Add comment");
+      addBtn.type = "button";
+      addBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onAddAnother();
+      });
+      footer.appendChild(addBtn);
+    }
+    const closeBtn = el("button", "ghost-btn small", "Close");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", closePopover);
+    footer.appendChild(closeBtn);
+
+    commentPopover.replaceChildren(listWrap, footer);
+    commentPopover.classList.remove("hidden");
+    positionNearRect(commentPopover, anchorEl.getBoundingClientRect());
+  }
+
   function decorateCommentableBlocks(container, regionId, sectionIndex) {
-    const selector = ".main-point, .remember-box, h2, h3, h4, p, li, tr, pre";
+    // Wrap scrolling <pre> blocks in a non-scrolling .code-block-wrap so their gutter button is never clipped!
+    for (const pre of Array.from(container.querySelectorAll("pre"))) {
+      if (pre.closest(".diagram-wrap, .chart-wrap, .question-card, .code-block-wrap")) continue;
+      const wrap = el("div", "code-block-wrap");
+      pre.parentNode.insertBefore(wrap, pre);
+      wrap.appendChild(pre);
+    }
+
+    const selector =
+      ".main-point, .remember-box, .code-block-wrap, h1, h2, h3, h4, h5, h6, p, li, tr";
     const candidates = Array.from(container.querySelectorAll(selector));
     let blockIdx = 0;
 
     for (const node of candidates) {
-      // Skip elements nested inside an already-decorated callout/remember/pre/diagram/chart
+      // Skip elements nested inside an already-decorated callout/remember/code/diagram/chart
       if (node.closest(".diagram-wrap, .chart-wrap, .question-card")) continue;
-      if (node.parentElement?.closest(".main-point, .remember-box, pre, li, tr")) {
+      if (node.parentElement?.closest(".main-point, .remember-box, .code-block-wrap, li, tr")) {
         continue;
       }
       if (node.tagName.toLowerCase() === "tr" && node.closest("thead")) continue;
@@ -834,7 +938,9 @@
       blockIdx += 1;
       node.classList.add("commentable-block");
       node.dataset.blockId = elementId;
-      node.dataset.elementKind = classifyElementKind(node);
+      node.dataset.elementKind = node.classList.contains("code-block-wrap")
+        ? "code-block"
+        : classifyElementKind(node);
 
       const blockComments = activeAnnotations().filter((a) => a.elementId === elementId);
       if (blockComments.length > 0) {
@@ -863,7 +969,7 @@
             {
               quote,
               region: regionId,
-              location: container.dataset.location || "Briefing",
+              location: (container.dataset.location || "Briefing").slice(0, 300),
               sectionIndex,
               elementId,
               rect: btn.getBoundingClientRect(),
@@ -878,11 +984,7 @@
           );
         };
         if (existing.length > 0) {
-          openAnnotationViewer(
-            existing[existing.length - 1],
-            btn,
-            state.status === "active" ? openNew : undefined,
-          );
+          openBlockCommentsPopover(existing, btn, state.status === "active" ? openNew : undefined);
           return;
         }
         openNew();
@@ -1443,6 +1545,7 @@
       contextBody.appendChild(ul);
     }
     applyHighlightsToRegion(contextBody, "context", undefined);
+    void enhanceRichBlocks(contextBody);
   }
 
   btnContext.addEventListener("click", () => {
@@ -1542,6 +1645,27 @@
     submitBtn.textContent = "Submitting...";
     errorTarget.textContent = "";
     try {
+      // Flush pending local draft edits and reconcile the latest server draft before completing
+      // so markups/answers saved in another tab are never silently discarded.
+      if (state.saveTimer) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
+      }
+      if (state.localVersion > state.syncedVersion) {
+        await flushDraftSave();
+      }
+      const latestRes = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}`);
+      if (latestRes.ok) {
+        const latestData = await latestRes.json().catch(() => null);
+        if (latestData?.status && latestData.status !== "active") {
+          await reloadFromServer();
+          return;
+        }
+        if (latestData?.draft) {
+          state.draft = mergeDraftSnapshots(latestData.draft, state.draft);
+        }
+      }
+
       const payload = buildSubmissionPayload();
       const res = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}/complete`, {
         method: "POST",
@@ -1814,7 +1938,14 @@
       return;
     }
 
-    if (inField) return;
+    if (
+      inField ||
+      markupEditor?.isOpen() ||
+      !contextModal.classList.contains("hidden") ||
+      !diagramModal.classList.contains("hidden")
+    ) {
+      return;
+    }
 
     if (ev.key === "ArrowLeft" && state.step > 0) {
       ev.preventDefault();

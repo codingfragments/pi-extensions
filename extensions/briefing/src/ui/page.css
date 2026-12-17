@@ -813,6 +813,9 @@ mark.inline-highlight:focus {
   padding: 18px;
   overflow: auto;
 }
+#context-body {
+  padding-left: 36px;
+}
 .diagram-modal-body svg {
   width: 100%;
   height: auto;
@@ -966,6 +969,16 @@ tr.commentable-block > .block-comment-btn {
   background: var(--surface);
   opacity: 0.94;
 }
+.media-action-bar .ghost-btn::before,
+.markup-count-badge::before {
+  content: attr(data-label);
+}
+.code-block-wrap {
+  position: relative;
+}
+.code-block-wrap > pre {
+  margin: 0;
+}
 .markup-count-badge {
   display: inline-flex;
   align-items: center;
@@ -1055,13 +1068,10 @@ tr.commentable-block > .block-comment-btn {
 }
 .markup-base-svg-host {
   display: block;
-  min-width: min(680px, 80vw);
-  padding: 14px;
+  padding: 0;
 }
 .markup-base-svg-host svg {
   display: block;
-  width: 100%;
-  height: auto;
 }
 .markup-overlay-svg {
   position: absolute;

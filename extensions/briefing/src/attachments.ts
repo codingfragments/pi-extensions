@@ -5,7 +5,7 @@ import type { BriefingSpec } from "./schema.ts";
 
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MiB per local image/video
 export const MAX_TOTAL_ATTACHMENTS_BYTES = 64 * 1024 * 1024; // 64 MiB total
-export const MAX_SNAPSHOT_BYTES = 12 * 1024 * 1024; // 12 MiB per baked annotated PNG snapshot
+export const MAX_SNAPSHOT_BYTES = 6 * 1024 * 1024; // 6 MiB per baked annotated PNG snapshot (aligned with inline multimodal limit)
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 

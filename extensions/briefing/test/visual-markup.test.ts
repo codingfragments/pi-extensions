@@ -285,7 +285,7 @@ describe("Snapshot upload security and multimodal Pi/MCP delivery", () => {
         assert.equal(piContent[1].data, TINY_PNG_BASE64);
       }
 
-      // 7. MCP get_briefing_result also returns multimodal [text, image] content blocks!
+      // 7. MCP get_briefing_result AND await_briefing (already completed!) both return multimodal [text, image] blocks!
       await mcpClient.connect(transport);
       const mcpRes = await mcpClient.callTool({
         name: "get_briefing_result",
@@ -297,6 +297,64 @@ describe("Snapshot upload security and multimodal Pi/MCP delivery", () => {
       assert.equal(blocks[1].type, "image");
       assert.equal(blocks[1].mimeType, "image/png");
       assert.equal(blocks[1].data, TINY_PNG_BASE64);
+
+      const awaitCompletedRes = await mcpClient.callTool({
+        name: "await_briefing",
+        arguments: { briefingId: rec.id },
+      });
+      const awaitBlocks = awaitCompletedRes.content as Array<{
+        type: string;
+        mimeType?: string;
+        data?: string;
+      }>;
+      assert.equal(awaitBlocks.length, 2);
+      assert.equal(awaitBlocks[1].type, "image");
+      assert.equal(awaitBlocks[1].data, TINY_PNG_BASE64);
+
+      // 8. More than 6 snapshots -> attaches 6 inline images and explicitly reports omitted disk paths!
+      const rec7 = hub.store.create(sampleSpec(), { sessionId: "vm-sess-7", harness: "pi" });
+      const snap7 = hub.store.saveSnapshot(rec7.id, Buffer.from(TINY_PNG_BASE64, "base64"));
+      const sevenMarkups = Array.from({ length: 7 }, (_, i) => ({
+        location: `Section 1 — Image ${i + 1}`,
+        mediaKind: "image" as const,
+        annotatedImageName: snap7.name,
+        items: [
+          {
+            number: 1,
+            kind: "pin" as const,
+            color: "red",
+            comment: `Pin ${i + 1}`,
+            x: 0.5,
+            y: 0.5,
+          },
+        ],
+      }));
+      const completed7 = hub.store.complete(
+        rec7.id,
+        { questions: [], annotations: [], notes: [], visualMarkups: sevenMarkups },
+        origin,
+      );
+      assert.ok(completed7.feedback);
+      const pi7 = buildFeedbackMessageContent(rec7.id, completed7.spec.title, completed7.feedback);
+      assert.ok(Array.isArray(pi7));
+      assert.equal(pi7.length, 7); // 1 text + 6 inline images
+      assert.equal(pi7[0].type, "text");
+      if (pi7[0].type === "text") {
+        assert.match(pi7[0].text, /omitted from inline images due to 6-image limit/);
+      }
+
+      const mcp7 = await mcpClient.callTool({
+        name: "get_briefing_result",
+        arguments: { briefingId: rec7.id },
+      });
+      const mcp7Blocks = mcp7.content as Array<{ type: string; text?: string }>;
+      assert.equal(mcp7Blocks.length, 7); // 1 text + 6 inline images
+      const mcp7Json = JSON.parse(mcp7Blocks[0].text ?? "{}") as {
+        inlineImagesAttached?: number;
+        omittedSnapshotPaths?: string[];
+      };
+      assert.equal(mcp7Json.inlineImagesAttached, 6);
+      assert.equal(mcp7Json.omittedSnapshotPaths?.length, 1);
     } finally {
       await mcpClient.close();
       await hub.close();

@@ -137,32 +137,49 @@ function buildOutcomeContentBlocks(
   outcome: BriefingOutcome,
   pendingHint?: string,
 ): Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> {
-  const payload =
-    outcome.status === "pending" && pendingHint ? { ...outcome, hint: pendingHint } : outcome;
-  const blocks: Array<
-    { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
-  > = [{ type: "text", text: JSON.stringify(payload) }];
+  const imageBlocks: Array<{ type: "image"; data: string; mimeType: string }> = [];
+  const omittedSnapshots: string[] = [];
 
   if (outcome.status === "completed" && outcome.feedback.visualMarkups) {
-    let added = 0;
     for (const vm of outcome.feedback.visualMarkups) {
-      if (added >= MAX_MCP_INLINE_IMAGES) break;
-      if (!vm.annotatedImagePath || !existsSync(vm.annotatedImagePath)) continue;
+      if (!vm.annotatedImagePath) continue;
+      if (imageBlocks.length >= MAX_MCP_INLINE_IMAGES) {
+        omittedSnapshots.push(vm.annotatedImagePath);
+        continue;
+      }
+      if (!existsSync(vm.annotatedImagePath)) {
+        omittedSnapshots.push(vm.annotatedImagePath);
+        continue;
+      }
       try {
         const stat = statSync(vm.annotatedImagePath);
-        if (stat.size === 0 || stat.size > MAX_MCP_IMAGE_BYTES) continue;
-        blocks.push({
+        if (stat.size === 0 || stat.size > MAX_MCP_IMAGE_BYTES) {
+          omittedSnapshots.push(vm.annotatedImagePath);
+          continue;
+        }
+        imageBlocks.push({
           type: "image",
           data: readFileSync(vm.annotatedImagePath).toString("base64"),
           mimeType: "image/png",
         });
-        added += 1;
       } catch {
-        // Best-effort image attachment; disk path is already present in JSON.
+        omittedSnapshots.push(vm.annotatedImagePath);
       }
     }
   }
-  return blocks;
+
+  const payload =
+    outcome.status === "pending" && pendingHint
+      ? { ...outcome, hint: pendingHint }
+      : omittedSnapshots.length > 0
+        ? {
+            ...outcome,
+            inlineImagesAttached: imageBlocks.length,
+            omittedSnapshotPaths: omittedSnapshots,
+          }
+        : outcome;
+
+  return [{ type: "text", text: JSON.stringify(payload) }, ...imageBlocks];
 }
 
 export function createBriefingMcpServer(options: CreateMcpServerOptions): Server {
@@ -427,7 +444,7 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
       try {
         const existing = await options.backend.getOutcome(briefingId);
         if (existing.status !== "pending") {
-          return { content: [{ type: "text", text: JSON.stringify(existing) }] };
+          return { content: buildOutcomeContentBlocks(existing) };
         }
 
         const clientVersion = server.getClientVersion();
@@ -520,7 +537,7 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
       }
       try {
         const outcome = await options.backend.cancel(briefingId);
-        return { content: [{ type: "text", text: JSON.stringify(outcome) }] };
+        return { content: buildOutcomeContentBlocks(outcome) };
       } catch (err) {
         return {
           isError: true,

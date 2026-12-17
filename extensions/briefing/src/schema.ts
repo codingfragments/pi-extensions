@@ -93,7 +93,13 @@ export type InlineAnnotation = {
   context?: AnnotationContext;
 };
 
-export type VisualMarkupKind = "pin" | "box" | "arrow" | "freehand" | "mermaid-node";
+export type VisualMarkupKind =
+  | "pin"
+  | "box"
+  | "arrow"
+  | "freehand"
+  | "mermaid-node"
+  | "mermaid-edge";
 
 export type VisualMarkupItem = {
   number: number;
@@ -621,7 +627,14 @@ export type FeedbackValidationOptions = {
   resolveSnapshot?: (name: string) => { path: string; url?: string } | undefined;
 };
 
-const MARKUP_KINDS = new Set<VisualMarkupKind>(["pin", "box", "arrow", "freehand", "mermaid-node"]);
+const MARKUP_KINDS = new Set<VisualMarkupKind>([
+  "pin",
+  "box",
+  "arrow",
+  "freehand",
+  "mermaid-node",
+  "mermaid-edge",
+]);
 const SNAPSHOT_NAME_RE = /^annotated-[a-f0-9]{16}\.png$/;
 
 function assertUnitCoord(value: unknown, path: string): number {

@@ -7,6 +7,10 @@
   ];
 
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const MAX_ITEMS = 100;
+  const MAX_COMMENT = 4000;
+  const MAX_LOCATION = 300;
+  const MAX_SOURCE_SRC = 2000;
 
   function el(tag, cls, text) {
     const node = document.createElement(tag);
@@ -27,6 +31,12 @@
     return Math.max(0, Math.min(1, v));
   }
 
+  function truncate(str, max) {
+    if (!str) return "";
+    const s = String(str).trim();
+    return s.length > max ? s.slice(0, max) : s;
+  }
+
   function simplifyPoints(pts, maxPts) {
     if (!Array.isArray(pts) || pts.length <= maxPts) return pts || [];
     const step = (pts.length - 1) / (maxPts - 1);
@@ -42,6 +52,15 @@
     return found ? found.hex : "#ef4444";
   }
 
+  function isCrossOriginUrl(src) {
+    try {
+      const parsed = new URL(src, window.location.href);
+      return parsed.origin !== window.location.origin;
+    } catch {
+      return false;
+    }
+  }
+
   function createMarkupEditor(options) {
     const briefingId = options.briefingId;
     const modal = document.getElementById("markup-modal");
@@ -53,10 +72,15 @@
     const btnClose = document.getElementById("btn-markup-close");
     const btnCancel = document.getElementById("btn-markup-cancel");
     const btnSave = document.getElementById("btn-markup-save");
+    const btnSaveNoPng = document.getElementById("btn-markup-save-no-png");
 
     const editorState = {
       open: false,
-      context: null, // { mediaKey, mediaKind, location, sectionIndex, sourceAlt, sourceSrc, mermaidSource, svgMarkup, onSave }
+      openGen: 0,
+      saving: false,
+      corsTainted: false,
+      returnFocusEl: null,
+      context: null,
       tool: "pin",
       color: "red",
       items: [],
@@ -79,21 +103,47 @@
       statusEl.classList.toggle("error-text", Boolean(isError));
     }
 
+    function setFallbackVisible(visible) {
+      if (btnSaveNoPng) {
+        btnSaveNoPng.classList.toggle("hidden", !visible);
+      }
+    }
+
     function close() {
+      const focusBack = editorState.returnFocusEl;
+      editorState.openGen += 1;
       editorState.open = false;
+      editorState.saving = false;
+      editorState.corsTainted = false;
       editorState.drawing = null;
       editorState.context = null;
+      editorState.returnFocusEl = null;
       modal.classList.add("hidden");
       stageWrap.replaceChildren();
       railList.replaceChildren();
       setStatus("");
+      setFallbackVisible(false);
+      btnSave.disabled = false;
+      btnSave.textContent = "Save markups";
+      if (focusBack && typeof focusBack.focus === "function" && focusBack.isConnected) {
+        focusBack.focus();
+      }
+    }
+
+    function canAddItem() {
+      if (editorState.saving) return false;
+      if (editorState.items.length >= MAX_ITEMS) {
+        setStatus(`Maximum of ${MAX_ITEMS} markups reached for this graphic.`, true);
+        return false;
+      }
+      return true;
     }
 
     function buildToolbar() {
       toolbarEl.replaceChildren();
       const isMermaid = editorState.context && editorState.context.mediaKind === "mermaid";
       const tools = [
-        ...(isMermaid ? [{ id: "mermaid-node", label: "Node" }] : []),
+        ...(isMermaid ? [{ id: "mermaid-node", label: "Node / Edge" }] : []),
         { id: "pin", label: "Pin" },
         { id: "box", label: "Box" },
         { id: "arrow", label: "Arrow" },
@@ -109,7 +159,9 @@
         );
         b.type = "button";
         b.dataset.tool = t.id;
+        b.disabled = editorState.saving;
         b.addEventListener("click", () => {
+          if (editorState.saving) return;
           editorState.tool = t.id;
           buildToolbar();
           updateCursorMode();
@@ -124,9 +176,11 @@
         sw.type = "button";
         sw.dataset.color = c.name;
         sw.title = c.name;
+        sw.disabled = editorState.saving;
         sw.setAttribute("aria-label", `Color ${c.name}`);
         sw.style.background = c.hex;
         sw.addEventListener("click", () => {
+          if (editorState.saving) return;
           editorState.color = c.name;
           buildToolbar();
         });
@@ -137,8 +191,9 @@
       const actGroup = el("div", "markup-action-group");
       const undoBtn = el("button", "ghost-btn small", "Undo");
       undoBtn.type = "button";
-      undoBtn.disabled = editorState.items.length === 0;
+      undoBtn.disabled = editorState.saving || editorState.items.length === 0;
       undoBtn.addEventListener("click", () => {
+        if (editorState.saving) return;
         editorState.items.pop();
         renumber();
         renderOverlay();
@@ -148,8 +203,9 @@
 
       const clearBtn = el("button", "ghost-btn small", "Clear");
       clearBtn.type = "button";
-      clearBtn.disabled = editorState.items.length === 0;
+      clearBtn.disabled = editorState.saving || editorState.items.length === 0;
       clearBtn.addEventListener("click", () => {
+        if (editorState.saving) return;
         editorState.items = [];
         editorState.selectedNumber = null;
         renderOverlay();
@@ -174,6 +230,11 @@
         return item.points[0];
       }
       return { x: item.x || 0, y: item.y || 0 };
+    }
+
+    function getMediaRect() {
+      const target = editorState.baseMediaEl || editorState.stageInner;
+      return target.getBoundingClientRect();
     }
 
     function renderOverlay() {
@@ -243,7 +304,7 @@
           const d = item.points
             .map(
               (pt, i) =>
-                `${(i === 0 ? "M " : "L ") + (pt.x * 1000).toFixed(1)} ${(pt.y * 1000).toFixed(1)}`,
+                `${i === 0 ? "M " : "L "}${(pt.x * 1000).toFixed(1)} ${(pt.y * 1000).toFixed(1)}`,
             )
             .join(" ");
           svg.appendChild(
@@ -274,6 +335,7 @@
           badge.addEventListener("pointerdown", (ev) => ev.stopPropagation());
           badge.addEventListener("click", (ev) => {
             ev.stopPropagation();
+            if (editorState.saving) return;
             editorState.selectedNumber = item.number;
             renderOverlay();
             renderRail(item.number);
@@ -288,7 +350,7 @@
       if (editorState.items.length === 0) {
         const hint =
           editorState.context && editorState.context.mediaKind === "mermaid"
-            ? "Click any Mermaid node, or choose Pin / Box / Arrow / Draw and mark the diagram."
+            ? "Click any Mermaid node or connector edge, or choose Pin / Box / Arrow / Draw."
             : "Pick Pin, Box, Arrow, or Draw and click or drag on the image to add markups.";
         railList.appendChild(el("p", "muted markup-empty-hint", hint));
         return;
@@ -314,8 +376,10 @@
 
         const delBtn = el("button", "ghost-btn small", "Delete");
         delBtn.type = "button";
+        delBtn.disabled = editorState.saving;
         delBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
+          if (editorState.saving) return;
           editorState.items = editorState.items.filter((x) => x !== item);
           renumber();
           editorState.selectedNumber = null;
@@ -328,6 +392,8 @@
 
         const ta = el("textarea", "markup-rail-textarea");
         ta.rows = 2;
+        ta.maxLength = MAX_COMMENT;
+        ta.disabled = editorState.saving;
         ta.placeholder = "Describe what to change or verify here...";
         ta.value = item.comment || "";
         ta.addEventListener("focus", () => {
@@ -337,11 +403,12 @@
           }
         });
         ta.addEventListener("input", () => {
-          item.comment = ta.value;
+          item.comment = truncate(ta.value, MAX_COMMENT);
         });
         card.appendChild(ta);
 
         card.addEventListener("click", () => {
+          if (editorState.saving) return;
           editorState.selectedNumber = item.number;
           renderOverlay();
         });
@@ -349,7 +416,7 @@
         railList.appendChild(card);
         if (focusNumber === item.number) {
           setTimeout(() => {
-            ta.focus();
+            if (!ta.disabled) ta.focus();
             card.scrollIntoView({ block: "nearest", behavior: "smooth" });
           }, 0);
         }
@@ -357,57 +424,207 @@
     }
 
     function normalizedFromEvent(ev) {
-      const rect = editorState.stageInner.getBoundingClientRect();
+      const rect = getMediaRect();
       return {
         x: clamp01((ev.clientX - rect.left) / Math.max(1, rect.width)),
         y: clamp01((ev.clientY - rect.top) / Math.max(1, rect.height)),
       };
     }
 
-    function detectMermaidNode(ev) {
+    function findEdgeLabelById(svgRoot, edgeId) {
+      if (!edgeId) return undefined;
+      for (const lbl of svgRoot.querySelectorAll("g.edgeLabel g.label, g.edgeLabel")) {
+        const lid = lbl.getAttribute("data-id") || lbl.getAttribute("id") || "";
+        if (lid && (lid === edgeId || lid.includes(edgeId) || edgeId.includes(lid))) {
+          const text = (lbl.textContent || "").replace(/\s+/g, " ").trim();
+          if (text) return truncate(text, 200);
+        }
+      }
+      return undefined;
+    }
+
+    function pointToSegmentDist(px, py, x1, y1, x2, y2) {
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const lenSq = dx * dx + dy * dy;
+      if (lenSq === 0) return Math.hypot(px - x1, py - y1);
+      const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+      return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    }
+
+    function findNearestEdgePath(svgRoot, clientX, clientY, maxDistPx) {
+      let best = null;
+      let bestDist = maxDistPx;
+      const paths = svgRoot.querySelectorAll(
+        "path[data-edge], path.flowchart-link, path.edge-pattern-solid, path.edge-pattern-dotted, path.edge-pattern-dashed, g.edgePath path",
+      );
+      for (const p of paths) {
+        const r = p.getBoundingClientRect();
+        if (
+          clientX < r.left - maxDistPx ||
+          clientX > r.right + maxDistPx ||
+          clientY < r.top - maxDistPx ||
+          clientY > r.bottom + maxDistPx
+        ) {
+          continue;
+        }
+        // Sample along SVG path length if supported, else fall back to bounding-box diagonal
+        let dist = maxDistPx + 1;
+        if (typeof p.getTotalLength === "function" && typeof p.getPointAtLength === "function") {
+          const total = p.getTotalLength();
+          const ctm = p.getScreenCTM?.();
+          if (total > 0 && ctm) {
+            const steps = Math.max(8, Math.min(40, Math.ceil(total / 16)));
+            let prev = null;
+            for (let i = 0; i <= steps; i += 1) {
+              const pt = p.getPointAtLength((total * i) / steps);
+              const sx = pt.x * ctm.a + pt.y * ctm.c + ctm.e;
+              const sy = pt.x * ctm.b + pt.y * ctm.d + ctm.f;
+              if (prev) {
+                const d = pointToSegmentDist(clientX, clientY, prev.x, prev.y, sx, sy);
+                if (d < dist) dist = d;
+              }
+              prev = { x: sx, y: sy };
+            }
+          }
+        }
+        if (dist <= bestDist) {
+          bestDist = dist;
+          best = p;
+        }
+      }
+      return best;
+    }
+
+    function detectMermaidTarget(ev) {
       if (!editorState.context || editorState.context.mediaKind !== "mermaid") return null;
-      if (!editorState.baseMediaEl) return null;
-      // Temporarily inspect the element directly under pointer inside the Mermaid SVG
+      const svgRoot = editorState.baseMediaEl;
+      if (!svgRoot) return null;
+      const mRect = getMediaRect();
       const els = document.elementsFromPoint(ev.clientX, ev.clientY);
+
       for (const node of els) {
-        if (!editorState.baseMediaEl.contains(node)) continue;
-        const g = node.closest("g.node, g.edgeLabel, g.cluster, g.actor");
-        if (!g || !editorState.baseMediaEl.contains(g)) continue;
-        const gRect = g.getBoundingClientRect();
-        const sRect = editorState.stageInner.getBoundingClientRect();
-        const cx = clamp01((gRect.left + gRect.width / 2 - sRect.left) / Math.max(1, sRect.width));
-        const cy = clamp01((gRect.top + gRect.height / 2 - sRect.top) / Math.max(1, sRect.height));
-        const rawText = (g.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
-        const nodeId = (g.getAttribute("data-id") || g.getAttribute("id") || "")
-          .trim()
-          .slice(0, 120);
+        if (!svgRoot.contains(node)) continue;
+
+        // 1. Edge label hit (nested g.label carries data-id in Mermaid v11)
+        const edgeLabelGroup = node.closest("g.edgeLabel");
+        if (edgeLabelGroup && svgRoot.contains(edgeLabelGroup)) {
+          const innerLabel = edgeLabelGroup.querySelector("g.label[data-id], g.label");
+          const gRect = edgeLabelGroup.getBoundingClientRect();
+          const cx = clamp01(
+            (gRect.left + gRect.width / 2 - mRect.left) / Math.max(1, mRect.width),
+          );
+          const cy = clamp01(
+            (gRect.top + gRect.height / 2 - mRect.top) / Math.max(1, mRect.height),
+          );
+          const edgeId = truncate(
+            innerLabel?.getAttribute("data-id") ||
+              edgeLabelGroup.getAttribute("data-id") ||
+              innerLabel?.getAttribute("id") ||
+              edgeLabelGroup.getAttribute("id") ||
+              "",
+            200,
+          );
+          const rawText = truncate(
+            (edgeLabelGroup.textContent || "").replace(/\s+/g, " ").trim(),
+            200,
+          );
+          return {
+            kind: "mermaid-edge",
+            x: cx,
+            y: cy,
+            ...(edgeId ? { nodeId: edgeId } : {}),
+            nodeLabel: rawText || edgeId || "edge",
+          };
+        }
+
+        // 2. Direct edge path hit (path[data-edge], flowchart-link, edgePath)
+        const edgePath = node.closest(
+          "path[data-edge], path.flowchart-link, path.edge-pattern-solid, path.edge-pattern-dotted, path.edge-pattern-dashed, g.edgePath",
+        );
+        if (edgePath && svgRoot.contains(edgePath)) {
+          const pt = normalizedFromEvent(ev);
+          const pathEl =
+            edgePath.tagName.toLowerCase() === "path" ? edgePath : edgePath.querySelector("path");
+          const edgeId = truncate(
+            pathEl?.getAttribute("data-id") ||
+              edgePath.getAttribute("data-id") ||
+              pathEl?.getAttribute("id") ||
+              edgePath.getAttribute("id") ||
+              "",
+            200,
+          );
+          const label = findEdgeLabelById(svgRoot, edgeId);
+          return {
+            kind: "mermaid-edge",
+            x: pt.x,
+            y: pt.y,
+            ...(edgeId ? { nodeId: edgeId } : {}),
+            nodeLabel: label || edgeId || "edge",
+          };
+        }
+
+        // 3. Semantic node / cluster / actor hit
+        const g = node.closest("g.node, g.cluster, g.actor");
+        if (g && svgRoot.contains(g)) {
+          const gRect = g.getBoundingClientRect();
+          const cx = clamp01(
+            (gRect.left + gRect.width / 2 - mRect.left) / Math.max(1, mRect.width),
+          );
+          const cy = clamp01(
+            (gRect.top + gRect.height / 2 - mRect.top) / Math.max(1, mRect.height),
+          );
+          const rawText = truncate((g.textContent || "").replace(/\s+/g, " ").trim(), 200);
+          const nodeId = truncate(g.getAttribute("data-id") || g.getAttribute("id") || "", 200);
+          return {
+            kind: "mermaid-node",
+            x: cx,
+            y: cy,
+            ...(nodeId ? { nodeId } : {}),
+            nodeLabel: rawText || nodeId || "diagram node",
+          };
+        }
+      }
+
+      // 4. Proximity fallback for thin SVG edge paths (within 10px of stroke)
+      const nearPath = findNearestEdgePath(svgRoot, ev.clientX, ev.clientY, 10);
+      if (nearPath) {
+        const pt = normalizedFromEvent(ev);
+        const edgeId = truncate(
+          nearPath.getAttribute("data-id") || nearPath.getAttribute("id") || "",
+          200,
+        );
+        const label = findEdgeLabelById(svgRoot, edgeId);
         return {
-          x: cx,
-          y: cy,
-          nodeId: nodeId || undefined,
-          nodeLabel: rawText || nodeId || "diagram node",
+          kind: "mermaid-edge",
+          x: pt.x,
+          y: pt.y,
+          ...(edgeId ? { nodeId: edgeId } : {}),
+          nodeLabel: label || edgeId || "edge",
         };
       }
+
       return null;
     }
 
     function bindStagePointerEvents(stageInner) {
       stageInner.addEventListener("pointerdown", (ev) => {
-        if (ev.button !== 0) return;
+        if (ev.button !== 0 || editorState.saving) return;
         ev.preventDefault();
+        if (!canAddItem()) return;
         const pt = normalizedFromEvent(ev);
 
         if (editorState.tool === "mermaid-node") {
-          const hit = detectMermaidNode(ev);
+          const hit = detectMermaidTarget(ev);
           const nextNum = editorState.items.length + 1;
           const item = hit
             ? {
                 number: nextNum,
-                kind: "mermaid-node",
+                kind: hit.kind,
                 color: editorState.color,
                 comment: "",
-                x: hit.x,
-                y: hit.y,
+                x: Number(hit.x.toFixed(4)),
+                y: Number(hit.y.toFixed(4)),
                 ...(hit.nodeId ? { nodeId: hit.nodeId } : {}),
                 ...(hit.nodeLabel ? { nodeLabel: hit.nodeLabel } : {}),
               }
@@ -416,8 +633,8 @@
                 kind: "pin",
                 color: editorState.color,
                 comment: "",
-                x: pt.x,
-                y: pt.y,
+                x: Number(pt.x.toFixed(4)),
+                y: Number(pt.y.toFixed(4)),
               };
           editorState.items.push(item);
           editorState.selectedNumber = item.number;
@@ -434,8 +651,8 @@
             kind: "pin",
             color: editorState.color,
             comment: "",
-            x: pt.x,
-            y: pt.y,
+            x: Number(pt.x.toFixed(4)),
+            y: Number(pt.y.toFixed(4)),
           };
           editorState.items.push(item);
           editorState.selectedNumber = item.number;
@@ -477,7 +694,7 @@
       });
 
       stageInner.addEventListener("pointermove", (ev) => {
-        if (!editorState.drawing) return;
+        if (!editorState.drawing || editorState.saving) return;
         const pt = normalizedFromEvent(ev);
         const d = editorState.drawing;
         if (d.kind === "box") {
@@ -498,7 +715,7 @@
       });
 
       stageInner.addEventListener("pointerup", () => {
-        if (!editorState.drawing) return;
+        if (!editorState.drawing || editorState.saving) return;
         const d = editorState.drawing;
         editorState.drawing = null;
 
@@ -539,7 +756,7 @@
           };
         }
 
-        if (finalized) {
+        if (finalized && canAddItem()) {
           editorState.items.push(finalized);
           editorState.selectedNumber = finalized.number;
           renderOverlay();
@@ -552,7 +769,7 @@
     }
 
     function drawMarkupsOnCanvas(ctx, width, height, items) {
-      const scale = Math.max(1, width / 900);
+      const scale = Math.max(0.75, Math.min(2, width / 900));
       for (const item of items) {
         const hex = colorHex(item.color);
         ctx.save();
@@ -580,7 +797,6 @@
           ctx.moveTo(x1, y1);
           ctx.lineTo(x2, y2);
           ctx.stroke();
-          // Arrowhead
           const angle = Math.atan2(y2 - y1, x2 - x1);
           const headLen = 14 * scale;
           ctx.beginPath();
@@ -611,7 +827,6 @@
           ctx.globalAlpha = 1;
         }
 
-        // Draw crisp numbered pin badge
         const anchor = getAnchorPoint(item);
         const cx = anchor.x * width;
         const cy = anchor.y * height;
@@ -636,22 +851,25 @@
       return new Promise((resolve, reject) => {
         const img = new Image();
         img.onload = () => resolve(img);
-        img.onerror = () => reject(new Error("Could not load base graphic for PNG export"));
+        img.onerror = () => reject(new Error("Could not rasterize base graphic for PNG export"));
         img.src = src;
       });
     }
 
-    async function exportAnnotatedPngDataUrl() {
-      const ctxInfo = editorState.context;
-      if (!ctxInfo) return null;
+    async function exportAnnotatedPngDataUrl(ctxInfo, itemsSnapshot) {
       const canvas = document.createElement("canvas");
       const ctx2d = canvas.getContext("2d");
-      if (!ctx2d) return null;
+      if (!ctx2d) throw new Error("Canvas 2D context unavailable");
 
       const isDark = document.documentElement.getAttribute("data-theme") === "dark";
       const bgColor = isDark ? "#18181b" : "#ffffff";
 
       if (ctxInfo.mediaKind === "image" && editorState.baseMediaEl) {
+        if (editorState.corsTainted) {
+          throw new Error(
+            "Remote image blocked CORS canvas export. Use 'Save without PNG' to keep structured markups.",
+          );
+        }
         const imgEl = editorState.baseMediaEl;
         const natW = imgEl.naturalWidth || imgEl.clientWidth || 800;
         const natH = imgEl.naturalHeight || imgEl.clientHeight || 600;
@@ -664,9 +882,10 @@
       } else if (ctxInfo.mediaKind === "mermaid" && editorState.baseMediaEl) {
         const origSvg = editorState.baseMediaEl;
         const rect = origSvg.getBoundingClientRect();
+        // Preserve exact rendered SVG aspect ratio (same coordinate box as normalized overlay!)
+        const w = Math.max(1, Math.round(rect.width));
+        const h = Math.max(1, Math.round(rect.height));
         const cloned = origSvg.cloneNode(true);
-        const w = Math.max(320, Math.round(rect.width || 900));
-        const h = Math.max(200, Math.round(rect.height || 500));
         cloned.setAttribute("xmlns", SVG_NS);
         cloned.setAttribute("width", String(w));
         cloned.setAttribute("height", String(h));
@@ -680,22 +899,19 @@
         canvas.height = Math.max(1, Math.round(h * dpr));
         ctx2d.fillStyle = bgColor;
         ctx2d.fillRect(0, 0, canvas.width, canvas.height);
-        try {
-          const rasterImg = await loadImageElement(dataUri);
-          ctx2d.drawImage(rasterImg, 0, 0, canvas.width, canvas.height);
-        } catch {
-          // If SVG rasterization fails, still export the markup coordinates canvas cleanly
-        }
+        const rasterImg = await loadImageElement(dataUri);
+        ctx2d.drawImage(rasterImg, 0, 0, canvas.width, canvas.height);
       } else {
-        return null;
+        throw new Error("Base graphic element unavailable for PNG export");
       }
 
-      drawMarkupsOnCanvas(ctx2d, canvas.width, canvas.height, editorState.items);
+      drawMarkupsOnCanvas(ctx2d, canvas.width, canvas.height, itemsSnapshot);
       try {
         return canvas.toDataURL("image/png");
       } catch {
-        // Cross-origin remote image without CORS headers tainted the canvas; degrade gracefully to structured-only.
-        return null;
+        throw new Error(
+          "Cross-origin image prevented PNG export. Use 'Save without PNG' to save structured markups.",
+        );
       }
     }
 
@@ -712,55 +928,87 @@
       return await res.json();
     }
 
-    async function handleSave() {
-      const ctxInfo = editorState.context;
-      if (!ctxInfo) return;
+    async function handleSave(skipPng) {
+      if (editorState.saving || !editorState.context) return;
+      const gen = editorState.openGen;
+      const ctxSnapshot = { ...editorState.context };
+      renumber();
+      const itemsSnapshot = editorState.items.map((it) => ({
+        ...it,
+        comment: truncate(it.comment || "", MAX_COMMENT),
+      }));
+
+      editorState.saving = true;
       btnSave.disabled = true;
+      if (btnSaveNoPng) btnSaveNoPng.disabled = true;
       btnSave.textContent = "Saving...";
       setStatus("");
+      setFallbackVisible(false);
+      buildToolbar();
+      renderRail();
 
       try {
-        renumber();
         let annotatedImageName;
         let annotatedImageUrl;
 
-        if (editorState.items.length > 0) {
-          const dataUrl = await exportAnnotatedPngDataUrl();
-          if (dataUrl) {
-            const uploaded = await uploadSnapshot(dataUrl);
-            annotatedImageName = uploaded.name;
-            annotatedImageUrl = uploaded.url;
-          }
+        if (itemsSnapshot.length > 0 && !skipPng) {
+          const dataUrl = await exportAnnotatedPngDataUrl(ctxSnapshot, itemsSnapshot);
+          if (gen !== editorState.openGen) return;
+          const uploaded = await uploadSnapshot(dataUrl);
+          if (gen !== editorState.openGen) return;
+          annotatedImageName = uploaded.name;
+          annotatedImageUrl = uploaded.url;
         }
 
+        if (gen !== editorState.openGen) return;
+
         const result = {
-          mediaKey: ctxInfo.mediaKey,
-          location: ctxInfo.location,
-          sectionIndex: ctxInfo.sectionIndex,
-          mediaKind: ctxInfo.mediaKind,
-          ...(ctxInfo.sourceAlt ? { sourceAlt: ctxInfo.sourceAlt } : {}),
-          ...(ctxInfo.sourceSrc ? { sourceSrc: ctxInfo.sourceSrc } : {}),
-          ...(ctxInfo.mermaidSource ? { mermaidSource: ctxInfo.mermaidSource } : {}),
+          mediaKey: ctxSnapshot.mediaKey,
+          location: truncate(ctxSnapshot.location, MAX_LOCATION),
+          sectionIndex: ctxSnapshot.sectionIndex,
+          mediaKind: ctxSnapshot.mediaKind,
+          ...(ctxSnapshot.sourceAlt
+            ? { sourceAlt: truncate(ctxSnapshot.sourceAlt, MAX_LOCATION) }
+            : {}),
+          ...(ctxSnapshot.sourceSrc
+            ? { sourceSrc: truncate(ctxSnapshot.sourceSrc, MAX_SOURCE_SRC) }
+            : {}),
+          ...(ctxSnapshot.mermaidSource ? { mermaidSource: ctxSnapshot.mermaidSource } : {}),
           ...(annotatedImageName ? { annotatedImageName } : {}),
           ...(annotatedImageUrl ? { annotatedImageUrl } : {}),
-          items: editorState.items.map((it) => ({ ...it })),
+          items: itemsSnapshot,
           updatedAt: Date.now(),
-          ...(editorState.items.length === 0 ? { deleted: true } : {}),
+          ...(itemsSnapshot.length === 0 ? { deleted: true } : {}),
         };
 
-        const onSave = ctxInfo.onSave;
+        const onSave = ctxSnapshot.onSave;
         close();
         onSave(result);
       } catch (err) {
+        if (gen !== editorState.openGen) return;
         setStatus(err instanceof Error ? err.message : String(err), true);
+        if (itemsSnapshot.length > 0) {
+          setFallbackVisible(true);
+        }
       } finally {
-        btnSave.disabled = false;
-        btnSave.textContent = "Save markups";
+        if (gen === editorState.openGen) {
+          editorState.saving = false;
+          btnSave.disabled = false;
+          if (btnSaveNoPng) btnSaveNoPng.disabled = false;
+          btnSave.textContent = "Save markups";
+          buildToolbar();
+          renderRail();
+        }
       }
     }
 
     function open(ctxInfo) {
+      editorState.openGen += 1;
+      const gen = editorState.openGen;
       editorState.open = true;
+      editorState.saving = false;
+      editorState.corsTainted = false;
+      editorState.returnFocusEl = document.activeElement;
       editorState.context = ctxInfo;
       editorState.tool = ctxInfo.mediaKind === "mermaid" ? "mermaid-node" : "pin";
       editorState.color = "red";
@@ -776,6 +1024,9 @@
           ? "Markup Mermaid Diagram"
           : `Markup Image${ctxInfo.sourceAlt ? ` — ${ctxInfo.sourceAlt}` : ""}`;
       setStatus("");
+      setFallbackVisible(false);
+      btnSave.disabled = false;
+      btnSave.textContent = "Save markups";
 
       stageWrap.replaceChildren();
       const stageInner = el("div", "markup-stage-inner");
@@ -786,6 +1037,26 @@
         img.className = "markup-base-image";
         img.alt = ctxInfo.sourceAlt || "Annotated image";
         img.draggable = false;
+        const crossOrigin = isCrossOriginUrl(ctxInfo.sourceSrc);
+        if (crossOrigin) {
+          img.crossOrigin = "anonymous";
+          img.addEventListener(
+            "error",
+            () => {
+              if (gen !== editorState.openGen || editorState.corsTainted) return;
+              // Retry without CORS so user can still view & place structured markups, with explicit notice.
+              editorState.corsTainted = true;
+              img.removeAttribute("crossorigin");
+              img.src = ctxInfo.sourceSrc;
+              setStatus(
+                "Remote image does not allow CORS PNG export; use 'Save without PNG' for structured markups.",
+                false,
+              );
+              setFallbackVisible(true);
+            },
+            { once: true },
+          );
+        }
         img.src = ctxInfo.sourceSrc;
         editorState.baseMediaEl = img;
         stageInner.appendChild(img);
@@ -793,6 +1064,24 @@
         const svgHost = el("div", "markup-base-svg-host");
         svgHost.innerHTML = ctxInfo.svgMarkup || "";
         const svgNode = svgHost.querySelector("svg");
+        if (svgNode) {
+          svgNode.style.display = "block";
+          svgNode.style.maxWidth = "none";
+          // Ensure clean display size while preserving exact native SVG viewBox aspect ratio
+          const vb = svgNode.getAttribute("viewBox");
+          if (vb) {
+            const parts = vb
+              .trim()
+              .split(/[\s,]+/)
+              .map(Number);
+            if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+              const targetW = Math.min(960, Math.max(parts[2], 520));
+              const ratio = parts[3] / parts[2];
+              svgNode.style.width = `${Math.round(targetW)}px`;
+              svgNode.style.height = `${Math.round(targetW * ratio)}px`;
+            }
+          }
+        }
         editorState.baseMediaEl = svgNode || svgHost;
         stageInner.appendChild(svgHost);
       }
@@ -821,8 +1110,13 @@
     btnClose.addEventListener("click", close);
     btnCancel.addEventListener("click", close);
     btnSave.addEventListener("click", () => {
-      void handleSave();
+      void handleSave(false);
     });
+    if (btnSaveNoPng) {
+      btnSaveNoPng.addEventListener("click", () => {
+        void handleSave(true);
+      });
+    }
     modal.addEventListener("click", (ev) => {
       if (ev.target === modal) close();
     });

@@ -132,16 +132,23 @@ export function formatFeedbackForModel(
 
   if (feedback.visualMarkups && feedback.visualMarkups.length > 0) {
     lines.push("## Visual Markups (Images & Mermaid Diagrams)");
+    let inlineIndex = 0;
     for (const vm of feedback.visualMarkups) {
       const subject = vm.sourceAlt ? ` — ${vm.sourceAlt}` : "";
       lines.push(`- **${vm.location}** [${vm.mediaKind}]${subject}`);
       if (vm.annotatedImagePath) {
-        lines.push(`  - Annotated snapshot PNG: ${vm.annotatedImagePath}`);
+        const inlineNote =
+          inlineIndex < MAX_INLINE_FEEDBACK_IMAGES
+            ? ` (attached inline as image #${inlineIndex + 1})`
+            : " (omitted from inline images due to 6-image limit; read from disk path above)";
+        inlineIndex += 1;
+        lines.push(`  - Annotated snapshot PNG: ${vm.annotatedImagePath}${inlineNote}`);
       }
       for (const item of vm.items) {
+        const targetKind = item.kind === "mermaid-edge" ? "edge" : "node";
         const nodeMeta =
           item.nodeLabel || item.nodeId
-            ? ` [node: ${item.nodeLabel ?? item.nodeId}${item.nodeId && item.nodeLabel ? ` (${item.nodeId})` : ""}]`
+            ? ` [${targetKind}: ${item.nodeLabel ?? item.nodeId}${item.nodeId && item.nodeLabel ? ` (${item.nodeId})` : ""}]`
             : "";
         const commentText = item.comment || "(visual highlight without text)";
         lines.push(`  - #${item.number} (${item.kind}, ${item.color})${nodeMeta}: ${commentText}`);

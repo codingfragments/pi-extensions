@@ -151,11 +151,13 @@ export const BRIEFING_JSON_SCHEMA = {
             type: ["array", "null"],
             maxItems: MAX_KEY_POINTS,
             items: { type: "string" },
-            description: "Aim for 3-5 supporting points; use up to 8 only when keeping one semantic chunk coherent.",
+            description:
+              "Aim for 3-5 supporting points; use up to 8 only when keeping one semantic chunk coherent.",
           },
           details: {
             type: ["string", "null"],
-            description: "Optional supporting explanation, tables, code, diagrams, or charts that belong on this section.",
+            description:
+              "Optional supporting explanation, tables, code, diagrams, or charts that belong on this section.",
           },
           remember: {
             type: ["array", "null"],
@@ -176,7 +178,8 @@ export const BRIEFING_JSON_SCHEMA = {
     tray: {
       type: ["object", "null"],
       additionalProperties: false,
-      description: "Optional Context panel content: stable context, running summary, and open questions.",
+      description:
+        "Optional Context panel content: stable context, running summary, and open questions.",
       properties: {
         runningSummary: {
           type: ["string", "null"],
@@ -228,20 +231,25 @@ function questionSchema() {
       },
       multiSelect: {
         type: ["boolean", "null"],
-        description: "Allow several options at once, for independent rather than mutually exclusive choices.",
+        description:
+          "Allow several options at once, for independent rather than mutually exclusive choices.",
       },
       options: {
         type: ["array", "null"],
         minItems: MIN_OPTIONS,
         maxItems: MAX_OPTIONS,
-        description: "Omit for an open question, or provide 2-4 meaningfully distinct options with the recommended one first.",
+        description:
+          "Omit for an open question, or provide 2-4 meaningfully distinct options with the recommended one first.",
         items: {
           type: "object",
           additionalProperties: false,
           required: ["label"],
           properties: {
             label: { type: "string", description: "Short option label." },
-            description: { type: ["string", "null"], description: "What this option means and when it fits." },
+            description: {
+              type: ["string", "null"],
+              description: "What this option means and when it fits.",
+            },
             tradeoffs: {
               type: ["array", "null"],
               maxItems: MAX_TRADEOFFS,
@@ -273,7 +281,11 @@ function assertObject(value: unknown, path: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function assertAllowedKeys(obj: Record<string, unknown>, allowed: readonly string[], path: string): void {
+function assertAllowedKeys(
+  obj: Record<string, unknown>,
+  allowed: readonly string[],
+  path: string,
+): void {
   const set = new Set(allowed);
   for (const key of Object.keys(obj)) {
     if (!set.has(key)) {
@@ -301,7 +313,11 @@ function assertOptionalString(value: unknown, path: string): string | undefined 
   return value;
 }
 
-function assertOptionalStringArray(value: unknown, max: number, path: string): string[] | undefined {
+function assertOptionalStringArray(
+  value: unknown,
+  max: number,
+  path: string,
+): string[] | undefined {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value)) {
     throw new ValidationError(`${path} must be an array`);
@@ -314,14 +330,15 @@ function assertOptionalStringArray(value: unknown, max: number, path: string): s
 
 function checkFencedBlockSizes(text: string, path: string): void {
   const fenceRegex = /^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)^\1[ \t]*$/gm;
-  let match: RegExpExecArray | null;
-  while ((match = fenceRegex.exec(text)) !== null) {
+  let match: RegExpExecArray | null = fenceRegex.exec(text);
+  while (match !== null) {
     const blockBytes = Buffer.byteLength(match[0], "utf8");
     if (blockBytes > MAX_FENCED_BLOCK_BYTES) {
       throw new ValidationError(
         `Fenced block at ${path} is ${blockBytes} bytes; maximum is ${MAX_FENCED_BLOCK_BYTES} bytes`,
       );
     }
+    match = fenceRegex.exec(text);
   }
 }
 
@@ -345,7 +362,10 @@ function validateQuestion(raw: unknown, path: string): BriefingQuestion {
     if (!Array.isArray(obj.options)) {
       throw new ValidationError(`${path}.options must be an array`);
     }
-    if (obj.options.length > 0 && (obj.options.length < MIN_OPTIONS || obj.options.length > MAX_OPTIONS)) {
+    if (
+      obj.options.length > 0 &&
+      (obj.options.length < MIN_OPTIONS || obj.options.length > MAX_OPTIONS)
+    ) {
       throw new ValidationError(
         `${path}.options must have ${MIN_OPTIONS}-${MAX_OPTIONS} options (got ${obj.options.length})`,
       );
@@ -358,11 +378,17 @@ function validateQuestion(raw: unknown, path: string): BriefingQuestion {
         assertAllowedKeys(opt, ["label", "description", "tradeoffs", "recommended"], optPath);
         const label = assertNonEmptyString(opt.label, `${optPath}.label`).trim();
         if (seenLabels.has(label)) {
-          throw new ValidationError(`Duplicate option label ${JSON.stringify(label)} at ${path}.options`);
+          throw new ValidationError(
+            `Duplicate option label ${JSON.stringify(label)} at ${path}.options`,
+          );
         }
         seenLabels.add(label);
         const description = assertOptionalString(opt.description, `${optPath}.description`);
-        const tradeoffs = assertOptionalStringArray(opt.tradeoffs, MAX_TRADEOFFS, `${optPath}.tradeoffs`);
+        const tradeoffs = assertOptionalStringArray(
+          opt.tradeoffs,
+          MAX_TRADEOFFS,
+          `${optPath}.tradeoffs`,
+        );
         let recommended: boolean | undefined;
         if (opt.recommended !== undefined && opt.recommended !== null) {
           if (typeof opt.recommended !== "boolean") {
@@ -397,7 +423,11 @@ export function validateBriefingSpec(raw: unknown): BriefingSpec {
   }
 
   const obj = assertObject(raw, "briefing");
-  assertAllowedKeys(obj, ["title", "goal", "chunks", "tray", "questions", "completionPrompt"], "briefing");
+  assertAllowedKeys(
+    obj,
+    ["title", "goal", "chunks", "tray", "questions", "completionPrompt"],
+    "briefing",
+  );
 
   const title = assertNonEmptyString(obj.title, "briefing.title").trim();
   const goal = assertNonEmptyString(obj.goal, "briefing.goal").trim();
@@ -419,7 +449,11 @@ export function validateBriefingSpec(raw: unknown): BriefingSpec {
     const cTitle = assertNonEmptyString(chunk.title, `${cPath}.title`).trim();
     const purpose = assertOptionalString(chunk.purpose, `${cPath}.purpose`);
     const mainPoint = assertNonEmptyString(chunk.mainPoint, `${cPath}.mainPoint`);
-    const keyPoints = assertOptionalStringArray(chunk.keyPoints, MAX_KEY_POINTS, `${cPath}.keyPoints`);
+    const keyPoints = assertOptionalStringArray(
+      chunk.keyPoints,
+      MAX_KEY_POINTS,
+      `${cPath}.keyPoints`,
+    );
     const details = assertOptionalString(chunk.details, `${cPath}.details`);
     const remember = assertOptionalStringArray(chunk.remember, MAX_REMEMBER, `${cPath}.remember`);
 
@@ -434,7 +468,9 @@ export function validateBriefingSpec(raw: unknown): BriefingSpec {
         );
       }
       if (chunk.questions.length > 0) {
-        questions = chunk.questions.map((q, qIdx) => validateQuestion(q, `${cPath}.questions[${qIdx}]`));
+        questions = chunk.questions.map((q, qIdx) =>
+          validateQuestion(q, `${cPath}.questions[${qIdx}]`),
+        );
       }
     }
 
@@ -453,8 +489,15 @@ export function validateBriefingSpec(raw: unknown): BriefingSpec {
   if (obj.tray !== undefined && obj.tray !== null) {
     const tObj = assertObject(obj.tray, "briefing.tray");
     assertAllowedKeys(tObj, ["runningSummary", "keyContext", "openQuestions"], "briefing.tray");
-    const runningSummary = assertOptionalString(tObj.runningSummary, "briefing.tray.runningSummary");
-    const keyContext = assertOptionalStringArray(tObj.keyContext, MAX_TRAY_CONTEXT, "briefing.tray.keyContext");
+    const runningSummary = assertOptionalString(
+      tObj.runningSummary,
+      "briefing.tray.runningSummary",
+    );
+    const keyContext = assertOptionalStringArray(
+      tObj.keyContext,
+      MAX_TRAY_CONTEXT,
+      "briefing.tray.keyContext",
+    );
     const openQuestions = assertOptionalStringArray(
       tObj.openQuestions,
       MAX_TRAY_OPEN_QUESTIONS,
@@ -478,7 +521,9 @@ export function validateBriefingSpec(raw: unknown): BriefingSpec {
       );
     }
     if (obj.questions.length > 0) {
-      questions = obj.questions.map((q, qIdx) => validateQuestion(q, `briefing.questions[${qIdx}]`));
+      questions = obj.questions.map((q, qIdx) =>
+        validateQuestion(q, `briefing.questions[${qIdx}]`),
+      );
     }
   }
 
@@ -528,7 +573,9 @@ export function collectExpectedQuestions(spec: BriefingSpec): ExpectedQuestion[]
 export function validateFeedbackSubmission(spec: BriefingSpec, raw: unknown): BriefingFeedback {
   const bytes = Buffer.byteLength(JSON.stringify(raw ?? null), "utf8");
   if (bytes > MAX_SUBMISSION_BYTES) {
-    throw new ValidationError(`Submission payload is ${bytes} bytes; maximum is ${MAX_SUBMISSION_BYTES}`);
+    throw new ValidationError(
+      `Submission payload is ${bytes} bytes; maximum is ${MAX_SUBMISSION_BYTES}`,
+    );
   }
   const obj = assertObject(raw, "submission");
   assertAllowedKeys(obj, ["questions", "annotations", "notes"], "submission");
@@ -567,7 +614,9 @@ export function validateFeedbackSubmission(spec: BriefingSpec, raw: unknown): Br
     }
     for (const choice of selected) {
       if (!exp.options.has(choice)) {
-        throw new ValidationError(`${aPath}.selected contains unknown option ${JSON.stringify(choice)}`);
+        throw new ValidationError(
+          `${aPath}.selected contains unknown option ${JSON.stringify(choice)}`,
+        );
       }
     }
     if (typeof ans.answer !== "string") {
@@ -605,17 +654,47 @@ export function validateFeedbackSubmission(spec: BriefingSpec, raw: unknown): Br
     const ann = assertObject(rawAnn, p);
     assertAllowedKeys(
       ann,
-      ["id", "location", "sectionIndex", "region", "startOffset", "endOffset", "prefix", "suffix", "quote", "comment", "target"],
+      [
+        "id",
+        "location",
+        "sectionIndex",
+        "region",
+        "startOffset",
+        "endOffset",
+        "prefix",
+        "suffix",
+        "quote",
+        "comment",
+        "target",
+      ],
       p,
     );
-    if (typeof ann.location !== "string" || ann.location.trim().length === 0 || ann.location.length > MAX_LOCATION_CHARS) {
-      throw new ValidationError(`${p}.location must be a non-empty string <= ${MAX_LOCATION_CHARS} chars`);
+    if (
+      typeof ann.location !== "string" ||
+      ann.location.trim().length === 0 ||
+      ann.location.length > MAX_LOCATION_CHARS
+    ) {
+      throw new ValidationError(
+        `${p}.location must be a non-empty string <= ${MAX_LOCATION_CHARS} chars`,
+      );
     }
-    if (typeof ann.quote !== "string" || ann.quote.trim().length === 0 || ann.quote.length > MAX_QUOTE_CHARS) {
-      throw new ValidationError(`${p}.quote must be a non-empty string <= ${MAX_QUOTE_CHARS} chars`);
+    if (
+      typeof ann.quote !== "string" ||
+      ann.quote.trim().length === 0 ||
+      ann.quote.length > MAX_QUOTE_CHARS
+    ) {
+      throw new ValidationError(
+        `${p}.quote must be a non-empty string <= ${MAX_QUOTE_CHARS} chars`,
+      );
     }
-    if (typeof ann.comment !== "string" || ann.comment.trim().length === 0 || ann.comment.length > MAX_COMMENT_CHARS) {
-      throw new ValidationError(`${p}.comment must be a non-empty string <= ${MAX_COMMENT_CHARS} chars`);
+    if (
+      typeof ann.comment !== "string" ||
+      ann.comment.trim().length === 0 ||
+      ann.comment.length > MAX_COMMENT_CHARS
+    ) {
+      throw new ValidationError(
+        `${p}.comment must be a non-empty string <= ${MAX_COMMENT_CHARS} chars`,
+      );
     }
     let target: Record<string, string> | undefined;
     if (ann.target !== undefined) {
@@ -648,7 +727,9 @@ export function validateFeedbackSubmission(spec: BriefingSpec, raw: unknown): Br
       throw new ValidationError(`submission.notes[${idx}] must be a string`);
     }
     if (rawNote.length > MAX_USER_TEXT_CHARS) {
-      throw new ValidationError(`submission.notes[${idx}] exceeds ${MAX_USER_TEXT_CHARS} characters`);
+      throw new ValidationError(
+        `submission.notes[${idx}] exceeds ${MAX_USER_TEXT_CHARS} characters`,
+      );
     }
     const trimmed = rawNote.trim();
     if (trimmed.length > 0) notes.push(trimmed);

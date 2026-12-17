@@ -25,10 +25,7 @@ function sampleArgs(title = "MCP Briefing") {
         questions: [
           {
             question: "Which track?",
-            options: [
-              { label: "Fast track", recommended: true },
-              { label: "Phased rollout" },
-            ],
+            options: [{ label: "Fast track", recommended: true }, { label: "Phased rollout" }],
           },
         ],
       },
@@ -98,10 +95,18 @@ describe("Streamable HTTP MCP (/mcp) integration", () => {
       await client.connect(transport);
       const { tools } = await client.listTools();
       const names = tools.map((t) => t.name).sort();
-      assert.deepEqual(names, ["await_briefing", "brief_user", "cancel_briefing", "get_briefing_result"]);
+      assert.deepEqual(names, [
+        "await_briefing",
+        "brief_user",
+        "cancel_briefing",
+        "get_briefing_result",
+      ]);
 
       // 1. brief_user returns link immediately
-      const createdRes = await client.callTool({ name: "brief_user", arguments: sampleArgs("HTTP MCP 1") });
+      const createdRes = await client.callTool({
+        name: "brief_user",
+        arguments: sampleArgs("HTTP MCP 1"),
+      });
       const created = JSON.parse((createdRes.content as Array<{ text: string }>)[0].text) as {
         briefingId: string;
         url: string;
@@ -115,7 +120,9 @@ describe("Streamable HTTP MCP (/mcp) integration", () => {
         name: "get_briefing_result",
         arguments: { briefingId: created.briefingId },
       });
-      const pending = JSON.parse((pendingRes.content as Array<{ text: string }>)[0].text) as { status: string };
+      const pending = JSON.parse((pendingRes.content as Array<{ text: string }>)[0].text) as {
+        status: string;
+      };
       assert.equal(pending.status, "pending");
 
       // 3. await_briefing wakes when browser submits
@@ -126,7 +133,9 @@ describe("Streamable HTTP MCP (/mcp) integration", () => {
 
       setTimeout(() => {
         hub.store.complete(created.briefingId, {
-          questions: [{ question: "Which track?", section: "Decision", selected: ["Fast track"], answer: "" }],
+          questions: [
+            { question: "Which track?", section: "Decision", selected: ["Fast track"], answer: "" },
+          ],
           annotations: [],
           notes: ["Approved over HTTP MCP"],
         });
@@ -141,13 +150,20 @@ describe("Streamable HTTP MCP (/mcp) integration", () => {
       assert.equal(awaited.feedback.notes[0], "Approved over HTTP MCP");
 
       // 4. cancel_briefing cancels an active briefing
-      const created2Res = await client.callTool({ name: "brief_user", arguments: sampleArgs("HTTP MCP 2") });
-      const created2 = JSON.parse((created2Res.content as Array<{ text: string }>)[0].text) as { briefingId: string };
+      const created2Res = await client.callTool({
+        name: "brief_user",
+        arguments: sampleArgs("HTTP MCP 2"),
+      });
+      const created2 = JSON.parse((created2Res.content as Array<{ text: string }>)[0].text) as {
+        briefingId: string;
+      };
       const cancelRes = await client.callTool({
         name: "cancel_briefing",
         arguments: { briefingId: created2.briefingId },
       });
-      const cancelled = JSON.parse((cancelRes.content as Array<{ text: string }>)[0].text) as { status: string };
+      const cancelled = JSON.parse((cancelRes.content as Array<{ text: string }>)[0].text) as {
+        status: string;
+      };
       assert.equal(cancelled.status, "cancelled");
 
       // 5. Protocol compliance: missing session ID returns 400; unknown/stale session ID returns 404
@@ -207,24 +223,55 @@ describe("Streamable HTTP MCP (/mcp) integration", () => {
 
       // Decline elicitation -> cancels the briefing cleanly
       const c1 = JSON.parse(
-        ((await codexClient.callTool({ name: "brief_user", arguments: sampleArgs("Elicit Decline") })).content as Array<{ text: string }>)[0].text,
+        (
+          (
+            await codexClient.callTool({
+              name: "brief_user",
+              arguments: sampleArgs("Elicit Decline"),
+            })
+          ).content as Array<{ text: string }>
+        )[0].text,
       ) as { briefingId: string };
       elicitAction = "decline";
       const r1 = JSON.parse(
-        ((await codexClient.callTool({ name: "await_briefing", arguments: { briefingId: c1.briefingId } })).content as Array<{ text: string }>)[0].text,
+        (
+          (
+            await codexClient.callTool({
+              name: "await_briefing",
+              arguments: { briefingId: c1.briefingId },
+            })
+          ).content as Array<{ text: string }>
+        )[0].text,
       ) as { status: string };
       assert.equal(r1.status, "cancelled");
       assert.ok(elicitCount >= 1);
 
       // Browser-first completion while elicitation is pending -> returns completed feedback immediately
       const c2 = JSON.parse(
-        ((await codexClient.callTool({ name: "brief_user", arguments: sampleArgs("Elicit Browser First") })).content as Array<{ text: string }>)[0].text,
+        (
+          (
+            await codexClient.callTool({
+              name: "brief_user",
+              arguments: sampleArgs("Elicit Browser First"),
+            })
+          ).content as Array<{ text: string }>
+        )[0].text,
       ) as { briefingId: string };
       elicitAction = "accept";
-      const waitP = codexClient.callTool({ name: "await_briefing", arguments: { briefingId: c2.briefingId } });
+      const waitP = codexClient.callTool({
+        name: "await_briefing",
+        arguments: { briefingId: c2.briefingId },
+      });
       setTimeout(() => {
         hub.store.complete(c2.briefingId, {
-          questions: [{ question: "Which track?", section: "Decision", selected: ["Fast track"], answer: "Browser won" }],
+          questions: [
+            {
+              question: "Which track?",
+              section: "Decision",
+              selected: ["Fast track"],
+              answer: "Browser won",
+            },
+          ],
           annotations: [],
           notes: ["Submitted in browser"],
         });
@@ -274,7 +321,10 @@ describe("Stdio MCP (bin/briefing-mcp) integration", () => {
 
     try {
       await client.connect(transport);
-      const createdRes = await client.callTool({ name: "brief_user", arguments: sampleArgs("Stdio MCP") });
+      const createdRes = await client.callTool({
+        name: "brief_user",
+        arguments: sampleArgs("Stdio MCP"),
+      });
       const created = JSON.parse((createdRes.content as Array<{ text: string }>)[0].text) as {
         briefingId: string;
         status: string;
@@ -287,7 +337,14 @@ describe("Stdio MCP (bin/briefing-mcp) integration", () => {
 
       // Submit directly and read back via get_briefing_result
       hub.store.complete(created.briefingId, {
-        questions: [{ question: "Which track?", section: "Decision", selected: ["Phased rollout"], answer: "" }],
+        questions: [
+          {
+            question: "Which track?",
+            section: "Decision",
+            selected: ["Phased rollout"],
+            answer: "",
+          },
+        ],
         annotations: [],
         notes: ["Stdio OK"],
       });
@@ -324,7 +381,12 @@ describe("Stdio MCP (bin/briefing-mcp) integration", () => {
     const stateDir = mkdtempSync(join(tmpdir(), "briefing-stalled-"));
     try {
       const client = new HubClient(
-        loadConfig({ stateDir, hubUrl: `http://127.0.0.1:${addr.port}`, openBrowser: false, env: {} }),
+        loadConfig({
+          stateDir,
+          hubUrl: `http://127.0.0.1:${addr.port}`,
+          openBrowser: false,
+          env: {},
+        }),
       );
       const t0 = Date.now();
       const outcome = await client.wait("any-id-1234567890", 250);

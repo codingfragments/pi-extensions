@@ -32,13 +32,13 @@ type FileConfig = {
 
 export function defaultStateDir(): string {
   const xdg = process.env.XDG_DATA_HOME;
-  if (xdg && xdg.trim()) return join(xdg.trim(), "pi-briefing");
+  if (xdg?.trim()) return join(xdg.trim(), "pi-briefing");
   return join(homedir(), ".local", "share", "pi-briefing");
 }
 
 export function defaultConfigPath(): string {
   const xdg = process.env.XDG_CONFIG_HOME;
-  if (xdg && xdg.trim()) return join(xdg.trim(), "pi-briefing", "config.json");
+  if (xdg?.trim()) return join(xdg.trim(), "pi-briefing", "config.json");
   return join(homedir(), ".config", "pi-briefing", "config.json");
 }
 
@@ -120,7 +120,13 @@ export function loadConfig(overrides: ConfigOverrides = {}): BriefingConfig {
   if (file.bind !== undefined && typeof file.bind !== "string") {
     throw new Error(`Config "bind" in ${configPath} must be a string`);
   }
-  if (file.port !== undefined && (typeof file.port !== "number" || !Number.isInteger(file.port) || file.port < 0 || file.port > 65535)) {
+  if (
+    file.port !== undefined &&
+    (typeof file.port !== "number" ||
+      !Number.isInteger(file.port) ||
+      file.port < 0 ||
+      file.port > 65535)
+  ) {
     throw new Error(`Config "port" in ${configPath} must be an integer 0..65535`);
   }
   if (file.hubUrl !== undefined && typeof file.hubUrl !== "string") {
@@ -135,7 +141,12 @@ export function loadConfig(overrides: ConfigOverrides = {}): BriefingConfig {
   if (file.proactive !== undefined && typeof file.proactive !== "boolean") {
     throw new Error(`Config "proactive" in ${configPath} must be a boolean`);
   }
-  if (file.idleExitMs !== undefined && (typeof file.idleExitMs !== "number" || !Number.isInteger(file.idleExitMs) || file.idleExitMs < 0)) {
+  if (
+    file.idleExitMs !== undefined &&
+    (typeof file.idleExitMs !== "number" ||
+      !Number.isInteger(file.idleExitMs) ||
+      file.idleExitMs < 0)
+  ) {
     throw new Error(`Config "idleExitMs" in ${configPath} must be a non-negative integer`);
   }
   if (file.stateDir !== undefined && typeof file.stateDir !== "string") {
@@ -149,10 +160,7 @@ export function loadConfig(overrides: ConfigOverrides = {}): BriefingConfig {
     defaultStateDir();
 
   const bind = validateBind(
-    overrides.bind ??
-      env.BRIEFING_BIND ??
-      (file.bind as string | undefined) ??
-      DEFAULT_HUB_BIND,
+    overrides.bind ?? env.BRIEFING_BIND ?? (file.bind as string | undefined) ?? DEFAULT_HUB_BIND,
   );
 
   const port =

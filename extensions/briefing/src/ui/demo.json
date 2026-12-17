@@ -8,9 +8,7 @@
       "Inline comments anchor to passage offsets and survive refreshes.",
       "Unanswered questions return as unresolved — never treated as approval."
     ],
-    "openQuestions": [
-      "Which default rendering density feels best for daily reviews?"
-    ]
+    "openQuestions": ["Which default rendering density feels best for daily reviews?"]
   },
   "chunks": [
     {
@@ -23,9 +21,7 @@
         "External MCP harnesses (Claude Code, Codex, Cowork) talk to the exact same hub over stdio or Streamable HTTP."
       ],
       "details": "```mermaid\nsequenceDiagram\n  participant Pi\n  participant Hub as Local Hub Daemon\n  participant Browser\n  Pi->>Hub: POST /agent/briefings\n  Hub-->>Pi: { briefingId, url } (returns immediately)\n  Hub->>Browser: Open paced briefing SPA\n  Note over Pi: Pi stays idle & interactive\n  Browser->>Hub: POST /api/briefings/:id/complete\n  Hub-->>Pi: SSE event: completed\n  Pi->>Pi: sendMessage(triggerTurn: true)\n```",
-      "remember": [
-        "Try selecting any sentence on this page to attach an inline comment."
-      ],
+      "remember": ["Try selecting any sentence on this page to attach an inline comment."],
       "questions": [
         {
           "question": "How do you expect to use Pi while a briefing is open?",

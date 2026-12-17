@@ -1,6 +1,4 @@
-(function () {
-  "use strict";
-
+(() => {
   const briefingId = window.__BRIEFING_ID__;
   const state = {
     spec: null,
@@ -93,11 +91,11 @@
   }
 
   function makeId(prefix) {
-    return prefix + "-" + Math.random().toString(36).slice(2, 10) + "-" + Date.now().toString(36);
+    return `${prefix}-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
   }
 
   function localKey() {
-    return "briefing-draft:" + briefingId;
+    return `briefing-draft:${briefingId}`;
   }
 
   function setSyncText(text, isError) {
@@ -114,7 +112,7 @@
   }
 
   function questionKey(sectionIdx, qIdx) {
-    return sectionIdx === null ? "review:" + qIdx : "chunk:" + sectionIdx + ":" + qIdx;
+    return sectionIdx === null ? `review:${qIdx}` : `chunk:${sectionIdx}:${qIdx}`;
   }
 
   function getAnswer(key) {
@@ -123,7 +121,7 @@
 
   function isAnswered(key) {
     const ans = getAnswer(key);
-    return (ans.selected && ans.selected.length > 0) || Boolean(ans.answer && ans.answer.trim());
+    return (ans.selected && ans.selected.length > 0) || Boolean(ans.answer?.trim());
   }
 
   // Markdown + rich rendering
@@ -139,8 +137,8 @@
     if (!window.marked) return null;
     const renderer = new window.marked.Renderer();
     const defaultImage = renderer.image.bind(renderer);
-    renderer.image = function (token) {
-      const href = typeof token === "string" ? token : token && token.href ? token.href : "";
+    renderer.image = (token) => {
+      const href = typeof token === "string" ? token : token?.href ? token.href : "";
       const title = typeof token === "object" && token ? token.title || "" : "";
       const text = typeof token === "object" && token ? token.text || "" : "";
       const cleanHref = String(href).split(/[?#]/, 1)[0];
@@ -160,14 +158,23 @@
     return window.DOMPurify
       ? window.DOMPurify.sanitize(rawHtml, {
           ADD_TAGS: ["video", "source"],
-          ADD_ATTR: ["controls", "playsinline", "preload", "src", "aria-label", "title", "class", "target"],
+          ADD_ATTR: [
+            "controls",
+            "playsinline",
+            "preload",
+            "src",
+            "aria-label",
+            "title",
+            "class",
+            "target",
+          ],
         })
       : rawHtml;
   }
 
   async function enhanceRichBlocks(container) {
     // 1. Cross-section links (#section-N)
-    container.querySelectorAll('a[href^="#section-"]').forEach((link) => {
+    for (const link of container.querySelectorAll('a[href^="#section-"]')) {
       link.addEventListener("click", (ev) => {
         ev.preventDefault();
         const n = Number(link.getAttribute("href").replace("#section-", ""));
@@ -175,16 +182,16 @@
           goToStep(n - 1);
         }
       });
-    });
+    }
 
     // 2. External links open in new tab safely
-    container.querySelectorAll("a[href]").forEach((link) => {
+    for (const link of container.querySelectorAll("a[href]")) {
       const href = link.getAttribute("href") || "";
       if (/^https?:/i.test(href)) {
         link.setAttribute("target", "_blank");
         link.setAttribute("rel", "noopener noreferrer");
       }
-    });
+    }
 
     // 3. Mermaid, Vega-Lite, and Highlight.js code blocks
     const codeBlocks = Array.from(container.querySelectorAll("pre > code"));
@@ -203,7 +210,7 @@
         wrap.appendChild(target);
         pre.replaceWith(wrap);
         try {
-          const renderId = "mmd-" + i + "-" + Math.random().toString(36).slice(2, 8);
+          const renderId = `mmd-${i}-${Math.random().toString(36).slice(2, 8)}`;
           const rendered = await window.mermaid.render(renderId, source);
           target.innerHTML = rendered.svg;
           expandBtn.addEventListener("click", () => {
@@ -211,12 +218,15 @@
             diagramModal.classList.remove("hidden");
           });
         } catch (err) {
-          target.appendChild(el("p", "error-text", "Mermaid render error: " + String(err)));
+          target.appendChild(el("p", "error-text", `Mermaid render error: ${String(err)}`));
         }
         continue;
       }
 
-      if ((cls.includes("language-vega-lite") || cls.includes("language-vega")) && window.vegaEmbed) {
+      if (
+        (cls.includes("language-vega-lite") || cls.includes("language-vega")) &&
+        window.vegaEmbed
+      ) {
         const wrap = el("div", "chart-wrap");
         const host = el("div");
         wrap.appendChild(host);
@@ -231,7 +241,7 @@
             theme: isDark ? "dark" : undefined,
           });
         } catch (err) {
-          host.appendChild(el("p", "error-text", "Chart render error: " + String(err)));
+          host.appendChild(el("p", "error-text", `Chart render error: ${String(err)}`));
         }
         continue;
       }
@@ -249,7 +259,7 @@
   // Draft persistence (localStorage + debounced server PUT with timestamp merge)
   function mergeDraftSnapshots(base, incoming) {
     const answers = { ...(base.answers || {}) };
-    if (incoming && incoming.answers && typeof incoming.answers === "object") {
+    if (incoming?.answers && typeof incoming.answers === "object") {
       for (const [k, val] of Object.entries(incoming.answers)) {
         if (!val || typeof val !== "object") continue;
         const prev = answers[k];
@@ -266,7 +276,7 @@
 
     const annMap = new Map();
     for (const a of base.annotations || []) annMap.set(a.id, { ...a });
-    for (const a of (incoming && incoming.annotations) || []) {
+    for (const a of incoming?.annotations || []) {
       if (!a || typeof a.id !== "string") continue;
       const prev = annMap.get(a.id);
       if (!prev || (a.updatedAt || 0) >= (prev.updatedAt || 0)) {
@@ -276,7 +286,7 @@
 
     const noteMap = new Map();
     for (const n of base.notes || []) noteMap.set(n.id, { ...n });
-    for (const n of (incoming && incoming.notes) || []) {
+    for (const n of incoming?.notes || []) {
       if (!n || typeof n.id !== "string") continue;
       const prev = noteMap.get(n.id);
       if (!prev || (n.updatedAt || 0) >= (prev.updatedAt || 0)) {
@@ -285,7 +295,7 @@
     }
 
     return {
-      revision: Math.max(base.revision || 0, (incoming && incoming.revision) || 0),
+      revision: Math.max(base.revision || 0, incoming?.revision || 0),
       step:
         incoming && typeof incoming.step === "number"
           ? incoming.step
@@ -302,21 +312,21 @@
     if (!state.spec) return;
     renderSidebar();
     // Sync question cards in place on both chunk and review screens without clobbering focused textareas
-    card.querySelectorAll(".question-card").forEach((qCard) => {
+    for (const qCard of card.querySelectorAll(".question-card")) {
       const key = qCard.dataset.questionKey;
-      if (!key) return;
+      if (!key) continue;
       const ans = getAnswer(key);
-      qCard.querySelectorAll(".option-card").forEach((optBtn) => {
+      for (const optBtn of qCard.querySelectorAll(".option-card")) {
         const label = optBtn.dataset.optionLabel;
         if (label !== undefined) {
           optBtn.classList.toggle("selected", (ans.selected || []).includes(label));
         }
-      });
+      }
       const ta = qCard.querySelector("textarea.question-textarea");
       if (ta && document.activeElement !== ta && ta.value !== (ans.answer || "")) {
         ta.value = ans.answer || "";
       }
-    });
+    }
     // On Review screen, refresh ONLY the read-only summary container so focused inputs and scroll stay intact
     const reviewSummaryHost = document.getElementById("review-summary-blocks");
     if (reviewSummaryHost) {
@@ -326,56 +336,57 @@
 
   function populateReviewSummaryBlocks(host) {
     host.replaceChildren();
-    const payload = state.status === "completed" && state.feedback ? state.feedback : buildSubmissionPayload();
+    const payload =
+      state.status === "completed" && state.feedback ? state.feedback : buildSubmissionPayload();
 
     // Summary of questions
     const qBlock = el("div", "review-block");
-    qBlock.appendChild(el("h3", "", "Questions (" + payload.questions.length + ")"));
+    qBlock.appendChild(el("h3", "", `Questions (${payload.questions.length})`));
     if (payload.questions.length === 0) {
       qBlock.appendChild(el("p", "muted", "No questions in this briefing."));
     } else {
-      payload.questions.forEach((q) => {
+      for (const q of payload.questions) {
         const item = el("div", "review-item");
         const top = el("div", "dash-card-top");
-        top.appendChild(el("strong", "", (q.section ? "[" + q.section + "] " : "") + q.question));
-        top.appendChild(el("span", "pill pill-" + q.status, q.status));
+        top.appendChild(el("strong", "", (q.section ? `[${q.section}] ` : "") + q.question));
+        top.appendChild(el("span", `pill pill-${q.status}`, q.status));
         item.appendChild(top);
         if (q.selected.length > 0) {
-          item.appendChild(el("div", "", "Selected: " + q.selected.join(", ")));
+          item.appendChild(el("div", "", `Selected: ${q.selected.join(", ")}`));
         }
         if (q.answer) {
-          item.appendChild(el("div", "muted", "Answer: " + q.answer));
+          item.appendChild(el("div", "muted", `Answer: ${q.answer}`));
         }
         qBlock.appendChild(item);
-      });
+      }
     }
     host.appendChild(qBlock);
 
     // Inline comments summary
     const cBlock = el("div", "review-block");
-    cBlock.appendChild(el("h3", "", "Inline comments (" + payload.annotations.length + ")"));
+    cBlock.appendChild(el("h3", "", `Inline comments (${payload.annotations.length})`));
     if (payload.annotations.length === 0) {
       cBlock.appendChild(el("p", "muted", "No inline comments."));
     } else {
-      payload.annotations.forEach((a) => {
+      for (const a of payload.annotations) {
         const item = el("div", "review-item");
         item.appendChild(el("strong", "", a.location));
-        item.appendChild(el("div", "comment-quote-mini", "“" + a.quote + "”"));
+        item.appendChild(el("div", "comment-quote-mini", `“${a.quote}”`));
         item.appendChild(el("div", "", a.comment));
         cBlock.appendChild(item);
-      });
+      }
     }
     host.appendChild(cBlock);
 
     // Free-standing notes summary + quick add
     const nBlock = el("div", "review-block");
-    nBlock.appendChild(el("h3", "", "Notes (" + payload.notes.length + ")"));
+    nBlock.appendChild(el("h3", "", `Notes (${payload.notes.length})`));
     if (payload.notes.length === 0) {
       nBlock.appendChild(el("p", "muted", "No briefing-wide notes."));
     } else {
-      payload.notes.forEach((n) => {
+      for (const n of payload.notes) {
         nBlock.appendChild(el("div", "review-item", n));
-      });
+      }
     }
     if (state.status === "active") {
       const quickAddBtn = el("button", "ghost-btn small", "+ Add a note");
@@ -419,7 +430,7 @@
     const snapshot = JSON.parse(JSON.stringify(state.draft));
     state.saving = true;
     try {
-      const res = await fetch("/api/briefings/" + encodeURIComponent(briefingId) + "/draft", {
+      const res = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}/draft`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(snapshot),
@@ -430,10 +441,10 @@
           await reloadFromServer();
           return;
         }
-        throw new Error(body.error || "Save failed (" + res.status + ")");
+        throw new Error(body.error || `Save failed (${res.status})`);
       }
       const data = await res.json();
-      if (data && data.draft) {
+      if (data?.draft) {
         const beforeJson = JSON.stringify({
           answers: state.draft.answers,
           annotations: state.draft.annotations,
@@ -497,8 +508,13 @@
     let bestScore = -1;
     for (const pos of matches) {
       let score = 0;
-      if (ann.prefix && fullText.slice(Math.max(0, pos - ann.prefix.length), pos) === ann.prefix) score += 2;
-      if (ann.suffix && fullText.slice(pos + quote.length, pos + quote.length + ann.suffix.length) === ann.suffix) score += 2;
+      if (ann.prefix && fullText.slice(Math.max(0, pos - ann.prefix.length), pos) === ann.prefix)
+        score += 2;
+      if (
+        ann.suffix &&
+        fullText.slice(pos + quote.length, pos + quote.length + ann.suffix.length) === ann.suffix
+      )
+        score += 2;
       if (typeof ann.startOffset === "number") {
         score -= Math.abs(pos - ann.startOffset) / 10000;
       }
@@ -514,8 +530,8 @@
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
     const segments = [];
     let cursor = 0;
-    let node;
-    while ((node = walker.nextNode())) {
+    let node = walker.nextNode();
+    while (node) {
       const len = node.nodeValue.length;
       const segStart = Math.max(startOffset, cursor);
       const segEnd = Math.min(endOffset, cursor + len);
@@ -524,6 +540,7 @@
       }
       cursor += len;
       if (cursor >= endOffset) break;
+      node = walker.nextNode();
     }
     // Wrap from end to start so earlier nodes stay valid
     for (let i = segments.length - 1; i >= 0; i--) {
@@ -589,8 +606,8 @@
       window.scrollX + window.innerWidth - 360,
       Math.max(12, rect.left + window.scrollX),
     );
-    element.style.top = top + "px";
-    element.style.left = left + "px";
+    element.style.top = `${top}px`;
+    element.style.left = `${left}px`;
   }
 
   function captureCurrentSelection() {
@@ -608,16 +625,19 @@
       range.endContainer.nodeType === Node.ELEMENT_NODE
         ? range.endContainer
         : range.endContainer.parentElement;
-    const regionStart = startEl && startEl.closest(".annotatable");
-    const regionEnd = endEl && endEl.closest(".annotatable");
+    const regionStart = startEl?.closest(".annotatable");
+    const regionEnd = endEl?.closest(".annotatable");
     if (!regionStart || regionStart !== regionEnd) return null;
 
     const fullText = regionStart.textContent || "";
     const rawSelected = sel.toString();
     const leadingWs = rawSelected.length - rawSelected.trimStart().length;
-    const rawStart = getTextOffset(regionStart, range.startContainer, range.startOffset) + leadingWs;
+    const rawStart =
+      getTextOffset(regionStart, range.startContainer, range.startOffset) + leadingWs;
     const exactMatch = fullText.slice(rawStart, rawStart + quote.length) === quote;
-    const resolvedStart = exactMatch ? rawStart : Math.max(0, fullText.indexOf(quote, Math.max(0, rawStart)));
+    const resolvedStart = exactMatch
+      ? rawStart
+      : Math.max(0, fullText.indexOf(quote, Math.max(0, rawStart)));
     const endOffset = resolvedStart + quote.length;
     const rect = range.getBoundingClientRect();
 
@@ -625,7 +645,10 @@
       quote,
       region: regionStart.dataset.region || "chunk",
       location: regionStart.dataset.location || "Briefing",
-      sectionIndex: regionStart.dataset.sectionIndex !== undefined ? Number(regionStart.dataset.sectionIndex) : undefined,
+      sectionIndex:
+        regionStart.dataset.sectionIndex !== undefined
+          ? Number(regionStart.dataset.sectionIndex)
+          : undefined,
       startOffset: resolvedStart,
       endOffset,
       prefix: fullText.slice(Math.max(0, resolvedStart - 32), resolvedStart),
@@ -637,7 +660,11 @@
   function openCommentComposer(selInfo, existingAnn) {
     closePopover();
     selectionBtn.classList.add("hidden");
-    const quoteEl = el("p", "popover-quote", "“" + (existingAnn ? existingAnn.quote : selInfo.quote) + "”");
+    const quoteEl = el(
+      "p",
+      "popover-quote",
+      `“${existingAnn ? existingAnn.quote : selInfo.quote}”`,
+    );
     const textarea = el("textarea", "popover-textarea");
     textarea.rows = 3;
     textarea.placeholder = "Write your inline comment (Cmd/Ctrl+Enter to save)...";
@@ -706,7 +733,7 @@
 
   function openAnnotationViewer(ann, anchorEl) {
     closePopover();
-    const quoteEl = el("p", "popover-quote", "“" + ann.quote + "”");
+    const quoteEl = el("p", "popover-quote", `“${ann.quote}”`);
     const commentEl = el("p", "", ann.comment);
     commentEl.style.margin = "0 0 8px";
     commentEl.style.fontSize = "0.9rem";
@@ -763,9 +790,15 @@
       state.pendingSelection = info;
       selectionBtn.classList.remove("hidden");
       const top = Math.max(64, info.rect.top + window.scrollY - 38);
-      const left = Math.max(12, Math.min(window.innerWidth - 110, info.rect.left + window.scrollX + info.rect.width / 2 - 42));
-      selectionBtn.style.top = top + "px";
-      selectionBtn.style.left = left + "px";
+      const left = Math.max(
+        12,
+        Math.min(
+          window.innerWidth - 110,
+          info.rect.left + window.scrollX + info.rect.width / 2 - 42,
+        ),
+      );
+      selectionBtn.style.top = `${top}px`;
+      selectionBtn.style.left = `${left}px`;
     }, 10);
   });
 
@@ -812,7 +845,7 @@
 
     if (Array.isArray(q.options) && q.options.length > 0) {
       const list = el("div", "options-list");
-      q.options.forEach((opt) => {
+      for (const opt of q.options) {
         const optBtn = el("button", "option-card");
         optBtn.type = "button";
         optBtn.dataset.optionLabel = opt.label;
@@ -832,7 +865,9 @@
         }
         if (Array.isArray(opt.tradeoffs) && opt.tradeoffs.length > 0) {
           const ul = el("ul", "option-tradeoffs");
-          opt.tradeoffs.forEach((t) => ul.appendChild(el("li", "", t)));
+          for (const t of opt.tradeoffs) {
+            ul.appendChild(el("li", "", t));
+          }
           optBtn.appendChild(ul);
         }
 
@@ -855,20 +890,23 @@
           scheduleDraftSave();
           renderSidebar();
           // Update selected visual state in place without losing scroll
-          Array.from(list.children).forEach((child, idx) => {
-            child.classList.toggle("selected", nextSel.includes(q.options[idx].label));
-          });
+          const children = Array.from(list.children);
+          for (let idx = 0; idx < children.length; idx++) {
+            children[idx].classList.toggle("selected", nextSel.includes(q.options[idx].label));
+          }
         });
 
         list.appendChild(optBtn);
-      });
+      }
       qCard.appendChild(list);
     }
 
     const label = el(
       "label",
       "question-own-label",
-      Array.isArray(q.options) && q.options.length > 0 ? "Your own answer or additional context (optional)" : "Your answer (optional)",
+      Array.isArray(q.options) && q.options.length > 0
+        ? "Your own answer or additional context (optional)"
+        : "Your answer (optional)",
     );
     const textarea = el("textarea", "question-textarea");
     textarea.rows = 2;
@@ -914,29 +952,31 @@
     panelOutline.replaceChildren();
 
     state.spec.chunks.forEach((chunk, idx) => {
-      const item = el("button", "outline-item" + (state.step === idx ? " active" : ""));
+      const item = el("button", `outline-item${state.step === idx ? " active" : ""}`);
       item.type = "button";
       const left = el("span");
-      left.appendChild(el("span", "outline-num", String(idx + 1) + "."));
+      left.appendChild(el("span", "outline-num", `${String(idx + 1)}.`));
       left.appendChild(document.createTextNode(chunk.title));
       item.appendChild(left);
 
       const qs = chunk.questions || [];
       const openCount = qs.filter((_q, qIdx) => !isAnswered(questionKey(idx, qIdx))).length;
       if (openCount > 0) {
-        item.appendChild(el("span", "badge", openCount + " open"));
+        item.appendChild(el("span", "badge", `${openCount} open`));
       }
       item.addEventListener("click", () => goToStep(idx));
       panelOutline.appendChild(item);
     });
 
     const reviewIdx = state.spec.chunks.length;
-    const reviewItem = el("button", "outline-item" + (state.step === reviewIdx ? " active" : ""));
+    const reviewItem = el("button", `outline-item${state.step === reviewIdx ? " active" : ""}`);
     reviewItem.type = "button";
     reviewItem.appendChild(el("span", "", "Review & Submit"));
-    const topOpen = (state.spec.questions || []).filter((_q, qIdx) => !isAnswered(questionKey(null, qIdx))).length;
+    const topOpen = (state.spec.questions || []).filter(
+      (_q, qIdx) => !isAnswered(questionKey(null, qIdx)),
+    ).length;
     if (topOpen > 0) {
-      reviewItem.appendChild(el("span", "badge", topOpen + " open"));
+      reviewItem.appendChild(el("span", "badge", `${topOpen} open`));
     }
     reviewItem.addEventListener("click", () => goToStep(reviewIdx));
     panelOutline.appendChild(reviewItem);
@@ -954,7 +994,7 @@
     if (notes.length === 0) {
       notesList.appendChild(el("p", "muted", "No notes yet."));
     } else {
-      notes.forEach((note) => {
+      for (const note of notes) {
         const box = el("div", "note-item");
         box.appendChild(el("div", "", note.text));
         if (state.status === "active") {
@@ -975,17 +1015,17 @@
           box.appendChild(acts);
         }
         notesList.appendChild(box);
-      });
+      }
     }
 
     commentsSummaryWrap.classList.toggle("hidden", anns.length === 0);
     commentsList.replaceChildren();
-    anns.forEach((ann) => {
+    for (const ann of anns) {
       const box = el("div", "comment-ref-item");
       const loc = el("strong", "", ann.location);
       loc.style.fontSize = "0.78rem";
       box.appendChild(loc);
-      box.appendChild(el("div", "comment-quote-mini", "“" + ann.quote.slice(0, 120) + "”"));
+      box.appendChild(el("div", "comment-quote-mini", `“${ann.quote.slice(0, 120)}”`));
       box.appendChild(el("div", "", ann.comment));
       if (typeof ann.sectionIndex === "number") {
         const jump = el("button", "ghost-btn small", "Jump to section");
@@ -995,7 +1035,7 @@
         box.appendChild(jump);
       }
       commentsList.appendChild(box);
-    });
+    }
   }
 
   function addNoteFromInput() {
@@ -1028,7 +1068,7 @@
     contextBody.appendChild(goalP);
 
     const tray = state.spec.tray;
-    if (tray && tray.runningSummary) {
+    if (tray?.runningSummary) {
       contextBody.appendChild(el("h3", "", "Running summary"));
       const p = el("div");
       p.innerHTML = renderMarkdownHtml(tray.runningSummary);
@@ -1037,21 +1077,21 @@
     if (tray && Array.isArray(tray.keyContext) && tray.keyContext.length > 0) {
       contextBody.appendChild(el("h3", "", "Key context"));
       const ul = el("ul");
-      tray.keyContext.forEach((item) => {
+      for (const item of tray.keyContext) {
         const li = el("li");
         li.innerHTML = renderMarkdownHtml(item);
         ul.appendChild(li);
-      });
+      }
       contextBody.appendChild(ul);
     }
     if (tray && Array.isArray(tray.openQuestions) && tray.openQuestions.length > 0) {
       contextBody.appendChild(el("h3", "", "Open questions"));
       const ul = el("ul");
-      tray.openQuestions.forEach((item) => {
+      for (const item of tray.openQuestions) {
         const li = el("li");
         li.innerHTML = renderMarkdownHtml(item);
         ul.appendChild(li);
-      });
+      }
       contextBody.appendChild(ul);
     }
     applyHighlightsToRegion(contextBody, "context", undefined);
@@ -1138,14 +1178,14 @@
     errorTarget.textContent = "";
     try {
       const payload = buildSubmissionPayload();
-      const res = await fetch("/api/briefings/" + encodeURIComponent(briefingId) + "/complete", {
+      const res = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}/complete`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || "Submit failed (" + res.status + ")");
+        throw new Error(data.error || `Submit failed (${res.status})`);
       }
       state.status = "completed";
       state.feedback = data.feedback || payload;
@@ -1172,14 +1212,14 @@
     cancelBtn.textContent = "Cancelling...";
     errorTarget.textContent = "";
     try {
-      const res = await fetch("/api/briefings/" + encodeURIComponent(briefingId) + "/cancel", {
+      const res = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}/cancel`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || "Cancel failed (" + res.status + ")");
+        throw new Error(data.error || `Cancel failed (${res.status})`);
       }
       if (data.status && data.status !== "cancelled") {
         await reloadFromServer();
@@ -1225,10 +1265,8 @@
     const isReview = step >= totalChunks;
 
     const pct = Math.round(((Math.min(step, totalChunks) + 1) / (totalChunks + 1)) * 100);
-    progressFill.style.width = pct + "%";
-    progressLabel.textContent = isReview
-      ? "Review & Submit"
-      : "Step " + (step + 1) + " of " + totalChunks;
+    progressFill.style.width = `${pct}%`;
+    progressLabel.textContent = isReview ? "Review & Submit" : `Step ${step + 1} of ${totalChunks}`;
 
     card.replaceChildren();
     pager.classList.remove("hidden");
@@ -1241,7 +1279,7 @@
       const annotatable = el("div", "annotatable");
       annotatable.dataset.region = "chunk";
       annotatable.dataset.sectionIndex = String(step);
-      annotatable.dataset.location = "Section " + (step + 1) + ": " + chunk.title;
+      annotatable.dataset.location = `Section ${step + 1}: ${chunk.title}`;
 
       if (chunk.purpose) {
         annotatable.appendChild(el("p", "chunk-purpose", chunk.purpose));
@@ -1254,11 +1292,11 @@
 
       if (Array.isArray(chunk.keyPoints) && chunk.keyPoints.length > 0) {
         const ul = el("ul", "key-points");
-        chunk.keyPoints.forEach((kp) => {
+        for (const kp of chunk.keyPoints) {
           const li = el("li");
           li.innerHTML = renderMarkdownHtml(kp);
           ul.appendChild(li);
-        });
+        }
         annotatable.appendChild(ul);
       }
 
@@ -1272,11 +1310,11 @@
         const box = el("div", "remember-box");
         box.appendChild(el("h3", "remember-title", "Remember"));
         const ul = el("ul");
-        chunk.remember.forEach((r) => {
+        for (const r of chunk.remember) {
           const li = el("li");
           li.innerHTML = renderMarkdownHtml(r);
           ul.appendChild(li);
-        });
+        }
         box.appendChild(ul);
         annotatable.appendChild(box);
       }
@@ -1299,9 +1337,7 @@
     } else {
       // Review screen
       card.appendChild(el("p", "chunk-purpose", "Final review"));
-      card.appendChild(
-        el("h2", "chunk-title", state.spec.completionPrompt || "Review & Submit"),
-      );
+      card.appendChild(el("h2", "chunk-title", state.spec.completionPrompt || "Review & Submit"));
 
       // Whole-briefing questions
       if (Array.isArray(state.spec.questions) && state.spec.questions.length > 0) {
@@ -1390,8 +1426,8 @@
 
   // Keyboard shortcuts
   document.addEventListener("keydown", (ev) => {
-    const tag = (ev.target && ev.target.tagName) || "";
-    const inField = tag === "INPUT" || tag === "TEXTAREA" || (ev.target && ev.target.isContentEditable);
+    const tag = ev.target?.tagName || "";
+    const inField = tag === "INPUT" || tag === "TEXTAREA" || ev.target?.isContentEditable;
 
     if (ev.key === "Escape") {
       if (!commentPopover.classList.contains("hidden")) {
@@ -1434,7 +1470,7 @@
   // Initial load
   async function reloadFromServer() {
     try {
-      const res = await fetch("/api/briefings/" + encodeURIComponent(briefingId));
+      const res = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to load briefing");
 
@@ -1448,12 +1484,14 @@
       if (state.status === "active") {
         try {
           const rawCached = JSON.parse(localStorage.getItem(localKey()) || "null");
-          const cachedDraft = rawCached && rawCached.draft ? rawCached.draft : rawCached;
-          const isDirty = Boolean(rawCached && rawCached.dirty);
+          const cachedDraft = rawCached?.draft ? rawCached.draft : rawCached;
+          const isDirty = Boolean(rawCached?.dirty);
           if (
             cachedDraft &&
             typeof cachedDraft === "object" &&
-            (isDirty || (typeof cachedDraft.revision === "number" && cachedDraft.revision > state.draft.revision))
+            (isDirty ||
+              (typeof cachedDraft.revision === "number" &&
+                cachedDraft.revision > state.draft.revision))
           ) {
             state.draft = mergeDraftSnapshots(state.draft, cachedDraft);
             restoredDirty = true;
@@ -1463,7 +1501,7 @@
       }
 
       state.step = Math.max(0, Math.min(state.spec.chunks.length, state.draft.step || 0));
-      document.title = state.spec.title + " — Briefing";
+      document.title = `${state.spec.title} — Briefing`;
       topbarTitle.textContent = state.spec.title;
       if (!restoredDirty) {
         setSyncText(state.status === "active" ? "Saved" : state.status);
@@ -1478,7 +1516,7 @@
       renderSidebar();
       await renderCurrentScreen();
     } catch (err) {
-      card.replaceChildren(el("p", "error-text", "Could not load briefing: " + String(err)));
+      card.replaceChildren(el("p", "error-text", `Could not load briefing: ${String(err)}`));
     }
   }
 

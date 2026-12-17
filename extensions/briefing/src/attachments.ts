@@ -46,10 +46,7 @@ function isLocalMediaRef(rawUrl: string): boolean {
  * CommonMark-compatible fenced code block splitter: handles 0-3 leading spaces,
  * backtick or tilde fences of length >= 3, and closing fences of >= opening length.
  */
-function rewriteNonCodeMarkdown(
-  text: string,
-  rewriteSegment: (segment: string) => string,
-): string {
+function rewriteNonCodeMarkdown(text: string, rewriteSegment: (segment: string) => string): string {
   const lines = text.split("\n");
   const out: string[] = [];
   let plainBuf: string[] = [];
@@ -102,44 +99,45 @@ function rewriteMarkdownRefs(
   totalBytesRef: { total: number },
 ): string {
   return rewriteNonCodeMarkdown(text, (segment) =>
-    segment.replace(MD_IMAGE_RE, (full, alt: string, rawTarget: string, title: string | undefined) => {
-      const unwrapped = rawTarget.replace(/^<|>$/g, "");
-      if (!isLocalMediaRef(unwrapped)) return full;
+    segment.replace(
+      MD_IMAGE_RE,
+      (full, alt: string, rawTarget: string, title: string | undefined) => {
+        const unwrapped = rawTarget.replace(/^<|>$/g, "");
+        if (!isLocalMediaRef(unwrapped)) return full;
 
-      const cleanPath = stripQueryAndHash(unwrapped);
-      const absPath = isAbsolute(cleanPath) ? cleanPath : resolve(cwd, cleanPath);
-      if (!existsSync(absPath)) return full;
+        const cleanPath = stripQueryAndHash(unwrapped);
+        const absPath = isAbsolute(cleanPath) ? cleanPath : resolve(cwd, cleanPath);
+        if (!existsSync(absPath)) return full;
 
-      const stat = statSync(absPath);
-      if (!stat.isFile()) return full;
-      if (stat.size > MAX_ATTACHMENT_BYTES) {
-        throw new Error(
-          `Attachment ${cleanPath} is ${stat.size} bytes; maximum per file is ${MAX_ATTACHMENT_BYTES} bytes`,
-        );
-      }
-
-      let staged = seenByPath.get(absPath);
-      if (!staged) {
-        totalBytesRef.total += stat.size;
-        if (totalBytesRef.total > MAX_TOTAL_ATTACHMENTS_BYTES) {
+        const stat = statSync(absPath);
+        if (!stat.isFile()) return full;
+        if (stat.size > MAX_ATTACHMENT_BYTES) {
           throw new Error(
-            `Total attachments exceed ${MAX_TOTAL_ATTACHMENTS_BYTES} bytes`,
+            `Attachment ${cleanPath} is ${stat.size} bytes; maximum per file is ${MAX_ATTACHMENT_BYTES} bytes`,
           );
         }
-        const data = readFileSync(absPath);
-        const ext = extname(absPath).toLowerCase();
-        const hash = createHash("sha256").update(data).digest("hex").slice(0, 16);
-        staged = {
-          name: `${hash}${ext}`,
-          mime: MIME_BY_EXT[ext],
-          data,
-        };
-        seenByPath.set(absPath, staged);
-      }
 
-      const rewrittenUrl = `${briefingPathPrefix}/${staged.name}`;
-      return title ? `![${alt}](${rewrittenUrl} "${title}")` : `![${alt}](${rewrittenUrl})`;
-    }),
+        let staged = seenByPath.get(absPath);
+        if (!staged) {
+          totalBytesRef.total += stat.size;
+          if (totalBytesRef.total > MAX_TOTAL_ATTACHMENTS_BYTES) {
+            throw new Error(`Total attachments exceed ${MAX_TOTAL_ATTACHMENTS_BYTES} bytes`);
+          }
+          const data = readFileSync(absPath);
+          const ext = extname(absPath).toLowerCase();
+          const hash = createHash("sha256").update(data).digest("hex").slice(0, 16);
+          staged = {
+            name: `${hash}${ext}`,
+            mime: MIME_BY_EXT[ext],
+            data,
+          };
+          seenByPath.set(absPath, staged);
+        }
+
+        const rewrittenUrl = `${briefingPathPrefix}/${staged.name}`;
+        return title ? `![${alt}](${rewrittenUrl} "${title}")` : `![${alt}](${rewrittenUrl})`;
+      },
+    ),
   );
 }
 

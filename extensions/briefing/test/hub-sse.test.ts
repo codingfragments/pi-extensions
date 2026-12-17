@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { request as httpRequest } from "node:http";
-import { BriefingHub } from "../src/hub.ts";
-import { HubClient } from "../src/hub-client.ts";
 import { loadConfig } from "../src/config.ts";
+import { HubClient } from "../src/hub-client.ts";
+import { BriefingHub } from "../src/hub.ts";
 import type { BriefingSpec } from "../src/schema.ts";
 
 function minimalSpec(title = "Hub Test"): BriefingSpec {
@@ -28,13 +28,22 @@ function minimalSpec(title = "Hub Test"): BriefingSpec {
   };
 }
 
-function rawHttpGet(port: number, path: string, headers: Record<string, string>): Promise<{ status: number; body: string }> {
+function rawHttpGet(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
-    const req = httpRequest({ hostname: "127.0.0.1", port, path, method: "GET", headers }, (res) => {
-      let body = "";
-      res.on("data", (d) => (body += d));
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
-    });
+    const req = httpRequest(
+      { hostname: "127.0.0.1", port, path, method: "GET", headers },
+      (res) => {
+        let body = "";
+        res.on("data", (d) => {
+          body += d;
+        });
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      },
+    );
     req.on("error", reject);
     req.end();
   });
@@ -109,7 +118,9 @@ describe("BriefingHub HTTP, security, lockfile, and SSE isolation", () => {
       assert.doesNotMatch(csp, /unsafe-eval/);
 
       // Staged media attachment serves cleanly
-      const mediaRes = await fetch(`${origin}/briefing/${createdA.briefingId}/media/0123456789abcdef.png`);
+      const mediaRes = await fetch(
+        `${origin}/briefing/${createdA.briefingId}/media/0123456789abcdef.png`,
+      );
       assert.equal(mediaRes.status, 200);
       assert.equal(mediaRes.headers.get("content-type"), "image/png");
 
@@ -127,8 +138,12 @@ describe("BriefingHub HTTP, security, lockfile, and SSE isolation", () => {
       );
       const eventsA: string[] = [];
       const eventsB: string[] = [];
-      const stopA = client.subscribeEvents("sess-A", (ev) => eventsA.push(`${ev.type}:${ev.briefingId}`));
-      const stopB = client.subscribeEvents("sess-B", (ev) => eventsB.push(`${ev.type}:${ev.briefingId}`));
+      const stopA = client.subscribeEvents("sess-A", (ev) =>
+        eventsA.push(`${ev.type}:${ev.briefingId}`),
+      );
+      const stopB = client.subscribeEvents("sess-B", (ev) =>
+        eventsB.push(`${ev.type}:${ev.briefingId}`),
+      );
 
       await new Promise((r) => setTimeout(r, 120));
 
@@ -138,7 +153,9 @@ describe("BriefingHub HTTP, security, lockfile, and SSE isolation", () => {
           method: "POST",
           headers: { "Content-Type": "application/json", Origin: origin },
           body: JSON.stringify({
-            questions: [{ question: "Proceed?", section: "Overview", selected: ["Yes"], answer: "Go" }],
+            questions: [
+              { question: "Proceed?", section: "Overview", selected: ["Yes"], answer: "Go" },
+            ],
             annotations: [],
             notes: ["Approved"],
           }),
@@ -150,7 +167,9 @@ describe("BriefingHub HTTP, security, lockfile, and SSE isolation", () => {
           method: "POST",
           headers: { "Content-Type": "application/json", Origin: origin },
           body: JSON.stringify({
-            questions: [{ question: "Proceed?", section: "Overview", selected: ["Yes"], answer: "Go" }],
+            questions: [
+              { question: "Proceed?", section: "Overview", selected: ["Yes"], answer: "Go" },
+            ],
             annotations: [],
             notes: [],
           }),

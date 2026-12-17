@@ -2,10 +2,10 @@ import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractLocalAttachments } from "./attachments.ts";
-import { loadConfig, type ConfigOverrides } from "./config.ts";
-import { BriefingHub } from "./hub.ts";
+import { type ConfigOverrides, loadConfig } from "./config.ts";
 import { HubClient } from "./hub-client.ts";
-import { runStdioMcpServer, type HoldMode, type McpBackend } from "./mcp-server.ts";
+import { BriefingHub } from "./hub.ts";
+import { type HoldMode, type McpBackend, runStdioMcpServer } from "./mcp-server.ts";
 import { BRIEFING_JSON_SCHEMA, validateBriefingSpec } from "./schema.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
@@ -74,10 +74,16 @@ function configOverridesFromFlags(flags: Record<string, string | boolean>): Conf
     ...(flagString(flags, "bind") ? { bind: flagString(flags, "bind") } : {}),
     ...(flagInt(flags, "port") !== undefined ? { port: flagInt(flags, "port") } : {}),
     ...(flagString(flags, "hub") ? { hubUrl: flagString(flags, "hub") } : {}),
-    ...(flagString(flags, "public-origin") ? { publicOrigin: flagString(flags, "public-origin") } : {}),
+    ...(flagString(flags, "public-origin")
+      ? { publicOrigin: flagString(flags, "public-origin") }
+      : {}),
     ...(flagBool(flags, "open") !== undefined ? { openBrowser: flagBool(flags, "open") } : {}),
-    ...(flagBool(flags, "proactive") !== undefined ? { proactive: flagBool(flags, "proactive") } : {}),
-    ...(flagInt(flags, "idle-exit-ms") !== undefined ? { idleExitMs: flagInt(flags, "idle-exit-ms") } : {}),
+    ...(flagBool(flags, "proactive") !== undefined
+      ? { proactive: flagBool(flags, "proactive") }
+      : {}),
+    ...(flagInt(flags, "idle-exit-ms") !== undefined
+      ? { idleExitMs: flagInt(flags, "idle-exit-ms") }
+      : {}),
   };
 }
 
@@ -156,11 +162,11 @@ export async function runCli(argv: string[]): Promise<void> {
 
   if (command === "serve") {
     const onDemand = Boolean(flags["on-demand"]);
-    const enableMcp = flags["no-mcp"] ? false : true;
+    const enableMcp = !flags["no-mcp"];
     const holdRaw = flagString(flags, "hold") ?? process.env.BRIEFING_HOLD ?? "auto";
-    const holdMode = (["auto", "progress", "elicitation", "none"].includes(holdRaw)
-      ? holdRaw
-      : "auto") as HoldMode;
+    const holdMode = (
+      ["auto", "progress", "elicitation", "none"].includes(holdRaw) ? holdRaw : "auto"
+    ) as HoldMode;
     const maxWaitSecs =
       flagInt(flags, "max-wait-secs") ??
       (process.env.BRIEFING_MAX_WAIT_SECS ? Number(process.env.BRIEFING_MAX_WAIT_SECS) : undefined);
@@ -194,9 +200,9 @@ export async function runCli(argv: string[]): Promise<void> {
   if (command === "mcp") {
     const client = new HubClient(config);
     const holdRaw = flagString(flags, "hold") ?? process.env.BRIEFING_HOLD ?? "auto";
-    const holdMode = (["auto", "progress", "elicitation", "none"].includes(holdRaw)
-      ? holdRaw
-      : "auto") as HoldMode;
+    const holdMode = (
+      ["auto", "progress", "elicitation", "none"].includes(holdRaw) ? holdRaw : "auto"
+    ) as HoldMode;
     const maxWaitSecs =
       flagInt(flags, "max-wait-secs") ??
       (process.env.BRIEFING_MAX_WAIT_SECS ? Number(process.env.BRIEFING_MAX_WAIT_SECS) : undefined);
@@ -249,8 +255,7 @@ export async function runCli(argv: string[]): Promise<void> {
 
   if (command === "present") {
     const fileArg = positionals[0];
-    const fromFile = Boolean(fileArg && fileArg !== "-");
-    const resolvedFile = fromFile ? resolve(fileArg!) : undefined;
+    const resolvedFile = fileArg && fileArg !== "-" ? resolve(fileArg) : undefined;
     const rawText = resolvedFile ? readFileSync(resolvedFile, "utf8") : await readStdin();
     const spec = validateBriefingSpec(JSON.parse(rawText));
     const mediaBaseDir = resolvedFile ? dirname(resolvedFile) : process.cwd();
@@ -270,7 +275,9 @@ export async function runCli(argv: string[]): Promise<void> {
     const waitSecs = flagInt(flags, "wait-seconds") ?? 86_400;
     const info = await client.getOutcome(id);
     if (info.url && asJson) {
-      process.stderr.write(JSON.stringify({ event: "ready", briefingId: id, url: info.url }) + "\n");
+      process.stderr.write(
+        `${JSON.stringify({ event: "ready", briefingId: id, url: info.url })}\n`,
+      );
     }
     const outcome = await client.wait(id, waitSecs * 1000);
     if (asJson) {
@@ -312,8 +319,7 @@ export async function runCli(argv: string[]): Promise<void> {
 }
 
 const isDirectRun =
-  process.argv[1] !== undefined &&
-  fileURLToPath(import.meta.url) === process.argv[1];
+  process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];
 
 if (isDirectRun) {
   runCli(process.argv.slice(2)).catch((err) => {

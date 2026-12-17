@@ -5,14 +5,14 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { Text } from "@earendil-works/pi-tui";
 import { extractLocalAttachments } from "./src/attachments.ts";
 import { buildSetupGuide } from "./src/cli.ts";
-import { loadConfig, type BriefingConfig } from "./src/config.ts";
+import { type BriefingConfig, loadConfig } from "./src/config.ts";
 import { HubClient, HubNotFoundError, openInSystemBrowser } from "./src/hub-client.ts";
 import {
   BRIEFING_JSON_SCHEMA,
+  type BriefingFeedback,
   buildPiGuidelines,
   summarizeFeedback,
   validateBriefingSpec,
-  type BriefingFeedback,
 } from "./src/schema.ts";
 import type { BriefingEvent } from "./src/store.ts";
 
@@ -43,7 +43,8 @@ export function deliveredIdsFromEntries(entries: SessionEntry[]): Set<string> {
   const delivered = new Set<string>();
   for (const entry of entries) {
     if (entry.type === "custom_message") {
-      if (entry.customType !== FEEDBACK_MESSAGE_TYPE && entry.customType !== CANCELLED_MESSAGE_TYPE) continue;
+      if (entry.customType !== FEEDBACK_MESSAGE_TYPE && entry.customType !== CANCELLED_MESSAGE_TYPE)
+        continue;
       const bid = (entry.details as { briefingId?: unknown } | undefined)?.briefingId;
       if (typeof bid === "string") delivered.add(bid);
       continue;
@@ -65,7 +66,9 @@ export function pendingBriefingsFromEntries(
 
   for (const entry of entries) {
     if (entry.type !== "custom" || entry.customType !== PENDING_ENTRY) continue;
-    const data = entry.data as { id?: unknown; title?: unknown; url?: unknown; sessionId?: unknown } | undefined;
+    const data = entry.data as
+      | { id?: unknown; title?: unknown; url?: unknown; sessionId?: unknown }
+      | undefined;
     if (!data || typeof data.id !== "string") continue;
     // Strictly match sessionId so forked sessions never reattach to parent briefings.
     if (typeof data.sessionId === "string" && data.sessionId !== currentSessionId) continue;
@@ -188,7 +191,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       const latest = items[items.length - 1];
       ctx.ui.setStatus(
         STATUS_KEY,
-        items.length === 1 ? `Briefing: 1 open` : `Briefing: ${items.length} open`,
+        items.length === 1 ? "Briefing: 1 open" : `Briefing: ${items.length} open`,
       );
       const widgetLine =
         items.length === 1
@@ -377,7 +380,9 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
 
     // Custom message renderers for feedback and quiet cancel notices
     pi.registerMessageRenderer(FEEDBACK_MESSAGE_TYPE, (message, { expanded }, theme) => {
-      const details = message.details as { title?: string; feedback?: BriefingFeedback } | undefined;
+      const details = message.details as
+        | { title?: string; feedback?: BriefingFeedback }
+        | undefined;
       const title = details?.title ?? "Briefing";
       const feedback = details?.feedback;
       const header =
@@ -416,7 +421,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
         "Open a paced browser briefing with semantic chunks, optional Context panel, diagrams/charts, inline commenting, and structured questions. Returns immediately with the URL so Pi stays interactive; submitted feedback wakes Pi automatically in a follow-up turn.",
       promptSnippet: "Open a non-blocking paced browser briefing when requested by the user",
       promptGuidelines: buildPiGuidelines(config.proactive),
-      parameters: BRIEFING_JSON_SCHEMA as any,
+      parameters: BRIEFING_JSON_SCHEMA as never,
 
       async execute(_toolCallId, params, _signal, _onUpdate, toolCtx) {
         latestCtx = toolCtx;
@@ -470,14 +475,17 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
         const title = typeof input.title === "string" ? input.title : "briefing";
         const count = Array.isArray(input.chunks) ? input.chunks.length : 0;
         return new Text(
-          theme.fg("toolTitle", theme.bold("brief_user ")) + theme.fg("muted", `${title} (${count} chunks)`),
+          theme.fg("toolTitle", theme.bold("brief_user ")) +
+            theme.fg("muted", `${title} (${count} chunks)`),
           0,
           0,
         );
       },
 
       renderResult(result, _options, theme) {
-        const details = result.details as { title?: string; url?: string; briefingId?: string } | undefined;
+        const details = result.details as
+          | { title?: string; url?: string; briefingId?: string }
+          | undefined;
         if (!details?.url) {
           const fallback = result.content[0]?.type === "text" ? result.content[0].text : "";
           return new Text(fallback, 0, 0);
@@ -581,7 +589,10 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
           });
           ctx.ui.notify(`Demo briefing open: ${created.url}`, "info");
         } catch (err) {
-          ctx.ui.notify(`Failed to open demo: ${err instanceof Error ? err.message : String(err)}`, "error");
+          ctx.ui.notify(
+            `Failed to open demo: ${err instanceof Error ? err.message : String(err)}`,
+            "error",
+          );
         }
       },
     });
@@ -600,7 +611,10 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
           const lines = list.slice(0, 10).map((b) => `[${b.status}] ${b.title} — ${b.url}`);
           ctx.ui.notify(lines.join("\n"), "info");
         } catch (err) {
-          ctx.ui.notify(`Status error: ${err instanceof Error ? err.message : String(err)}`, "error");
+          ctx.ui.notify(
+            `Status error: ${err instanceof Error ? err.message : String(err)}`,
+            "error",
+          );
         }
       },
     });
@@ -610,9 +624,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       handler: async (args, ctx) => {
         latestCtx = ctx;
         const id = args.trim();
-        const target = id
-          ? openBriefings.get(id)
-          : Array.from(openBriefings.values()).at(-1);
+        const target = id ? openBriefings.get(id) : Array.from(openBriefings.values()).at(-1);
         if (!target) {
           ctx.ui.notify("No open briefing in this session", "warning");
           return;
@@ -627,9 +639,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       handler: async (args, ctx) => {
         latestCtx = ctx;
         const id = args.trim();
-        const target = id
-          ? openBriefings.get(id)
-          : Array.from(openBriefings.values()).at(-1);
+        const target = id ? openBriefings.get(id) : Array.from(openBriefings.values()).at(-1);
         if (!target) {
           ctx.ui.notify("No open briefing to cancel", "warning");
           return;
@@ -639,7 +649,10 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
           if (outcome.status === "completed") {
             // Submission beat cancel: deliver the real feedback instead of discarding it!
             deliverCompleted(target.id, target.title, outcome.feedback);
-            ctx.ui.notify(`Briefing "${target.title}" was already submitted — delivered feedback instead`, "info");
+            ctx.ui.notify(
+              `Briefing "${target.title}" was already submitted — delivered feedback instead`,
+              "info",
+            );
           } else {
             deliverCancelled(target.id, target.title);
             ctx.ui.notify(`Cancelled briefing: ${target.title}`, "info");
@@ -649,7 +662,10 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
             dropExpired(target.id);
             ctx.ui.notify(`Briefing "${target.title}" had already expired`, "info");
           } else {
-            ctx.ui.notify(`Cancel failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+            ctx.ui.notify(
+              `Cancel failed: ${err instanceof Error ? err.message : String(err)}`,
+              "error",
+            );
           }
         }
       },

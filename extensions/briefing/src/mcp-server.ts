@@ -1,15 +1,12 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-} from "@modelcontextprotocol/sdk/types.js";
-import { extractLocalAttachments, type AttachmentPayload } from "./attachments.ts";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { type AttachmentPayload, extractLocalAttachments } from "./attachments.ts";
 import {
   BRIEFING_JSON_SCHEMA,
+  type BriefingOutcome,
   buildMcpInstructions,
   validateBriefingSpec,
-  type BriefingOutcome,
 } from "./schema.ts";
 
 export type HoldMode = "auto" | "progress" | "elicitation" | "none";
@@ -88,9 +85,10 @@ export function resolveHoldStrategy(options: {
   requestedWaitSecs?: number;
 }): { hold: Exclude<HoldMode, "auto">; maxWaitSecs: number; profile: ClientProfile } {
   const profile = matchClientProfile(options.clientName);
-  const requested = options.configuredHold && options.configuredHold !== "auto"
-    ? options.configuredHold
-    : profile.hold;
+  const requested =
+    options.configuredHold && options.configuredHold !== "auto"
+      ? options.configuredHold
+      : profile.hold;
 
   let hold: Exclude<HoldMode, "auto"> = requested;
   if (hold === "elicitation" && !options.supportsElicitation) {
@@ -114,11 +112,7 @@ export type McpBackend = {
     spec: unknown,
     meta: { sessionId?: string; harness?: string; attachments?: AttachmentPayload[] },
   ): Promise<{ briefingId: string; url: string; status: "active" }>;
-  wait(
-    id: string,
-    timeoutMs: number,
-    signal?: AbortSignal,
-  ): Promise<BriefingOutcome>;
+  wait(id: string, timeoutMs: number, signal?: AbortSignal): Promise<BriefingOutcome>;
   getOutcome(id: string): Promise<BriefingOutcome>;
   cancel(id: string): Promise<BriefingOutcome>;
 };
@@ -204,7 +198,10 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
     maxWaitMs: number,
     sendProgress: boolean,
     progressToken: string | number | undefined,
-    sendNotification: (notification: { method: "notifications/progress"; params: { progressToken: string | number; progress: number; message?: string } }) => Promise<void>,
+    sendNotification: (notification: {
+      method: "notifications/progress";
+      params: { progressToken: string | number; progress: number; message?: string };
+    }) => Promise<void>,
     signal?: AbortSignal,
   ): Promise<BriefingOutcome> {
     let tick = 0;
@@ -236,7 +233,10 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
     fallbackCapMs: number,
     progressToken: string | number | undefined,
     relatedRequestId: string | number | undefined,
-    sendNotification: (notification: { method: "notifications/progress"; params: { progressToken: string | number; progress: number; message?: string } }) => Promise<void>,
+    sendNotification: (notification: {
+      method: "notifications/progress";
+      params: { progressToken: string | number; progress: number; message?: string };
+    }) => Promise<void>,
     signal?: AbortSignal,
   ): Promise<BriefingOutcome> {
     const remaining = Math.max(0, deadlineMs - Date.now());
@@ -309,13 +309,27 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
         if (current.status !== "pending") return current;
         const left = Math.max(0, Math.min(deadlineMs - Date.now(), fallbackCapMs));
         if (left <= 0) return current;
-        return await waitWithProgress(briefingId, left, true, progressToken, sendNotification, signal);
+        return await waitWithProgress(
+          briefingId,
+          left,
+          true,
+          progressToken,
+          sendNotification,
+          signal,
+        );
       }
 
       // Elicitation failed or timed out — fall back to remaining bounded progress wait.
       const left = Math.max(0, Math.min(deadlineMs - Date.now(), fallbackCapMs));
       if (left <= 0) return { briefingId, status: "pending", ...(url ? { url } : {}) };
-      return await waitWithProgress(briefingId, left, true, progressToken, sendNotification, signal);
+      return await waitWithProgress(
+        briefingId,
+        left,
+        true,
+        progressToken,
+        sendNotification,
+        signal,
+      );
     } finally {
       waitAbort.abort();
       elicitAbort.abort();
@@ -391,7 +405,9 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
             Boolean((clientCaps.elicitation as { form?: unknown }).form),
         );
         const requestedWaitSecs =
-          typeof args.waitSeconds === "number" && Number.isFinite(args.waitSeconds) && args.waitSeconds > 0
+          typeof args.waitSeconds === "number" &&
+          Number.isFinite(args.waitSeconds) &&
+          args.waitSeconds > 0
             ? Math.floor(args.waitSeconds)
             : undefined;
 

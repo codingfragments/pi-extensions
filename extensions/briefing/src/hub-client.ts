@@ -63,10 +63,16 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-export function isCompatibleHubVersion(runningVersion: string, clientVersion = HUB_PROTOCOL_VERSION): boolean {
+export function isCompatibleHubVersion(
+  runningVersion: string,
+  clientVersion = HUB_PROTOCOL_VERSION,
+): boolean {
   const parseMajor = (v: string) => Number((v.match(/^(\d+)\./) ?? ["", "0"])[1]);
   // Accept same major version as long as running hub is >= client version (never downgrade newer compatible hub).
-  return parseMajor(runningVersion) === parseMajor(clientVersion) && compareSemver(runningVersion, clientVersion) >= 0;
+  return (
+    parseMajor(runningVersion) === parseMajor(clientVersion) &&
+    compareSemver(runningVersion, clientVersion) >= 0
+  );
 }
 
 /**
@@ -78,7 +84,7 @@ export function resolveNodeExecutable(
   execPath = process.execPath,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  if (env.BRIEFING_NODE && env.BRIEFING_NODE.trim()) {
+  if (env.BRIEFING_NODE?.trim()) {
     return env.BRIEFING_NODE.trim();
   }
   const base = basename(execPath).toLowerCase();
@@ -133,7 +139,7 @@ async function probeHealth(origin: string, timeoutMs = 1500): Promise<HealthResp
     const res = await fetch(`${origin}/healthz`, { signal: controller.signal });
     if (!res.ok) return undefined;
     const data = (await res.json()) as HealthResponse;
-    return data && data.ok ? data : undefined;
+    return data?.ok ? data : undefined;
   } catch {
     return undefined;
   } finally {
@@ -279,7 +285,12 @@ export class HubClient {
 
   async create(
     spec: unknown,
-    meta: { sessionId?: string; harness?: string; attachments?: AttachmentPayload[]; openBrowser?: boolean } = {},
+    meta: {
+      sessionId?: string;
+      harness?: string;
+      attachments?: AttachmentPayload[];
+      openBrowser?: boolean;
+    } = {},
   ): Promise<{ briefingId: string; url: string; status: "active"; openedBrowser: boolean }> {
     const origin = await this.ensureHub();
     const res = await fetch(`${origin}/agent/briefings`, {
@@ -306,7 +317,9 @@ export class HubClient {
     };
   }
 
-  async list(filter: { sessionId?: string; status?: BriefingStatus } = {}): Promise<BriefingSummary[]> {
+  async list(
+    filter: { sessionId?: string; status?: BriefingStatus } = {},
+  ): Promise<BriefingSummary[]> {
     const origin = await this.ensureHub();
     const params = new URLSearchParams();
     if (filter.sessionId) params.set("sessionId", filter.sessionId);
@@ -323,7 +336,10 @@ export class HubClient {
   async getOutcome(id: string): Promise<BriefingOutcome & { summary?: BriefingSummary }> {
     const origin = await this.ensureHub();
     const res = await fetch(`${origin}/agent/briefings/${encodeURIComponent(id)}`);
-    const data = (await res.json()) as (BriefingOutcome & { summary?: BriefingSummary; error?: string });
+    const data = (await res.json()) as BriefingOutcome & {
+      summary?: BriefingSummary;
+      error?: string;
+    };
     if (res.status === 404) {
       throw new HubNotFoundError(data.error ?? `Briefing not found: ${id}`);
     }
@@ -487,7 +503,9 @@ export class HubClient {
                     options.onReady?.();
                   } else {
                     try {
-                      const parsed = JSON.parse(dataLines.join("\n")) as BriefingEvent & { url?: string };
+                      const parsed = JSON.parse(dataLines.join("\n")) as BriefingEvent & {
+                        url?: string;
+                      };
                       onEvent(parsed);
                     } catch {
                       // Ignore malformed event.

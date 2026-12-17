@@ -14,7 +14,7 @@ type PlaywrightModule = {
   chromium: {
     launch(opts?: { headless?: boolean }): Promise<{
       newContext(): Promise<{
-        newPage(): Promise<any>;
+        newPage(): Promise<Record<string, (...args: unknown[]) => unknown>>;
         close(): Promise<void>;
       }>;
       close(): Promise<void>;
@@ -104,8 +104,9 @@ describe("Browser SPA end-to-end (Playwright)", () => {
         if (!textNode) throw new Error("missing text node");
         const range = document.createRange();
         range.setStart(textNode, 0);
-        range.setEnd(textNode, Math.min(24, textNode.nodeValue!.length));
-        const sel = window.getSelection()!;
+        range.setEnd(textNode, Math.min(24, textNode.nodeValue?.length ?? 0));
+        const sel = window.getSelection();
+        if (!sel) throw new Error("missing selection");
         sel.removeAllRanges();
         sel.addRange(range);
         document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
@@ -135,15 +136,17 @@ describe("Browser SPA end-to-end (Playwright)", () => {
         const el = document.querySelector("#context-body");
         if (!el) throw new Error("missing #context-body");
         const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-        let node: Node | null = null;
-        while ((node = walker.nextNode())) {
+        let node: Node | null = walker.nextNode();
+        while (node) {
           if (node.nodeValue && node.nodeValue.trim().length > 15) break;
+          node = walker.nextNode();
         }
         if (!node) throw new Error("missing context text");
         const range = document.createRange();
         range.setStart(node, 0);
         range.setEnd(node, 15);
-        const sel = window.getSelection()!;
+        const sel = window.getSelection();
+        if (!sel) throw new Error("missing selection");
         sel.removeAllRanges();
         sel.addRange(range);
         document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
@@ -159,7 +162,9 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       await page.click(".option-card >> nth=0");
 
       // 6. Wait for debounced draft save, reload page, verify highlight & selection survive!
-      await page.waitForFunction(() => document.getElementById("sync-status")?.textContent === "Saved");
+      await page.waitForFunction(
+        () => document.getElementById("sync-status")?.textContent === "Saved",
+      );
       await page.reload({ waitUntil: "networkidle" });
       await page.waitForSelector("mark.inline-highlight");
       const stillSelected = await page.locator(".option-card.selected").count();
@@ -185,7 +190,9 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       await page.click(".review-actions .primary-btn");
       const bannerAlreadyVisible = await page.locator("#status-banner:not(.hidden)").count();
       if (bannerAlreadyVisible === 0) {
-        const enabledSubmit = await page.locator(".review-actions .primary-btn:not([disabled])").count();
+        const enabledSubmit = await page
+          .locator(".review-actions .primary-btn:not([disabled])")
+          .count();
         if (enabledSubmit > 0) {
           await page.click(".review-actions .primary-btn");
         }
@@ -217,11 +224,15 @@ describe("Browser SPA end-to-end (Playwright)", () => {
 
       // Tab A selects Option 0 and lets it save
       await tabA.click(".option-card >> nth=0");
-      await tabA.waitForFunction(() => document.getElementById("sync-status")?.textContent === "Saved");
+      await tabA.waitForFunction(
+        () => document.getElementById("sync-status")?.textContent === "Saved",
+      );
 
       // Tab B selects Option 1 (newer timestamp) and lets it save
       await tabB.click(".option-card >> nth=1");
-      await tabB.waitForFunction(() => document.getElementById("sync-status")?.textContent === "Saved");
+      await tabB.waitForFunction(
+        () => document.getElementById("sync-status")?.textContent === "Saved",
+      );
 
       // Tab A adds an unrelated note, triggering PUT merge which brings back Tab B's newer Option 1
       await tabA.click("#btn-sidebar");
@@ -230,13 +241,23 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       await tabA.click("#tab-notes");
       await tabA.fill("#note-input", "Tab A note");
       await tabA.click("#btn-add-note");
-      await tabA.waitForFunction(() => document.getElementById("sync-status")?.textContent === "Saved");
+      await tabA.waitForFunction(
+        () => document.getElementById("sync-status")?.textContent === "Saved",
+      );
 
       // Tab A's visible UI MUST now reflect Option 1 (index 1) selected, NOT stale Option 0!
-      const opt0Selected = await tabA.locator(".option-card >> nth=0").evaluate((n: Element) => n.classList.contains("selected"));
-      const opt1Selected = await tabA.locator(".option-card >> nth=1").evaluate((n: Element) => n.classList.contains("selected"));
+      const opt0Selected = await tabA
+        .locator(".option-card >> nth=0")
+        .evaluate((n: Element) => n.classList.contains("selected"));
+      const opt1Selected = await tabA
+        .locator(".option-card >> nth=1")
+        .evaluate((n: Element) => n.classList.contains("selected"));
       assert.equal(opt0Selected, false, "Stale Option 0 must be cleared in Tab A UI");
-      assert.equal(opt1Selected, true, "Newer server-merged Option 1 must be visibly selected in Tab A UI");
+      assert.equal(
+        opt1Selected,
+        true,
+        "Newer server-merged Option 1 must be visibly selected in Tab A UI",
+      );
 
       await context.close();
     } finally {

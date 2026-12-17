@@ -3,16 +3,16 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { extractLocalAttachments, MAX_TOTAL_ATTACHMENTS_BYTES } from "../src/attachments.ts";
+import { MAX_TOTAL_ATTACHMENTS_BYTES, extractLocalAttachments } from "../src/attachments.ts";
 import { loadConfig } from "../src/config.ts";
-import { MAX_AGENT_CREATE_BYTES } from "../src/hub.ts";
 import { compareSemver, isCompatibleHubVersion, resolveNodeExecutable } from "../src/hub-client.ts";
+import { MAX_AGENT_CREATE_BYTES } from "../src/hub.ts";
 import {
+  type BriefingSpec,
   MAX_BRIEFING_BYTES,
+  ValidationError,
   validateBriefingSpec,
   validateFeedbackSubmission,
-  ValidationError,
-  type BriefingSpec,
 } from "../src/schema.ts";
 import { BriefingStore, mergeDrafts } from "../src/store.ts";
 
@@ -47,10 +47,7 @@ function sampleSpec(): BriefingSpec {
           {
             question: "Which renderers do you want?",
             multiSelect: true,
-            options: [
-              { label: "Mermaid" },
-              { label: "Vega-Lite" },
-            ],
+            options: [{ label: "Mermaid" }, { label: "Vega-Lite" }],
           },
         ],
       },
@@ -79,11 +76,11 @@ describe("schema validation", () => {
 
   it("rejects duplicate option labels and invalid option counts", () => {
     const dup = sampleSpec();
-    dup.chunks[0].questions![0].options = [{ label: "Same" }, { label: "Same" }];
+    dup.chunks[0].questions?.[0].options = [{ label: "Same" }, { label: "Same" }];
     assert.throws(() => validateBriefingSpec(dup), /Duplicate option label/);
 
     const single = sampleSpec();
-    single.chunks[0].questions![0].options = [{ label: "Only one" }];
+    single.chunks[0].questions?.[0].options = [{ label: "Only one" }];
     assert.throws(() => validateBriefingSpec(single), /2-4 options/);
   });
 
@@ -174,7 +171,8 @@ describe("attachments and config", () => {
         chunks: [
           {
             title: "Screenshots",
-            mainPoint: "Local image ![local](shot.png?v=1) and remote ![remote](https://example.com/a.png)",
+            mainPoint:
+              "Local image ![local](shot.png?v=1) and remote ![remote](https://example.com/a.png)",
             details:
               "```markdown\n![example](shot.png)\n```\n\n   ~~~markdown\n![indented](shot.png)\n~~~~\n\n```markdown\r\n![crlf-inside](shot.png)\r\n```\r\n![crlf-outside](shot.png)",
           },
@@ -186,14 +184,18 @@ describe("attachments and config", () => {
       assert.match(rewritten.chunks[0].mainPoint, /__BRIEFING_MEDIA__\/[a-f0-9]{16}\.png/);
       assert.match(rewritten.chunks[0].mainPoint, /https:\/\/example\.com\/a\.png/);
       // Fenced code block examples (including indented, longer closing fences, and CRLF) must remain untouched
-      assert.match(rewritten.chunks[0].details!, /!\[example\]\(shot\.png\)/);
-      assert.match(rewritten.chunks[0].details!, /!\[indented\]\(shot\.png\)/);
-      assert.match(rewritten.chunks[0].details!, /!\[crlf-inside\]\(shot\.png\)/);
-      assert.match(rewritten.chunks[0].details!, /!\[crlf-outside\]\(__BRIEFING_MEDIA__\/[a-f0-9]{16}\.png\)/);
+      assert.match(rewritten.chunks[0].details ?? "", /!\[example\]\(shot\.png\)/);
+      assert.match(rewritten.chunks[0].details ?? "", /!\[indented\]\(shot\.png\)/);
+      assert.match(rewritten.chunks[0].details ?? "", /!\[crlf-inside\]\(shot\.png\)/);
+      assert.match(
+        rewritten.chunks[0].details ?? "",
+        /!\[crlf-outside\]\(__BRIEFING_MEDIA__\/[a-f0-9]{16}\.png\)/,
+      );
 
       // Hub HTTP body budget must accommodate base64-expanded max attachments + spec
       assert.ok(
-        MAX_AGENT_CREATE_BYTES >= Math.ceil((MAX_TOTAL_ATTACHMENTS_BYTES * 4) / 3) + MAX_BRIEFING_BYTES,
+        MAX_AGENT_CREATE_BYTES >=
+          Math.ceil((MAX_TOTAL_ATTACHMENTS_BYTES * 4) / 3) + MAX_BRIEFING_BYTES,
       );
 
       // Semver hub compatibility policy: prereleases < releases, never downgrade newer minor/patch
@@ -205,9 +207,15 @@ describe("attachments and config", () => {
       assert.equal(isCompatibleHubVersion("2.0.0", "1.0.0"), false);
 
       // Compiled standalone Pi binary must resolve to "node" rather than spawning `pi` as the hub daemon
-      assert.equal(resolveNodeExecutable("/Users/me/.local/share/mise/installs/pi/1.8.0/pi/pi", {}), "node");
+      assert.equal(
+        resolveNodeExecutable("/Users/me/.local/share/mise/installs/pi/1.8.0/pi/pi", {}),
+        "node",
+      );
       assert.equal(resolveNodeExecutable("/usr/local/bin/node", {}), "/usr/local/bin/node");
-      assert.equal(resolveNodeExecutable("/opt/pi/pi", { BRIEFING_NODE: "/custom/node" }), "/custom/node");
+      assert.equal(
+        resolveNodeExecutable("/opt/pi/pi", { BRIEFING_NODE: "/custom/node" }),
+        "/custom/node",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -288,7 +296,11 @@ describe("BriefingStore persistence, draft merge, wait, and sweep", () => {
       setTimeout(() => {
         store2.complete(created.id, {
           questions: [
-            { question: "Which lifecycle should we use?", selected: ["On-demand daemon"], answer: "" },
+            {
+              question: "Which lifecycle should we use?",
+              selected: ["On-demand daemon"],
+              answer: "",
+            },
             { question: "Which renderers do you want?", selected: ["Mermaid"], answer: "" },
             { question: "Any other concerns?", selected: [], answer: "None" },
           ],

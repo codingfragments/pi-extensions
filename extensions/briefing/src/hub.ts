@@ -9,16 +9,25 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import {
+  type Server as HttpServer,
+  type IncomingMessage,
+  type ServerResponse,
+  createServer,
+} from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { MAX_TOTAL_ATTACHMENTS_BYTES, mimeForAttachmentName, type AttachmentPayload } from "./attachments.ts";
+import {
+  type AttachmentPayload,
+  MAX_TOTAL_ATTACHMENTS_BYTES,
+  mimeForAttachmentName,
+} from "./attachments.ts";
 import { DEFAULT_HUB_BIND, DEFAULT_HUB_PORT, DEFAULT_IDLE_EXIT_MS } from "./config.ts";
-import { createBriefingMcpServer, type HoldMode, type McpBackend } from "./mcp-server.ts";
+import { type HoldMode, type McpBackend, createBriefingMcpServer } from "./mcp-server.ts";
 import { MAX_BRIEFING_BYTES, MAX_SUBMISSION_BYTES, ValidationError } from "./schema.ts";
-import { BriefingStore, type BriefingDraft, type BriefingEvent } from "./store.ts";
+import { type BriefingDraft, type BriefingEvent, BriefingStore } from "./store.ts";
 
 export const HUB_PROTOCOL_VERSION = "1.0.0";
 
@@ -73,15 +82,51 @@ function buildAssetMap(): Map<string, AssetEntry> {
   };
   register("page.css", join(UI_DIR, "page.css"), "text/css; charset=utf-8");
   register("page.js", join(UI_DIR, "page.js"), "application/javascript; charset=utf-8");
-  register("marked.min.js", join(NODE_MODULES_DIR, "marked", "marked.min.js"), "application/javascript; charset=utf-8");
-  register("purify.min.js", join(NODE_MODULES_DIR, "dompurify", "dist", "purify.min.js"), "application/javascript; charset=utf-8");
-  register("highlight.min.js", join(NODE_MODULES_DIR, "@highlightjs", "cdn-assets", "highlight.min.js"), "application/javascript; charset=utf-8");
-  register("github.min.css", join(NODE_MODULES_DIR, "@highlightjs", "cdn-assets", "styles", "github.min.css"), "text/css; charset=utf-8");
-  register("github-dark.min.css", join(NODE_MODULES_DIR, "@highlightjs", "cdn-assets", "styles", "github-dark.min.css"), "text/css; charset=utf-8");
-  register("mermaid.min.js", join(NODE_MODULES_DIR, "mermaid", "dist", "mermaid.min.js"), "application/javascript; charset=utf-8");
-  register("vega.min.js", join(NODE_MODULES_DIR, "vega", "build", "vega.min.js"), "application/javascript; charset=utf-8");
-  register("vega-lite.min.js", join(NODE_MODULES_DIR, "vega-lite", "build", "vega-lite.min.js"), "application/javascript; charset=utf-8");
-  register("vega-embed.min.js", join(NODE_MODULES_DIR, "vega-embed", "build", "vega-embed.min.js"), "application/javascript; charset=utf-8");
+  register(
+    "marked.min.js",
+    join(NODE_MODULES_DIR, "marked", "marked.min.js"),
+    "application/javascript; charset=utf-8",
+  );
+  register(
+    "purify.min.js",
+    join(NODE_MODULES_DIR, "dompurify", "dist", "purify.min.js"),
+    "application/javascript; charset=utf-8",
+  );
+  register(
+    "highlight.min.js",
+    join(NODE_MODULES_DIR, "@highlightjs", "cdn-assets", "highlight.min.js"),
+    "application/javascript; charset=utf-8",
+  );
+  register(
+    "github.min.css",
+    join(NODE_MODULES_DIR, "@highlightjs", "cdn-assets", "styles", "github.min.css"),
+    "text/css; charset=utf-8",
+  );
+  register(
+    "github-dark.min.css",
+    join(NODE_MODULES_DIR, "@highlightjs", "cdn-assets", "styles", "github-dark.min.css"),
+    "text/css; charset=utf-8",
+  );
+  register(
+    "mermaid.min.js",
+    join(NODE_MODULES_DIR, "mermaid", "dist", "mermaid.min.js"),
+    "application/javascript; charset=utf-8",
+  );
+  register(
+    "vega.min.js",
+    join(NODE_MODULES_DIR, "vega", "build", "vega.min.js"),
+    "application/javascript; charset=utf-8",
+  );
+  register(
+    "vega-lite.min.js",
+    join(NODE_MODULES_DIR, "vega-lite", "build", "vega-lite.min.js"),
+    "application/javascript; charset=utf-8",
+  );
+  register(
+    "vega-embed.min.js",
+    join(NODE_MODULES_DIR, "vega-embed", "build", "vega-embed.min.js"),
+    "application/javascript; charset=utf-8",
+  );
   return map;
 }
 
@@ -182,7 +227,12 @@ class BodyTooLargeError extends Error {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -326,30 +376,30 @@ export class BriefingHub {
     this.keepaliveTimer.unref?.();
 
     if (idleExitMs > 0) {
-      this.idleTimer = setInterval(() => {
-        if (this.closed) return;
-        this.sweepIdleMcpSessions(mcpIdleTtlMs);
-        let hasActiveMcpCall = false;
-        for (const sess of this.mcpTransports.values()) {
-          if (sess.inFlight > 0) {
-            hasActiveMcpCall = true;
-            break;
+      this.idleTimer = setInterval(
+        () => {
+          if (this.closed) return;
+          this.sweepIdleMcpSessions(mcpIdleTtlMs);
+          let hasActiveMcpCall = false;
+          for (const sess of this.mcpTransports.values()) {
+            if (sess.inFlight > 0) {
+              hasActiveMcpCall = true;
+              break;
+            }
           }
-        }
-        const busy =
-          this.store.activeCount() > 0 ||
-          this.sseClients.size > 0 ||
-          hasActiveMcpCall;
-        if (busy) {
-          this.lastActivityAt = Date.now();
-          return;
-        }
-        if (Date.now() - this.lastActivityAt >= idleExitMs) {
-          void this.close().then(() => {
-            options.onIdleShutdown?.();
-          });
-        }
-      }, Math.min(2_000, Math.max(250, Math.floor(idleExitMs / 4))));
+          const busy = this.store.activeCount() > 0 || this.sseClients.size > 0 || hasActiveMcpCall;
+          if (busy) {
+            this.lastActivityAt = Date.now();
+            return;
+          }
+          if (Date.now() - this.lastActivityAt >= idleExitMs) {
+            void this.close().then(() => {
+              options.onIdleShutdown?.();
+            });
+          }
+        },
+        Math.min(2_000, Math.max(250, Math.floor(idleExitMs / 4))),
+      );
       this.idleTimer.unref?.();
     }
   }
@@ -399,7 +449,9 @@ export class BriefingHub {
           } else if (err instanceof ValidationError) {
             sendJson(res, 400, { error: err.message });
           } else {
-            sendJson(res, 500, { error: err instanceof Error ? err.message : "Internal server error" });
+            sendJson(res, 500, {
+              error: err instanceof Error ? err.message : "Internal server error",
+            });
           }
         });
       });
@@ -513,7 +565,9 @@ export class BriefingHub {
           if (method !== "GET" && method !== "HEAD") {
             const originHeader = (req.headers.origin ?? "").trim();
             if (!originHeader || !allowedOrigins.has(originHeader)) {
-              sendJson(res, 403, { error: `Forbidden Origin header: ${originHeader || "(missing)"}` });
+              sendJson(res, 403, {
+                error: `Forbidden Origin header: ${originHeader || "(missing)"}`,
+              });
               return;
             }
           }
@@ -524,7 +578,9 @@ export class BriefingHub {
             return;
           }
 
-          const apiBriefingMatch = pathname.match(/^\/api\/briefings\/([^/]+)(?:\/(draft|complete|cancel))?$/);
+          const apiBriefingMatch = pathname.match(
+            /^\/api\/briefings\/([^/]+)(?:\/(draft|complete|cancel))?$/,
+          );
           if (apiBriefingMatch) {
             const id = decodeURIComponent(apiBriefingMatch[1]);
             const action = apiBriefingMatch[2];
@@ -550,10 +606,16 @@ export class BriefingHub {
 
             if (action === "draft" && method === "PUT") {
               if (rec.status !== "active") {
-                sendJson(res, 409, { error: `Briefing is already ${rec.status}`, status: rec.status });
+                sendJson(res, 409, {
+                  error: `Briefing is already ${rec.status}`,
+                  status: rec.status,
+                });
                 return;
               }
-              const body = (await readJsonBody(req, MAX_SUBMISSION_BYTES)) as Partial<BriefingDraft>;
+              const body = (await readJsonBody(
+                req,
+                MAX_SUBMISSION_BYTES,
+              )) as Partial<BriefingDraft>;
               const draft = store.saveDraft(id, body);
               sendJson(res, 200, { draft });
               return;
@@ -561,7 +623,10 @@ export class BriefingHub {
 
             if (action === "complete" && method === "POST") {
               if (rec.status !== "active") {
-                sendJson(res, 409, { error: `Briefing is already ${rec.status}`, status: rec.status });
+                sendJson(res, 409, {
+                  error: `Briefing is already ${rec.status}`,
+                  status: rec.status,
+                });
                 return;
               }
               const body = await readJsonBody(req, MAX_SUBMISSION_BYTES);
@@ -598,7 +663,9 @@ export class BriefingHub {
               Connection: "keep-alive",
               "X-Accel-Buffering": "no",
             });
-            res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, instanceId, origin })}\n\n`);
+            res.write(
+              `event: ready\ndata: ${JSON.stringify({ ok: true, instanceId, origin })}\n\n`,
+            );
             const client = { res, sessionId: sessionFilter };
             hub?.sseClients.add(client);
             req.on("close", () => {
@@ -616,8 +683,14 @@ export class BriefingHub {
             };
             const rawSpec = body && typeof body === "object" && "spec" in body ? body.spec : body;
             const rec = store.create(rawSpec, {
-              sessionId: typeof body.sessionId === "string" && body.sessionId.trim() ? body.sessionId.trim() : undefined,
-              harness: typeof body.harness === "string" && body.harness.trim() ? body.harness.trim() : undefined,
+              sessionId:
+                typeof body.sessionId === "string" && body.sessionId.trim()
+                  ? body.sessionId.trim()
+                  : undefined,
+              harness:
+                typeof body.harness === "string" && body.harness.trim()
+                  ? body.harness.trim()
+                  : undefined,
               attachments: Array.isArray(body.attachments) ? body.attachments : undefined,
             });
             sendJson(res, 201, {
@@ -640,7 +713,9 @@ export class BriefingHub {
             return;
           }
 
-          const agentBriefingMatch = pathname.match(/^\/agent\/briefings\/([^/]+)(?:\/(wait|cancel))?$/);
+          const agentBriefingMatch = pathname.match(
+            /^\/agent\/briefings\/([^/]+)(?:\/(wait|cancel))?$/,
+          );
           if (agentBriefingMatch) {
             const id = decodeURIComponent(agentBriefingMatch[1]);
             const action = agentBriefingMatch[2];
@@ -659,13 +734,18 @@ export class BriefingHub {
             }
 
             if (action === "wait" && method === "GET") {
-              const rawTimeout = Number(parsedUrl.searchParams.get("timeout_secs") ?? DEFAULT_WAIT_SECS);
+              const rawTimeout = Number(
+                parsedUrl.searchParams.get("timeout_secs") ?? DEFAULT_WAIT_SECS,
+              );
               const clampedSecs = Number.isFinite(rawTimeout)
                 ? Math.max(1, Math.min(MAX_WAIT_SECS, Math.floor(rawTimeout)))
                 : DEFAULT_WAIT_SECS;
               const abort = new AbortController();
               req.on("close", () => abort.abort());
-              const outcome = await store.wait(id, clampedSecs * 1000, { origin, signal: abort.signal });
+              const outcome = await store.wait(id, clampedSecs * 1000, {
+                origin,
+                signal: abort.signal,
+              });
               if (!res.writableEnded) {
                 sendJson(res, 200, outcome);
               }
@@ -686,7 +766,10 @@ export class BriefingHub {
         // Streamable HTTP MCP endpoint (/mcp)
         if ((options.enableMcp ?? true) && pathname === "/mcp") {
           const sessionHeader = req.headers["mcp-session-id"];
-          const mcpSessionId = typeof sessionHeader === "string" && sessionHeader.trim() ? sessionHeader.trim() : undefined;
+          const mcpSessionId =
+            typeof sessionHeader === "string" && sessionHeader.trim()
+              ? sessionHeader.trim()
+              : undefined;
 
           if (method === "POST") {
             const body = await readJsonBody(req, MAX_SUBMISSION_BYTES);

@@ -26,6 +26,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { Policy } from "../src/browser/safety.ts";
 import { defaultConfig } from "../src/config.ts";
+import { presenterContextViewport, presenterLaunchArgs } from "../src/presenter/browser.ts";
 import { evaluatePresenterNavSafety } from "../src/presenter/driver.ts";
 import { buildPresenterDeck } from "../src/presenter/model.ts";
 import {
@@ -136,6 +137,12 @@ async function startFixtureSpa(): Promise<{ url: string; close: () => Promise<vo
 
 test("Item 36 PR 3 unit (CI-always): query-only routes, subpath nav safety & policy, cue-box guard & status preservation", () => {
   const base = "http://127.0.0.1:4270/studio/";
+
+  // Headed presenter windows use `viewport: null` + `--window-size` so resizing the OS window resizes the page!
+  assert.equal(presenterContextViewport(false), null);
+  assert.deepEqual(presenterLaunchArgs(false), ["--window-size=1280,800"]);
+  assert.deepEqual(presenterContextViewport(true), { width: 1280, height: 800 });
+  assert.deepEqual(presenterLaunchArgs(true), []);
 
   // P1-8: Query-only SPA routes stay distinct!
   assert.deepEqual(normalizeUrlForMatch("/?tab=overview", base), {

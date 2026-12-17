@@ -58,6 +58,25 @@ async function teardownHandles(
   }
 }
 
+export const DEFAULT_PRESENTER_VIEWPORT = { width: 1280, height: 800 } as const;
+
+/**
+ * Headed presenter windows MUST use `viewport: null` so resizing/maximizing/tiling the OS
+ * browser window dynamically resizes the page viewport instead of locking it at 1280×800!
+ * Headless runs (tests) have no OS window and keep a deterministic 1280×800 viewport.
+ */
+export function presenterContextViewport(
+  headless: boolean,
+): { width: number; height: number } | null {
+  return headless ? { ...DEFAULT_PRESENTER_VIEWPORT } : null;
+}
+
+export function presenterLaunchArgs(headless: boolean): string[] {
+  return headless
+    ? []
+    : [`--window-size=${DEFAULT_PRESENTER_VIEWPORT.width},${DEFAULT_PRESENTER_VIEWPORT.height}`];
+}
+
 export class PresenterBrowserManager {
   private bounded: BoundedBrowser | undefined;
   private context: BrowserContext | undefined;
@@ -107,14 +126,18 @@ export class PresenterBrowserManager {
     }
     const startUrl = navCheck.resolvedUrl;
 
-    const bounded = await launchBounded({ headless: opts.headless === true });
+    const headless = opts.headless === true;
+    const bounded = await launchBounded({
+      headless,
+      args: presenterLaunchArgs(headless),
+    });
     let context: BrowserContext | undefined;
     try {
       const storageState = hasState(opts.root, opts.appSlug)
         ? statePath(opts.root, opts.appSlug)
         : undefined;
       context = await bounded.browser.newContext({
-        viewport: { width: 1280, height: 800 },
+        viewport: presenterContextViewport(headless),
         ...(storageState ? { storageState } : {}),
       });
 

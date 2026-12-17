@@ -17,10 +17,12 @@ export interface BoundedBrowser {
   close: () => Promise<void>;
 }
 
-export async function launchBounded(o: { headless?: boolean } = {}): Promise<BoundedBrowser> {
+export async function launchBounded(
+  o: { headless?: boolean; args?: string[] } = {},
+): Promise<BoundedBrowser> {
   const marker = newMarker();
   const browser = await launchChromium(
-    { headless: o.headless !== false, args: [`${MARKER_FLAG}${marker}`] },
+    { headless: o.headless !== false, args: [`${MARKER_FLAG}${marker}`, ...(o.args ?? [])] },
     "short-lived",
   );
   let closed = false;

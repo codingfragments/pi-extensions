@@ -70,7 +70,9 @@ const LAST_PREFIX = "demo-rec-last:";
 export function readLastPlace(slug, storage = globalThis.localStorage) {
   try {
     const r = parseRoute(storage?.getItem(LAST_PREFIX + slug));
-    return r?.valid ? r : null;
+    if (!r?.valid) return null;
+    if (r.screen === "presenter" && r.query?.popout === "1") return null;
+    return r;
   } catch {
     return null;
   }

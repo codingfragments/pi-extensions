@@ -2051,7 +2051,7 @@ dialog.ds-dialog::backdrop {
   margin: 0;
   padding: var(--space-2);
   min-block-size: 100vh;
-  background: var(--surface-canvas);
+  background: var(--surface-page);
   color: var(--text-body);
 }
 .ds-presenter-shell {
@@ -2144,7 +2144,7 @@ dialog.ds-dialog::backdrop {
   object-fit: contain;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
-  background: var(--surface-canvas);
+  background: var(--surface-page);
 }
 .ds-presenter-kicker {
   font-size: var(--text-xs);

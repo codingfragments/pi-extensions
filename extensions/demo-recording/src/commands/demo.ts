@@ -603,6 +603,12 @@ export async function cmdArchive(rt: Runtime, rest: string[], ctx: ExtensionComm
       `a ${busy.kind} job of "${slug}" is running (${busy.id}): wait for it or cancel it first`,
       "warning",
     );
+  if (rt.presenter.active()?.deck.project === slug)
+    return report(
+      ctx,
+      `a live presenter session of "${slug}" is active: stop it before archiving or deleting`,
+      "warning",
+    );
   const opts = { withoutDrafts: flags.includes("--no-drafts") };
   const wasActive = rt.activeProjectSlug === slug;
   const r = del

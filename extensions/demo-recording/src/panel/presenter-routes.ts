@@ -172,7 +172,7 @@ export function presenterRoutes(rt: Runtime): {
         const session = rt.presenter.active();
         const port = rt.panelUrl ? new URL(rt.panelUrl).port : String(rt.getConfig().panelPort);
         const webhookEndpoint = `http://127.0.0.1:${port}/api/presenter-nav`;
-        if (!session || (p && session.deck.project !== p.slug)) {
+        if (!p || !session || session.deck.project !== p.slug) {
           return {
             active: false,
             project: p?.slug ?? null,
@@ -205,6 +205,9 @@ export function presenterRoutes(rt: Runtime): {
         }
         if (body.overlays !== undefined && typeof body.overlays !== "boolean") {
           throw new Error('"overlays" must be a boolean');
+        }
+        if (body.autoProceed !== undefined && typeof body.autoProceed !== "boolean") {
+          throw new Error('"autoProceed" must be a boolean');
         }
         const cfg = rt.getConfig();
         const aDir = appDir(cfg.root, p.app.slug);
@@ -247,12 +250,18 @@ export function presenterRoutes(rt: Runtime): {
           | "observer"
           | "driver"
           | "system";
+        const sceneIndex =
+          body.sceneIndex !== undefined
+            ? parseStrictInt(body.sceneIndex, "sceneIndex", { allowZero: true })
+            : undefined;
+        const globalCueIndex =
+          body.globalCueIndex !== undefined
+            ? parseStrictInt(body.globalCueIndex, "globalCueIndex", { allowZero: true })
+            : undefined;
         const snap = rt.presenter.navigate(action as PresenterNavAction, {
           source,
-          ...(body.sceneIndex !== undefined ? { sceneIndex: Number(body.sceneIndex) } : {}),
-          ...(body.globalCueIndex !== undefined
-            ? { globalCueIndex: Number(body.globalCueIndex) }
-            : {}),
+          ...(sceneIndex !== undefined ? { sceneIndex } : {}),
+          ...(globalCueIndex !== undefined ? { globalCueIndex } : {}),
           ...(body.mode !== undefined ? { mode: body.mode as PresenterMode } : {}),
           ...(body.overlays !== undefined ? { overlays: body.overlays as boolean } : {}),
           ...(body.autoProceed !== undefined ? { autoProceed: body.autoProceed as boolean } : {}),
@@ -261,40 +270,66 @@ export function presenterRoutes(rt: Runtime): {
         return { ok: true, state: snap };
       },
       "presenter-hotkeys": async (body) => {
-        const p = requireProject(body.project);
-        const session = rt.presenter.active();
-        if (!session || session.deck.project !== p.slug) {
-          throw new Error("start a live presenter session before toggling global hotkeys");
-        }
         if (typeof body.enabled !== "boolean") {
           throw new Error('"enabled" must be a boolean');
         }
-        if (!body.enabled) {
-          await rt.presenterHotkeys.stop();
-          session.setHotkeysActive(false);
+        const wantEnabled = body.enabled;
+        return rt.presenter.withLock(async () => {
+          const p = requireProject(body.project);
+          const session = rt.presenter.active();
+          if (!session || session.deck.project !== p.slug) {
+            throw new Error("start a live presenter session before toggling global hotkeys");
+          }
+          if (!wantEnabled) {
+            await rt.presenterHotkeys.stop();
+            session.setHotkeysActive(false);
+            rt.bus.publish(
+              "presenter.hotkeys",
+              { enabled: false, by: "panel", message: "stopped presenter global hotkeys" },
+              p.slug,
+            );
+            rt.presenter.publishCurrent("presenter global hotkeys disabled");
+            return { ok: true, enabled: false };
+          }
+          const support = hotkeySupportInfo();
+          if (!support.available) {
+            throw new Error(support.reason ?? "global hotkeys are unavailable on this platform");
+          }
+          const target = rt.presenterHotkeyTarget();
+          if (!target) throw new Error("panel server is not running");
+          await rt.presenterHotkeys.start({
+            ...target,
+            onUnexpectedExit: (code, sig) => {
+              if (rt.presenter.active() !== session) return;
+              session.setHotkeysActive(false);
+              rt.bus.publish(
+                "presenter.hotkeys",
+                {
+                  enabled: false,
+                  unexpected: true,
+                  code,
+                  signal: sig,
+                  message: `presenter global hotkey helper exited unexpectedly (${code ?? sig ?? "exit"})`,
+                },
+                p.slug,
+              );
+              rt.presenter.publishCurrent("presenter global hotkeys exited unexpectedly");
+            },
+          });
+          // Re-verify session remained current across await
+          if (rt.presenter.active() !== session) {
+            await rt.presenterHotkeys.stop();
+            throw new Error("presenter session changed while enabling hotkeys");
+          }
+          session.setHotkeysActive(true);
           rt.bus.publish(
             "presenter.hotkeys",
-            { enabled: false, by: "panel", message: "stopped presenter global hotkeys" },
+            { enabled: true, by: "panel", message: "started macOS presenter global hotkeys" },
             p.slug,
           );
-          rt.presenter.publishCurrent("presenter global hotkeys disabled");
-          return { ok: true, enabled: false };
-        }
-        const support = hotkeySupportInfo();
-        if (!support.available) {
-          throw new Error(support.reason ?? "global hotkeys are unavailable on this platform");
-        }
-        const target = rt.presenterHotkeyTarget();
-        if (!target) throw new Error("panel server is not running");
-        await rt.presenterHotkeys.start(target);
-        session.setHotkeysActive(true);
-        rt.bus.publish(
-          "presenter.hotkeys",
-          { enabled: true, by: "panel", message: "started macOS presenter global hotkeys" },
-          p.slug,
-        );
-        rt.presenter.publishCurrent("presenter global hotkeys enabled");
-        return { ok: true, enabled: true, chords: support.chords };
+          rt.presenter.publishCurrent("presenter global hotkeys enabled");
+          return { ok: true, enabled: true, chords: support.chords };
+        });
       },
       "presenter-polish": async (body, ctx) => {
         const p = requireProject(body.project);

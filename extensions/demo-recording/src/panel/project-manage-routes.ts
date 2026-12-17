@@ -28,6 +28,10 @@ export function projectManageRoutes(rt: Runtime): {
       throw new Error(
         `a ${busy.kind} job of "${slug}" is running (${busy.id}): wait for it or cancel it before you ${what}`,
       );
+    if (rt.presenter.active()?.deck.project === slug)
+      throw new Error(
+        `a live presenter session of "${slug}" is active: stop it before you ${what}`,
+      );
   };
   const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
   return {

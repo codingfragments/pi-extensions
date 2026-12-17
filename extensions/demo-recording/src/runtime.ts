@@ -390,7 +390,7 @@ export class Runtime {
     const prev = this.activeSlug;
     this.activeSlug = slug;
     if (prev && prev !== slug && this.presenter.active()?.deck.project === prev) {
-      void this.presenter.stop("system");
+      void this.presenter.stop("system", { forceClearOnFlushError: true }).catch(() => {});
     }
     if (slug)
       this.bus.publish(
@@ -402,7 +402,7 @@ export class Runtime {
 
   /**
    * Make another project the active one (the Projects page; `/demo open` does the same from the chat). Refused while something of the active project is
-   * running (a job or a discovery session): switching under it would send its results to the wrong project.
+   * running (a job, a discovery session, or a live presenter session): switching under it would send its results to the wrong project.
    */
   switchProject(slug: string): ProjectHandle {
     const handle = openProject(this.getConfig().root, slug);
@@ -414,6 +414,8 @@ export class Runtime {
       );
     if (this.discovery && !this.discovery.isClosed)
       throw new Error(`a discovery session of "${this.activeSlug}" is open: close it first`);
+    if (this.presenter.active()?.deck.project === this.activeSlug)
+      throw new Error(`a live presenter session of "${this.activeSlug}" is active: stop it first`);
     this.setActiveProject(handle.slug);
     this.agent?.appendEntry?.(ACTIVE_ENTRY, { project: handle.slug });
     this.primeContext();
@@ -425,7 +427,11 @@ export class Runtime {
 
   /** The active project was deleted: there is none until one is opened. */
   clearActiveProject(): void {
+    const prev = this.activeSlug;
     this.activeSlug = undefined;
+    if (prev && this.presenter.active()?.deck.project === prev) {
+      void this.presenter.stop("system", { forceClearOnFlushError: true }).catch(() => {});
+    }
     this.agent?.appendEntry?.(ACTIVE_ENTRY, { project: null });
   }
 

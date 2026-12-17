@@ -1,7 +1,7 @@
 // Manual Storybook Export & Cue-Polish modal (Item 36, R4-7).
 // Opened from Storyboard and Render tabs so top-level control counts stay minimal.
 import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
-import { Modal, api, post, token } from "./core.js";
+import { Modal, api, post } from "./core.js";
 import { confirmCost } from "./cost.js";
 import { confirmAsk, errorToast, toast } from "./dialog.js";
 
@@ -173,17 +173,26 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
     setCueV(nextCue);
   };
 
+  // Clean same-origin pop-out URL (NEVER puts `?token=` in URL — same-origin `window.open` inherits `sessionStorage`!)
   const openPresenter = (layout) => {
-    const qs = new URLSearchParams({ popout: "1", layout });
-    if (deck?.storyboardVersion) qs.set("sb", String(deck.storyboardVersion));
-    const url = `${location.pathname}?token=${encodeURIComponent(token)}#/presenter?${qs.toString()}`;
+    if (!deckMatchesSelection || !deck || !data) return;
+    const baseParams = {
+      layout,
+      project: data.project,
+      sb: String(deck.storyboardVersion),
+      vo: String(deck.voVersion ?? 0),
+      cues: String(deck.polishedCueVersion ?? 0),
+    };
+    const popQs = new URLSearchParams({ popout: "1", ...baseParams });
+    const url = `${location.pathname}#/presenter?${popQs.toString()}`;
     const features =
       layout === "strip"
         ? "popup=yes,width=1400,height=175,resizable=yes"
         : "popup=yes,width=440,height=820,resizable=yes";
     const win = window.open(url, `demo-rec-presenter-${layout}`, features);
     if (!win) {
-      location.hash = `#/presenter?layout=${encodeURIComponent(layout)}`;
+      const tabQs = new URLSearchParams(baseParams);
+      location.hash = `#/presenter?${tabQs.toString()}`;
       onClose?.();
     }
   };

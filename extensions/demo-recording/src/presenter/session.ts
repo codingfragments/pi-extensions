@@ -1,16 +1,19 @@
 /**
  * Server-owned Live Presenter Session & Timeline Logger (Item 36 PR 2, R4-7).
  *
- * Single source of truth for live presenting: UI clicks, local keyboard shortcuts,
- * authenticated `/api/presenter-nav` webhooks (Raycast / Shortcuts / Stream Deck),
- * macOS Carbon global hotkeys, and PR 3's Playwright Follow/Drive engine all drive
- * the exact same session and broadcast updates via `presenter.state` on the bus.
- *
- * Persists exact relative & wall-clock timestamps into canonical
- * `<project>/presenter/runs/run-NNNN/`:
- *   - `timeline.json`     (structured cue/scene/mark/cut events for post-sync)
- *   - `chapters.vtt`      (WebVTT chapter & cut-marker track)
- *   - `session-notes.md`  (human-readable cut & pacing notes)
+ * Key invariants:
+ * - Two separate clocks:
+ *     1. `recordingClockMs`: strictly monotonic from session creation (NEVER reset by
+ *        `reset_timer`), so `timeline.json` and `chapters.vtt` stay 100% chronological
+ *        and non-overlapping for post-production editing!
+ *     2. `displayElapsedMs` / `sceneElapsedMs`: pauseable & resettable pacing timer for
+ *        the live teleprompter UI.
+ * - Canonical `presenter/runs/<runId>` directory is revalidated BEFORE every flush
+ *   (fail-closed if replaced or redirected during a live run).
+ * - Stop flushes final timeline BEFORE clearing ownership so a write error never
+ *   silently drops a recoverable active session.
+ * - `PresenterManager` serializes all lifecycle mutations (`start`, `stop`, `withLock`)
+ *   through an async mutex so concurrent starts/stops/hotkey toggles NEVER race or orphan.
  */
 
 import crypto from "node:crypto";
@@ -40,7 +43,10 @@ export type PresenterNavAction =
   | "set_auto_proceed";
 
 export interface PresenterTimelineEvent {
+  /** Strictly monotonic recording-relative ms from session start (never regresses on reset_timer). */
   tMs: number;
+  /** Resettable pacing display timer ms at this moment (informational). */
+  displayMs: number;
   iso: string;
   type:
     | "start"
@@ -88,10 +94,12 @@ export interface PresenterStateSnapshot {
   overlays: boolean;
   autoProceed: boolean;
   paused: boolean;
-  /** Authoritative server-computed elapsed ms at `snapshotAt`. */
+  /** Display pacing elapsed ms at `snapshotAt` (pauseable & resettable). */
   elapsedMs: number;
-  /** Elapsed ms inside the current scene at `snapshotAt`. */
+  /** Display elapsed ms inside the current scene at `snapshotAt`. */
   sceneElapsedMs: number;
+  /** Monotonic recording elapsed ms at `snapshotAt`. */
+  recordingElapsedMs: number;
   snapshotAt: number;
   undoWindow: PresenterUndoWindow | null;
   cutCount: number;
@@ -107,6 +115,8 @@ export interface StartSessionOptions {
   mode?: PresenterMode;
   overlays?: boolean;
   autoProceed?: boolean;
+  /** Injectable wall clock for deterministic unit tests (defaults to `Date.now`). */
+  now?: () => number;
 }
 
 const MAX_RUN_ALLOC_RETRIES = 50;
@@ -137,22 +147,35 @@ function atomicWriteFile(file: string, content: string): void {
   }
 }
 
+/**
+ * Render strictly chronological, non-overlapping WebVTT chapter & cut cues.
+ * Coincident markers are offset by +1 ms so every cue satisfies `prev.end <= cur.start < cur.end`.
+ */
 export function renderChaptersVtt(events: PresenterTimelineEvent[], totalMs: number): string {
-  const markers = events.filter((e) => e.type === "scene" || e.type === "cut_marker");
+  const raw = events.filter((e) => e.type === "scene" || e.type === "cut_marker");
   const lines = ["WEBVTT", ""];
-  for (let i = 0; i < markers.length; i++) {
-    const cur = markers[i];
-    if (!cur) continue;
-    const next = markers[i + 1];
-    const start = cur.tMs;
-    const end = Math.max(start + 500, next ? next.tMs : Math.max(totalMs, start + 1000));
-    const label =
+  let cursor = 0;
+  const normalized: { start: number; label: string }[] = [];
+  for (const cur of raw) {
+    const start = Math.max(cursor, Math.max(0, Math.round(cur.tMs)));
+    const label = (
       cur.type === "cut_marker"
         ? `[CUT] ${cur.note || "Retake marker"} (${cur.sceneId ?? ""})`
-        : `${cur.sceneTitle || cur.sceneId || "Scene"}`;
+        : `${cur.sceneTitle || cur.sceneId || "Scene"}`
+    )
+      .replace(/\r?\n/g, " ")
+      .trim();
+    normalized.push({ start, label });
+    cursor = start + 1;
+  }
+  for (let i = 0; i < normalized.length; i++) {
+    const cur = normalized[i];
+    if (!cur) continue;
+    const next = normalized[i + 1];
+    const end = next ? next.start : Math.max(cur.start + 1000, Math.round(totalMs));
     lines.push(`${i + 1}`);
-    lines.push(`${fmtVttTime(start)} --> ${fmtVttTime(end)}`);
-    lines.push(label.replace(/\r?\n/g, " ").trim());
+    lines.push(`${fmtVttTime(cur.start)} --> ${fmtVttTime(end)}`);
+    lines.push(cur.label);
     lines.push("");
   }
   return `${lines.join("\n").trimEnd()}\n`;
@@ -234,14 +257,18 @@ export class PresenterSession {
   readonly deck: PresenterDeck;
   readonly flatCues: { scene: PresenterScene; cue: PresenterCue }[];
 
+  private readonly nowFn: () => number;
+  private readonly sessionCreatedAt: number;
+  private lastRecordingMs = 0;
+
   private globalCueIdx = 0;
   private mode: PresenterMode;
   private overlays: boolean;
   private autoProceed: boolean;
   private paused = false;
-  private accumulatedMs = 0;
-  private resumedAt: number;
-  private sceneEnteredElapsedMs = 0;
+  private displayAccumMs = 0;
+  private displayResumedAt: number;
+  private sceneEnteredDisplayMs = 0;
   private undoWindow: PresenterUndoWindow | null = null;
   private events: PresenterTimelineEvent[] = [];
   private hotkeysActive = false;
@@ -253,6 +280,7 @@ export class PresenterSession {
     if (!opts.deck.scenes.length || opts.deck.totalCues < 1) {
       throw new Error("storyboard has no scenes or cues to present");
     }
+    this.nowFn = opts.now ?? (() => Date.now());
     const { runId, runDir, runDirRel } = allocateRunDir(opts.projectDir);
     this.runId = runId;
     this.runDir = runDir;
@@ -269,7 +297,9 @@ export class PresenterSession {
     // Independent toggle — defaults strictly OFF so recordings stay clean unless explicitly turned ON!
     this.overlays = opts.overlays === true;
     this.autoProceed = opts.autoProceed !== false;
-    this.resumedAt = Date.now();
+    const t0 = this.nowFn();
+    this.sessionCreatedAt = t0;
+    this.displayResumedAt = t0;
 
     const first = this.currentEntry();
     this.pushEvent("start", "system", {
@@ -293,10 +323,18 @@ export class PresenterSession {
     return entry;
   }
 
-  elapsedMs(now = Date.now()): number {
+  /** Strictly monotonic recording-relative ms from session creation (NEVER reset!). */
+  recordingElapsedMs(now = this.nowFn()): number {
+    const raw = Math.max(0, now - this.sessionCreatedAt);
+    this.lastRecordingMs = Math.max(this.lastRecordingMs, raw);
+    return this.lastRecordingMs;
+  }
+
+  /** Resettable, pauseable pacing display ms shown in the presenter UI. */
+  elapsedMs(now = this.nowFn()): number {
     return this.paused
-      ? this.accumulatedMs
-      : this.accumulatedMs + Math.max(0, now - this.resumedAt);
+      ? this.displayAccumMs
+      : this.displayAccumMs + Math.max(0, now - this.displayResumedAt);
   }
 
   private pushEvent(
@@ -304,9 +342,10 @@ export class PresenterSession {
     source: PresenterTimelineEvent["source"],
     extra: Partial<PresenterTimelineEvent> = {},
   ): void {
-    const now = Date.now();
+    const now = this.nowFn();
     this.events.push({
-      tMs: this.elapsedMs(now),
+      tMs: this.recordingElapsedMs(now),
+      displayMs: this.elapsedMs(now),
       iso: new Date(now).toISOString(),
       type,
       source,
@@ -357,36 +396,47 @@ export class PresenterSession {
   ): PresenterStateSnapshot {
     if (this.stopped) throw new Error("presenter session is already stopped");
     const source = opts.source ?? "ui";
-    const now = Date.now();
+    const now = this.nowFn();
     if (this.undoWindow && now >= this.undoWindow.expiresAt) {
       this.undoWindow = null;
     }
 
-    const moveTo = (nextIdx: number, recordUndo?: string) => {
+    const moveTo = (
+      nextIdx: number,
+      moveOpts: { recordUndo?: string; eventType?: "cue" | "undo" } = {},
+    ) => {
       const clamped = Math.max(0, Math.min(this.flatCues.length - 1, nextIdx));
       if (clamped === this.globalCueIdx) return;
       const prevIdx = this.globalCueIdx;
       const prevSceneId = this.currentEntry().scene.id;
       this.globalCueIdx = clamped;
       const { scene, cue } = this.currentEntry();
-      if (recordUndo) {
+      if (moveOpts.recordUndo) {
         this.undoWindow = {
           prevGlobalCueIdx: prevIdx,
-          reason: recordUndo,
-          expiresAt: Date.now() + UNDO_WINDOW_MS,
+          reason: moveOpts.recordUndo,
+          expiresAt: this.nowFn() + UNDO_WINDOW_MS,
         };
       } else {
         this.undoWindow = null;
       }
+      if (moveOpts.eventType === "undo") {
+        this.pushEvent("undo", source, {
+          sceneId: scene.id,
+          sceneTitle: scene.title,
+          cueId: cue.id,
+          mark: cue.mark,
+        });
+      }
       if (scene.id !== prevSceneId) {
-        this.sceneEnteredElapsedMs = this.elapsedMs();
+        this.sceneEnteredDisplayMs = this.elapsedMs();
         this.pushEvent("scene", source, {
           sceneId: scene.id,
           sceneTitle: scene.title,
           cueId: cue.id,
           mark: cue.mark,
         });
-      } else {
+      } else if (moveOpts.eventType !== "undo") {
         this.pushEvent("cue", source, {
           sceneId: scene.id,
           sceneTitle: scene.title,
@@ -398,7 +448,7 @@ export class PresenterSession {
 
     switch (action) {
       case "next":
-        moveTo(this.globalCueIdx + 1, opts.undoReason);
+        moveTo(this.globalCueIdx + 1, { recordUndo: opts.undoReason });
         break;
       case "prev":
         moveTo(this.globalCueIdx - 1);
@@ -406,7 +456,7 @@ export class PresenterSession {
       case "next_scene": {
         const curSceneIdx = this.currentEntry().scene.index;
         const target = this.flatCues.findIndex((e) => e.scene.index === curSceneIdx + 1);
-        if (target >= 0) moveTo(target, opts.undoReason);
+        if (target >= 0) moveTo(target, { recordUndo: opts.undoReason });
         break;
       }
       case "prev_scene": {
@@ -418,40 +468,41 @@ export class PresenterSession {
         break;
       }
       case "goto_scene": {
-        if (typeof opts.sceneIndex !== "number" || !Number.isInteger(opts.sceneIndex)) {
-          throw new Error('"sceneIndex" must be an integer');
+        if (typeof opts.sceneIndex !== "number" || !Number.isSafeInteger(opts.sceneIndex)) {
+          throw new Error('"sceneIndex" must be a safe integer');
         }
         const target = this.flatCues.findIndex((e) => e.scene.index === opts.sceneIndex);
         if (target < 0) throw new Error(`sceneIndex ${opts.sceneIndex} out of range`);
-        moveTo(target, opts.undoReason);
+        moveTo(target, { recordUndo: opts.undoReason });
         break;
       }
       case "goto_cue": {
-        if (typeof opts.globalCueIndex !== "number" || !Number.isInteger(opts.globalCueIndex)) {
-          throw new Error('"globalCueIndex" must be an integer');
+        if (typeof opts.globalCueIndex !== "number" || !Number.isSafeInteger(opts.globalCueIndex)) {
+          throw new Error('"globalCueIndex" must be a safe integer');
         }
         if (opts.globalCueIndex < 0 || opts.globalCueIndex >= this.flatCues.length) {
           throw new Error(`globalCueIndex ${opts.globalCueIndex} out of range`);
         }
-        moveTo(opts.globalCueIndex, opts.undoReason);
+        moveTo(opts.globalCueIndex, { recordUndo: opts.undoReason });
         break;
       }
       case "toggle_pause": {
         if (this.paused) {
           this.paused = false;
-          this.resumedAt = now;
+          this.displayResumedAt = now;
           this.pushEvent("resume", source);
         } else {
-          this.accumulatedMs = this.elapsedMs(now);
+          this.displayAccumMs = this.elapsedMs(now);
           this.paused = true;
           this.pushEvent("pause", source);
         }
         break;
       }
       case "reset_timer": {
-        this.accumulatedMs = 0;
-        this.resumedAt = now;
-        this.sceneEnteredElapsedMs = 0;
+        // Resets ONLY the display pacing timer — monotonic `recordingElapsedMs` stays untouched!
+        this.displayAccumMs = 0;
+        this.displayResumedAt = now;
+        this.sceneEnteredDisplayMs = 0;
         const { scene, cue } = this.currentEntry();
         this.pushEvent("reset_timer", source, {
           sceneId: scene.id,
@@ -473,24 +524,11 @@ export class PresenterSession {
         break;
       }
       case "undo": {
+        // Enforce strict undo-window contract: never silently fall back to `prev` after expiry!
         if (this.undoWindow && now < this.undoWindow.expiresAt) {
           const prev = this.undoWindow.prevGlobalCueIdx;
           this.undoWindow = null;
-          this.globalCueIdx = Math.max(0, Math.min(this.flatCues.length - 1, prev));
-          const { scene, cue } = this.currentEntry();
-          this.pushEvent("undo", source, {
-            sceneId: scene.id,
-            sceneTitle: scene.title,
-            cueId: cue.id,
-          });
-        } else if (this.globalCueIdx > 0) {
-          this.globalCueIdx -= 1;
-          const { scene, cue } = this.currentEntry();
-          this.pushEvent("undo", source, {
-            sceneId: scene.id,
-            sceneTitle: scene.title,
-            cueId: cue.id,
-          });
+          moveTo(prev, { eventType: "undo" });
         }
         break;
       }
@@ -534,13 +572,28 @@ export class PresenterSession {
     return this.snapshot();
   }
 
+  /**
+   * Persist final stop event BEFORE marking stopped so a transient filesystem failure
+   * leaves the session recoverable rather than silently discarded!
+   */
   stop(source: PresenterTimelineEvent["source"] = "ui"): PresenterStateSnapshot {
     if (!this.stopped) {
-      this.accumulatedMs = this.elapsedMs();
-      this.paused = true;
-      this.stopped = true;
-      this.pushEvent("stop", source);
-      this.flushTimeline();
+      const now = this.nowFn();
+      const prevAccum = this.displayAccumMs;
+      const prevPaused = this.paused;
+      const prevLen = this.events.length;
+      try {
+        this.displayAccumMs = this.elapsedMs(now);
+        this.paused = true;
+        this.pushEvent("stop", source);
+        this.flushTimeline();
+        this.stopped = true;
+      } catch (err) {
+        this.displayAccumMs = prevAccum;
+        this.paused = prevPaused;
+        this.events.length = prevLen;
+        throw err;
+      }
     }
     return this.snapshot();
   }
@@ -549,10 +602,26 @@ export class PresenterSession {
     return this.events;
   }
 
+  /** Revalidate canonical `presenter/runs/<runId>` BEFORE every write (fail closed on redirect/deletion!). */
+  private assertCanonicalRunDir(): string {
+    const resolved = resolveCanonicalPresenterDir(
+      this.projectDir,
+      ["presenter", "runs", this.runId],
+      { create: false },
+    );
+    if (!resolved || resolved !== this.runDir) {
+      throw new Error(
+        `presenter run directory "${this.runDirRel}" is missing or no longer canonical`,
+      );
+    }
+    return resolved;
+  }
+
   flushTimeline(): void {
-    const totalMs = this.elapsedMs();
+    const dir = this.assertCanonicalRunDir();
+    const recMs = this.recordingElapsedMs();
     atomicWriteFile(
-      path.join(this.runDir, "timeline.json"),
+      path.join(dir, "timeline.json"),
       `${JSON.stringify(
         {
           schema: 1,
@@ -560,31 +629,30 @@ export class PresenterSession {
           project: this.deck.project,
           storyboardVersion: this.deck.storyboardVersion,
           voVersion: this.deck.voVersion,
-          totalElapsedMs: totalMs,
+          totalElapsedMs: recMs,
+          displayElapsedMs: this.elapsedMs(),
           events: this.events,
         },
         null,
         2,
       )}\n`,
     );
+    atomicWriteFile(path.join(dir, "chapters.vtt"), renderChaptersVtt(this.events, recMs));
     atomicWriteFile(
-      path.join(this.runDir, "chapters.vtt"),
-      renderChaptersVtt(this.events, totalMs),
-    );
-    atomicWriteFile(
-      path.join(this.runDir, "session-notes.md"),
+      path.join(dir, "session-notes.md"),
       renderSessionNotesMd(this.deck, this.runId, this.events),
     );
   }
 
   snapshot(): PresenterStateSnapshot {
-    const now = Date.now();
+    const now = this.nowFn();
     if (this.undoWindow && now >= this.undoWindow.expiresAt) {
       this.undoWindow = null;
     }
     const { scene, cue } = this.currentEntry();
     const nextEntry = this.flatCues[this.globalCueIdx + 1] ?? null;
-    const elapsed = this.elapsedMs(now);
+    const display = this.elapsedMs(now);
+    const recording = this.recordingElapsedMs(now);
     const cuts = this.events.filter((e) => e.type === "cut_marker");
     return {
       active: true,
@@ -602,8 +670,9 @@ export class PresenterSession {
       overlays: this.overlays,
       autoProceed: this.autoProceed,
       paused: this.paused,
-      elapsedMs: elapsed,
-      sceneElapsedMs: Math.max(0, elapsed - this.sceneEnteredElapsedMs),
+      elapsedMs: display,
+      sceneElapsedMs: Math.max(0, display - this.sceneEnteredDisplayMs),
+      recordingElapsedMs: recording,
       snapshotAt: now,
       undoWindow: this.undoWindow ? { ...this.undoWindow } : null,
       cutCount: cuts.length,
@@ -619,30 +688,101 @@ export class PresenterSession {
   }
 }
 
-/** Runtime-scoped coordinator managing the active PresenterSession & publishing SSE state updates. */
+/**
+ * Runtime-scoped coordinator managing the active PresenterSession with strict async
+ * serialization (`withLock`) so concurrent start/stop/hotkey mutations NEVER race or orphan!
+ */
 export class PresenterManager {
   private session: PresenterSession | undefined;
   private readonly bus: EventBus;
-  private stopExternalHooks: (() => Promise<void>) | undefined;
+  private cleanupHooks: (() => Promise<void>)[] = [];
+  private tail: Promise<unknown> = Promise.resolve();
 
   constructor(bus: EventBus) {
     this.bus = bus;
   }
 
   registerCleanup(fn: () => Promise<void>): void {
-    this.stopExternalHooks = fn;
+    this.cleanupHooks.push(fn);
+  }
+
+  /** Serialize any async lifecycle mutation (start, stop, hotkeys, browser attach/detach). */
+  withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(fn, fn);
+    this.tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   active(): PresenterSession | undefined {
     return this.session;
   }
 
-  async start(opts: StartSessionOptions): Promise<PresenterStateSnapshot> {
-    await this.stop("system");
-    this.session = new PresenterSession(opts);
-    const snap = this.session.snapshot();
-    this.publishState(snap, `started live presenter (${snap.runId})`);
-    return snap;
+  private async runCleanupHooks(): Promise<void> {
+    for (const hook of this.cleanupHooks) {
+      await hook().catch(() => {});
+    }
+  }
+
+  private async stopUnlocked(
+    source: PresenterTimelineEvent["source"],
+    opts: { forceClearOnFlushError?: boolean } = {},
+  ): Promise<{ stopped: boolean; runId?: string; runDirRel?: string }> {
+    const target = this.session;
+    if (!target) {
+      await this.runCleanupHooks();
+      return { stopped: false };
+    }
+    await this.runCleanupHooks();
+    target.setHotkeysActive(false);
+    target.setBrowserStatus(false);
+    let finalSnap: PresenterStateSnapshot;
+    try {
+      finalSnap = target.stop(source);
+    } catch (err) {
+      if (opts.forceClearOnFlushError) {
+        this.session = undefined;
+        this.bus.publish(
+          "presenter.state",
+          {
+            active: false,
+            runId: target.runId,
+            runDirRel: target.runDirRel,
+            error: (err as Error).message,
+            message: `stopped live presenter (${target.runId}) with save warning`,
+          },
+          target.deck.project,
+        );
+        return { stopped: true, runId: target.runId, runDirRel: target.runDirRel };
+      }
+      throw err;
+    }
+    this.session = undefined;
+    this.bus.publish(
+      "presenter.state",
+      {
+        active: false,
+        runId: finalSnap.runId,
+        runDirRel: finalSnap.runDirRel,
+        by: source === "ui" ? "panel" : source,
+        message: `stopped live presenter (${finalSnap.runId})`,
+      },
+      finalSnap.project,
+    );
+    return { stopped: true, runId: finalSnap.runId, runDirRel: finalSnap.runDirRel };
+  }
+
+  start(opts: StartSessionOptions): Promise<PresenterStateSnapshot> {
+    return this.withLock(async () => {
+      await this.stopUnlocked("system", { forceClearOnFlushError: true });
+      const created = new PresenterSession(opts);
+      this.session = created;
+      const snap = created.snapshot();
+      this.publishState(snap, `started live presenter (${snap.runId})`);
+      return snap;
+    });
   }
 
   navigate(
@@ -658,32 +798,11 @@ export class PresenterManager {
     return snap;
   }
 
-  async stop(source: PresenterTimelineEvent["source"] = "ui"): Promise<{
-    stopped: boolean;
-    runId?: string;
-    runDirRel?: string;
-  }> {
-    if (this.stopExternalHooks) {
-      await this.stopExternalHooks().catch(() => {});
-    }
-    const s = this.session;
-    if (!s) return { stopped: false };
-    this.session = undefined;
-    s.setHotkeysActive(false);
-    s.setBrowserStatus(false);
-    const finalSnap = s.stop(source);
-    this.bus.publish(
-      "presenter.state",
-      {
-        active: false,
-        runId: finalSnap.runId,
-        runDirRel: finalSnap.runDirRel,
-        by: source === "ui" ? "panel" : source,
-        message: `stopped live presenter (${finalSnap.runId})`,
-      },
-      finalSnap.project,
-    );
-    return { stopped: true, runId: finalSnap.runId, runDirRel: finalSnap.runDirRel };
+  stop(
+    source: PresenterTimelineEvent["source"] = "ui",
+    opts?: { forceClearOnFlushError?: boolean },
+  ): Promise<{ stopped: boolean; runId?: string; runDirRel?: string }> {
+    return this.withLock(() => this.stopUnlocked(source, opts));
   }
 
   publishCurrent(message?: string): void {

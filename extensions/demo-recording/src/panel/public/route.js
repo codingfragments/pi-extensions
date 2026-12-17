@@ -10,6 +10,7 @@ export const SCREENS = [
   "voice",
   "annotations",
   "render",
+  "presenter",
   "config",
   "projects",
   "feedback",

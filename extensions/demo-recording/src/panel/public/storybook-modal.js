@@ -1,7 +1,7 @@
 // Manual Storybook Export & Cue-Polish modal (Item 36, R4-7).
 // Opened from Storyboard and Render tabs so top-level control counts stay minimal.
 import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
-import { Modal, api, post } from "./core.js";
+import { Modal, api, post, token } from "./core.js";
 import { confirmCost } from "./cost.js";
 import { confirmAsk, errorToast, toast } from "./dialog.js";
 
@@ -173,6 +173,21 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
     setCueV(nextCue);
   };
 
+  const openPresenter = (layout) => {
+    const qs = new URLSearchParams({ popout: "1", layout });
+    if (deck?.storyboardVersion) qs.set("sb", String(deck.storyboardVersion));
+    const url = `${location.pathname}?token=${encodeURIComponent(token)}#/presenter?${qs.toString()}`;
+    const features =
+      layout === "strip"
+        ? "popup=yes,width=1400,height=175,resizable=yes"
+        : "popup=yes,width=440,height=820,resizable=yes";
+    const win = window.open(url, `demo-rec-presenter-${layout}`, features);
+    if (!win) {
+      location.hash = `#/presenter?layout=${encodeURIComponent(layout)}`;
+      onClose?.();
+    }
+  };
+
   return html`<${Modal} title="Manual storybook & cue cards" size="large" onClose=${onClose}>
     <div class="ds-stack" data-storybook-modal>
       ${state.loading && !data ? html`<p class="ds-small ds-muted">Compiling presenter deck…</p>` : null}
@@ -241,6 +256,8 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
                 <label class="ds-row-flex ds-small"><input type="checkbox" checked=${wantHtml} onChange=${(e) => setWantHtml(e.target.checked)} /> Self-contained HTML (printable + inline screenshots)</label>
                 <label class="ds-row-flex ds-small"><input type="checkbox" checked=${wantMd} onChange=${(e) => setWantMd(e.target.checked)} /> Markdown + assets zip (Notion / Obsidian / Git)</label>
                 <span class="ds-grow"></span>
+                <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="open-presenter-strip" disabled=${!deckMatchesSelection} title="Pop out a ~15%-height wide teleprompter bar beside your recording window" onClick=${() => openPresenter("strip")}>Live presenter · Strip ↗</button>
+                <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="open-presenter-sidebar" disabled=${!deckMatchesSelection} title="Pop out a narrow vertical presenter sidebar" onClick=${() => openPresenter("sidebar")}>Sidebar ↗</button>
                 <button class="ds-btn ds-btn--primary" type="button" data-act="run-storybook-export" disabled=${busy || !deckMatchesSelection} onClick=${runExport}>
                   ${busy ? "Exporting…" : "Export storybook"}
                 </button>

@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractLocalAttachments } from "./attachments.ts";
 import { loadConfig, type ConfigOverrides } from "./config.ts";
@@ -249,10 +249,12 @@ export async function runCli(argv: string[]): Promise<void> {
 
   if (command === "present") {
     const fileArg = positionals[0];
-    const rawText =
-      fileArg && fileArg !== "-" ? readFileSync(fileArg, "utf8") : await readStdin();
+    const fromFile = Boolean(fileArg && fileArg !== "-");
+    const resolvedFile = fromFile ? resolve(fileArg!) : undefined;
+    const rawText = resolvedFile ? readFileSync(resolvedFile, "utf8") : await readStdin();
     const spec = validateBriefingSpec(JSON.parse(rawText));
-    const { spec: rewritten, attachments } = extractLocalAttachments(spec, process.cwd());
+    const mediaBaseDir = resolvedFile ? dirname(resolvedFile) : process.cwd();
+    const { spec: rewritten, attachments } = extractLocalAttachments(spec, mediaBaseDir);
     const created = await client.create(rewritten, { sessionId, harness, attachments });
     if (asJson) {
       console.log(JSON.stringify(created));

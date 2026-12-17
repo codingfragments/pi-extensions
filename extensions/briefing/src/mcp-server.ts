@@ -85,6 +85,7 @@ export function resolveHoldStrategy(options: {
   supportsElicitation: boolean;
   configuredHold?: HoldMode;
   configuredMaxWaitSecs?: number;
+  requestedWaitSecs?: number;
 }): { hold: Exclude<HoldMode, "auto">; maxWaitSecs: number; profile: ClientProfile } {
   const profile = matchClientProfile(options.clientName);
   const requested = options.configuredHold && options.configuredHold !== "auto"
@@ -96,11 +97,15 @@ export function resolveHoldStrategy(options: {
     hold = "progress";
   }
 
-  const defaultMax =
+  const defaultCeiling =
     hold === "elicitation" && profile.elicitationMaxWaitSecs
       ? profile.elicitationMaxWaitSecs
       : profile.maxWaitSecs;
-  const maxWaitSecs = options.configuredMaxWaitSecs ?? defaultMax;
+  const ceiling = options.configuredMaxWaitSecs ?? defaultCeiling;
+  const maxWaitSecs =
+    options.requestedWaitSecs !== undefined
+      ? Math.max(1, Math.min(Math.floor(options.requestedWaitSecs), ceiling))
+      : ceiling;
   return { hold, maxWaitSecs, profile };
 }
 
@@ -227,32 +232,55 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
   async function waitWithElicitation(
     briefingId: string,
     url: string | undefined,
-    maxWaitMs: number,
+    deadlineMs: number,
+    fallbackCapMs: number,
     progressToken: string | number | undefined,
+    relatedRequestId: string | number | undefined,
     sendNotification: (notification: { method: "notifications/progress"; params: { progressToken: string | number; progress: number; message?: string } }) => Promise<void>,
     signal?: AbortSignal,
   ): Promise<BriefingOutcome> {
+    const remaining = Math.max(0, deadlineMs - Date.now());
+    if (remaining <= 0) {
+      return { briefingId, status: "pending", ...(url ? { url } : {}) };
+    }
+
     const waitAbort = new AbortController();
-    const onOuterAbort = () => waitAbort.abort();
+    const elicitAbort = new AbortController();
+    const onOuterAbort = () => {
+      waitAbort.abort();
+      elicitAbort.abort();
+    };
+    if (signal?.aborted) {
+      onOuterAbort();
+      return { briefingId, status: "pending", ...(url ? { url } : {}) };
+    }
     signal?.addEventListener("abort", onOuterAbort, { once: true });
 
-    const waitPromise = options.backend.wait(briefingId, maxWaitMs, waitAbort.signal);
+    const waitPromise = options.backend.wait(briefingId, remaining, waitAbort.signal);
     const elicitPromise = server
-      .elicitInput({
-        message: url
-          ? `Briefing is open at ${url}. Review and click Submit in the browser (decline here to cancel the briefing).`
-          : `Briefing ${briefingId} is open. Review and click Submit in the browser (decline here to cancel).`,
-        requestedSchema: {
-          type: "object",
-          properties: {
-            submitted: {
-              type: "boolean",
-              title: "Submitted in browser",
-              description: "Confirm once you have clicked Submit in the browser.",
+      .elicitInput(
+        {
+          mode: "form",
+          message: url
+            ? `Briefing is open at ${url}. Review and click Submit in the browser (decline here to cancel the briefing).`
+            : `Briefing ${briefingId} is open. Review and click Submit in the browser (decline here to cancel).`,
+          requestedSchema: {
+            type: "object",
+            properties: {
+              submitted: {
+                type: "boolean",
+                title: "Submitted in browser",
+                description: "Confirm once you have clicked Submit in the browser.",
+              },
             },
           },
         },
-      })
+        {
+          signal: elicitAbort.signal,
+          timeout: remaining,
+          ...(relatedRequestId !== undefined ? { relatedRequestId } : {}),
+        },
+      )
       .then((res) => ({ kind: "elicit" as const, res }))
       .catch((err) => ({ kind: "elicit_error" as const, err }));
 
@@ -263,43 +291,34 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
       ]);
 
       if (winner.kind === "wait") {
+        elicitAbort.abort();
         return winner.outcome;
+      }
+
+      waitAbort.abort();
+
+      if (signal?.aborted) {
+        return { briefingId, status: "pending", ...(url ? { url } : {}) };
       }
 
       if (winner.kind === "elicit") {
         if (winner.res.action === "decline" || winner.res.action === "cancel") {
-          waitAbort.abort();
           return await options.backend.cancel(briefingId);
         }
-        // User accepted prompt: check if browser already submitted, else wait briefly with progress.
         const current = await options.backend.getOutcome(briefingId);
-        if (current.status !== "pending") {
-          waitAbort.abort();
-          return current;
-        }
-        waitAbort.abort();
-        return await waitWithProgress(
-          briefingId,
-          Math.min(maxWaitMs, 280_000),
-          true,
-          progressToken,
-          sendNotification,
-          signal,
-        );
+        if (current.status !== "pending") return current;
+        const left = Math.max(0, Math.min(deadlineMs - Date.now(), fallbackCapMs));
+        if (left <= 0) return current;
+        return await waitWithProgress(briefingId, left, true, progressToken, sendNotification, signal);
       }
 
-      // Elicitation failed/unsupported at runtime — fall back to progress wait.
-      waitAbort.abort();
-      return await waitWithProgress(
-        briefingId,
-        Math.min(maxWaitMs, 280_000),
-        true,
-        progressToken,
-        sendNotification,
-        signal,
-      );
+      // Elicitation failed or timed out — fall back to remaining bounded progress wait.
+      const left = Math.max(0, Math.min(deadlineMs - Date.now(), fallbackCapMs));
+      if (left <= 0) return { briefingId, status: "pending", ...(url ? { url } : {}) };
+      return await waitWithProgress(briefingId, left, true, progressToken, sendNotification, signal);
     } finally {
       waitAbort.abort();
+      elicitAbort.abort();
       signal?.removeEventListener("abort", onOuterAbort);
     }
   }
@@ -363,29 +382,41 @@ export function createBriefingMcpServer(options: CreateMcpServerOptions): Server
 
         const clientVersion = server.getClientVersion();
         const clientCaps = server.getClientCapabilities();
-        const supportsElicitation = Boolean(clientCaps && "elicitation" in clientCaps && clientCaps.elicitation);
+        const supportsElicitation = Boolean(
+          clientCaps &&
+            "elicitation" in clientCaps &&
+            clientCaps.elicitation &&
+            typeof clientCaps.elicitation === "object" &&
+            "form" in clientCaps.elicitation &&
+            Boolean((clientCaps.elicitation as { form?: unknown }).form),
+        );
         const requestedWaitSecs =
           typeof args.waitSeconds === "number" && Number.isFinite(args.waitSeconds) && args.waitSeconds > 0
             ? Math.floor(args.waitSeconds)
-            : options.maxWaitSecs;
+            : undefined;
 
         const strategy = resolveHoldStrategy({
           clientName: clientVersion?.name,
           supportsElicitation,
           configuredHold: options.holdMode,
-          configuredMaxWaitSecs: requestedWaitSecs,
+          configuredMaxWaitSecs: options.maxWaitSecs,
+          requestedWaitSecs,
         });
 
         const progressToken = request.params._meta?.progressToken;
         const maxWaitMs = strategy.maxWaitSecs * 1000;
+        const deadlineMs = Date.now() + maxWaitMs;
+        const fallbackCapMs = strategy.profile.maxWaitSecs * 1000;
 
         let outcome: BriefingOutcome;
         if (strategy.hold === "elicitation") {
           outcome = await waitWithElicitation(
             briefingId,
             existing.url,
-            maxWaitMs,
+            deadlineMs,
+            fallbackCapMs,
             progressToken,
+            extra.requestId,
             (n) => extra.sendNotification(n),
             extra.signal,
           );

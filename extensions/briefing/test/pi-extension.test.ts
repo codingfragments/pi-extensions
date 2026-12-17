@@ -20,7 +20,12 @@ type RecordedSentMessage = {
   options?: { triggerTurn?: boolean; deliverAs?: string };
 };
 
-function createMockPiHost(sessionId: string, initialEntries: SessionEntry[] = []) {
+function createMockPiHost(
+  sessionId: string,
+  initialEntries: SessionEntry[] = [],
+  options: { persistSentMessages?: boolean } = {},
+) {
+  const persistSentMessages = options.persistSentMessages ?? true;
   const events = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const tools = new Map<string, Record<string, unknown>>();
   const commands = new Map<string, { description: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
@@ -73,8 +78,20 @@ function createMockPiHost(sessionId: string, initialEntries: SessionEntry[] = []
         data,
       } as SessionEntry);
     },
-    sendMessage(message: RecordedSentMessage["message"], options?: RecordedSentMessage["options"]) {
-      sentMessages.push({ message, options });
+    sendMessage(message: RecordedSentMessage["message"], msgOptions?: RecordedSentMessage["options"]) {
+      sentMessages.push({ message, options: msgOptions });
+      if (persistSentMessages) {
+        entries.push({
+          type: "custom_message",
+          id: `m-${entries.length}`,
+          parentId: null,
+          timestamp: new Date().toISOString(),
+          customType: message.customType,
+          content: message.content,
+          display: Boolean(message.display),
+          details: message.details,
+        } as unknown as SessionEntry);
+      }
     },
     sendUserMessage(text: string) {
       sentUserMessages.push(text);
@@ -318,6 +335,123 @@ describe("Pi non-blocking briefing extension", () => {
       assert.equal(host.statuses.get("briefing"), undefined);
     } finally {
       await host.emit("session_shutdown");
+      await hub.close();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reconciles immediate completions before SSE connects, survives unpersisted followUp on crash, and preserves feedback if submit beats /brief-cancel", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "briefing-races-"));
+    const hub = await BriefingHub.start({
+      stateDir,
+      bind: "127.0.0.1",
+      port: 0,
+      enableMcp: false,
+    });
+    const config = loadConfig({ stateDir, hubUrl: hub.meta.origin, openBrowser: false, env: {} });
+
+    try {
+      // 1. Immediate completion right after create (before SSE connects) -> SSE onReady reconciles it!
+      const hostFast = createMockPiHost("sess-fast", [], { persistSentMessages: false });
+      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(hostFast.pi);
+      await hostFast.emit("session_start", { reason: "new" });
+      const toolFast = hostFast.tools.get("brief_user") as {
+        execute: (...args: unknown[]) => Promise<{ details: { briefingId: string } }>;
+      };
+      const fastCreated = await toolFast.execute("c-fast", sampleBriefingInput("Instant"), undefined, undefined, hostFast.ctx);
+      // Complete synchronously immediately after execute returns (SSE handshake hasn't finished yet)
+      hub.store.complete(fastCreated.details.briefingId, {
+        questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Fast" }],
+        annotations: [],
+        notes: ["Instant note"],
+      });
+      await waitFor(() => hostFast.sentMessages.length === 1);
+      assert.equal(hostFast.sentMessages[0].message.customType, FEEDBACK_MESSAGE_TYPE);
+      await hostFast.emit("session_shutdown");
+
+      // 2. Because hostFast did NOT persist the queued followUp before exiting, resuming sess-fast MUST redeliver it!
+      const hostRecovered = createMockPiHost("sess-fast", hostFast.entries, { persistSentMessages: true });
+      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(hostRecovered.pi);
+      await hostRecovered.emit("session_start", { reason: "resume" });
+      assert.equal(hostRecovered.sentMessages.length, 1);
+      assert.equal(hostRecovered.sentMessages[0].message.customType, FEEDBACK_MESSAGE_TYPE);
+      await hostRecovered.emit("session_shutdown");
+
+      // 3. Submit beats /brief-cancel -> /brief-cancel must deliver completed feedback, NOT cancel!
+      const hostRace = createMockPiHost("sess-race");
+      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(hostRace.pi);
+      await hostRace.emit("session_start", { reason: "new" });
+      const toolRace = hostRace.tools.get("brief_user") as typeof toolFast;
+      const raceCreated = await toolRace.execute("c-race", sampleBriefingInput("Race"), undefined, undefined, hostRace.ctx);
+      // Complete on store right before /brief-cancel runs
+      hub.store.complete(raceCreated.details.briefingId, {
+        questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Won race" }],
+        annotations: [],
+        notes: ["Winner"],
+      });
+      await hostRace.commands.get("brief-cancel")!.handler(raceCreated.details.briefingId, hostRace.ctx);
+      assert.equal(hostRace.sentMessages.length, 1);
+      assert.equal(hostRace.sentMessages[0].message.customType, FEEDBACK_MESSAGE_TYPE);
+      assert.match(hostRace.sentMessages[0].message.content, /Winner/);
+      await hostRace.emit("session_shutdown");
+    } finally {
+      await hub.close();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains pending briefings across transient resume failures and clears widget on TTL expiration", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "briefing-transient-"));
+    // Start a hub, create a briefing, shut hub down so resume sees a transient failure
+    let hub = await BriefingHub.start({ stateDir, bind: "127.0.0.1", port: 0, enableMcp: false });
+    const port = hub.meta.port;
+    const origin = hub.meta.origin;
+    const config = loadConfig({ stateDir, hubUrl: origin, openBrowser: false, env: {} });
+
+    try {
+      const host1 = createMockPiHost("sess-transient");
+      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(host1.pi);
+      await host1.emit("session_start", { reason: "new" });
+      const tool1 = host1.tools.get("brief_user") as {
+        execute: (...args: unknown[]) => Promise<{ details: { briefingId: string } }>;
+      };
+      const created = await tool1.execute("c-tr", sampleBriefingInput("Transient"), undefined, undefined, host1.ctx);
+      await host1.emit("session_shutdown");
+
+      // Stop hub so initial resume query fails transiently
+      await hub.close();
+
+      const host2 = createMockPiHost("sess-transient", host1.entries);
+      createBriefingExtension({ config, hubClient: new HubClient(config), openBrowser: () => true })(host2.pi);
+      await host2.emit("session_start", { reason: "resume" });
+      // Must still keep briefing tracked while hub is unreachable
+      assert.equal(host2.statuses.get("briefing"), "Briefing: 1 open");
+
+      // Bring hub back on the same port and complete the briefing -> SSE reconnect reconciles & delivers!
+      hub = await BriefingHub.start({ stateDir, bind: "127.0.0.1", port, enableMcp: false });
+      hub.store.complete(created.details.briefingId, {
+        questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Back online" }],
+        annotations: [],
+        notes: ["Recovered after outage"],
+      });
+
+      await waitFor(() => host2.sentMessages.length === 1, 3_500);
+      assert.equal(host2.sentMessages[0].message.customType, FEEDBACK_MESSAGE_TYPE);
+      assert.match(host2.sentMessages[0].message.content, /Recovered after outage/);
+      assert.equal(host2.statuses.get("briefing"), undefined);
+
+      // TTL expiration clears active widget without triggering an LLM turn
+      const tool2 = host2.tools.get("brief_user") as typeof tool1;
+      await tool2.execute("c-exp", sampleBriefingInput("Expiring"), undefined, undefined, host2.ctx);
+      assert.equal(host2.statuses.get("briefing"), "Briefing: 1 open");
+      await new Promise((r) => setTimeout(r, 100));
+      hub.store.sweep(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      await waitFor(() => host2.statuses.get("briefing") === undefined);
+      // Only the first completed feedback triggered a message; expiry stays quiet
+      assert.equal(host2.sentMessages.length, 1);
+
+      await host2.emit("session_shutdown");
+    } finally {
       await hub.close();
       rmSync(stateDir, { recursive: true, force: true });
     }

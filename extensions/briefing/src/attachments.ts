@@ -29,13 +29,36 @@ export type AttachmentPayload = {
   base64: string;
 };
 
-const MD_IMAGE_RE = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g;
+const MD_IMAGE_RE = /!\[([^\]]*)\]\((<[^>\n]+>|[^)\s]+)(?:\s+"([^"]*)")?\)/g;
+const FENCED_BLOCK_RE = /(^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\2[ \t]*$)/gm;
+
+function stripQueryAndHash(raw: string): string {
+  return raw.split(/[?#]/, 1)[0];
+}
 
 function isLocalMediaRef(rawUrl: string): boolean {
   if (!rawUrl) return false;
-  if (/^(https?:|data:|mailto:|#|\/briefing\/)/i.test(rawUrl)) return false;
-  const ext = extname(rawUrl.split("?")[0]).toLowerCase();
+  if (/^(https?:|data:|mailto:|#|\/briefing\/|__BRIEFING_MEDIA__\/)/i.test(rawUrl)) return false;
+  const ext = extname(stripQueryAndHash(rawUrl)).toLowerCase();
   return ext in MIME_BY_EXT;
+}
+
+function rewriteNonCodeMarkdown(
+  text: string,
+  rewriteSegment: (segment: string) => string,
+): string {
+  // Split around fenced code blocks so examples inside ```markdown ... ``` are untouched.
+  let out = "";
+  let lastIndex = 0;
+  FENCED_BLOCK_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = FENCED_BLOCK_RE.exec(text)) !== null) {
+    out += rewriteSegment(text.slice(lastIndex, match.index));
+    out += match[0];
+    lastIndex = match.index + match[0].length;
+  }
+  out += rewriteSegment(text.slice(lastIndex));
+  return out;
 }
 
 function rewriteMarkdownRefs(
@@ -45,43 +68,46 @@ function rewriteMarkdownRefs(
   seenByPath: Map<string, StagedAttachment>,
   totalBytesRef: { total: number },
 ): string {
-  return text.replace(MD_IMAGE_RE, (full, alt: string, rawTarget: string, title: string | undefined) => {
-    const cleanTarget = rawTarget.replace(/^<|>$/g, "");
-    if (!isLocalMediaRef(cleanTarget)) return full;
+  return rewriteNonCodeMarkdown(text, (segment) =>
+    segment.replace(MD_IMAGE_RE, (full, alt: string, rawTarget: string, title: string | undefined) => {
+      const unwrapped = rawTarget.replace(/^<|>$/g, "");
+      if (!isLocalMediaRef(unwrapped)) return full;
 
-    const absPath = isAbsolute(cleanTarget) ? cleanTarget : resolve(cwd, cleanTarget);
-    if (!existsSync(absPath)) return full;
+      const cleanPath = stripQueryAndHash(unwrapped);
+      const absPath = isAbsolute(cleanPath) ? cleanPath : resolve(cwd, cleanPath);
+      if (!existsSync(absPath)) return full;
 
-    const stat = statSync(absPath);
-    if (!stat.isFile()) return full;
-    if (stat.size > MAX_ATTACHMENT_BYTES) {
-      throw new Error(
-        `Attachment ${cleanTarget} is ${stat.size} bytes; maximum per file is ${MAX_ATTACHMENT_BYTES} bytes`,
-      );
-    }
-
-    let staged = seenByPath.get(absPath);
-    if (!staged) {
-      totalBytesRef.total += stat.size;
-      if (totalBytesRef.total > MAX_TOTAL_ATTACHMENTS_BYTES) {
+      const stat = statSync(absPath);
+      if (!stat.isFile()) return full;
+      if (stat.size > MAX_ATTACHMENT_BYTES) {
         throw new Error(
-          `Total attachments exceed ${MAX_TOTAL_ATTACHMENTS_BYTES} bytes`,
+          `Attachment ${cleanPath} is ${stat.size} bytes; maximum per file is ${MAX_ATTACHMENT_BYTES} bytes`,
         );
       }
-      const data = readFileSync(absPath);
-      const ext = extname(absPath).toLowerCase();
-      const hash = createHash("sha256").update(data).digest("hex").slice(0, 16);
-      staged = {
-        name: `${hash}${ext}`,
-        mime: MIME_BY_EXT[ext],
-        data,
-      };
-      seenByPath.set(absPath, staged);
-    }
 
-    const rewrittenUrl = `${briefingPathPrefix}/${staged.name}`;
-    return title ? `![${alt}](${rewrittenUrl} "${title}")` : `![${alt}](${rewrittenUrl})`;
-  });
+      let staged = seenByPath.get(absPath);
+      if (!staged) {
+        totalBytesRef.total += stat.size;
+        if (totalBytesRef.total > MAX_TOTAL_ATTACHMENTS_BYTES) {
+          throw new Error(
+            `Total attachments exceed ${MAX_TOTAL_ATTACHMENTS_BYTES} bytes`,
+          );
+        }
+        const data = readFileSync(absPath);
+        const ext = extname(absPath).toLowerCase();
+        const hash = createHash("sha256").update(data).digest("hex").slice(0, 16);
+        staged = {
+          name: `${hash}${ext}`,
+          mime: MIME_BY_EXT[ext],
+          data,
+        };
+        seenByPath.set(absPath, staged);
+      }
+
+      const rewrittenUrl = `${briefingPathPrefix}/${staged.name}`;
+      return title ? `![${alt}](${rewrittenUrl} "${title}")` : `![${alt}](${rewrittenUrl})`;
+    }),
+  );
 }
 
 function mapSpecStrings(spec: BriefingSpec, fn: (s: string) => string): BriefingSpec {

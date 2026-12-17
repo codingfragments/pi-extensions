@@ -83,7 +83,7 @@ export type StoredBriefing = {
 };
 
 export type BriefingEvent = {
-  type: "created" | "completed" | "cancelled";
+  type: "created" | "completed" | "cancelled" | "expired";
   briefingId: string;
   sessionId?: string;
   harness?: string;
@@ -493,10 +493,21 @@ export class BriefingStore {
           ? now - rec.finishedAt >= this.finishedTtlMs
           : now - rec.createdAt >= this.activeTtlMs;
       if (!expired) continue;
+      const wasActive = rec.status === "active";
       this.records.delete(id);
       rmSync(this.recordPath(id), { force: true });
       rmSync(join(this.mediaDir, id), { recursive: true, force: true });
       removed += 1;
+      if (wasActive) {
+        this.emit({
+          type: "expired",
+          briefingId: id,
+          sessionId: rec.sessionId,
+          harness: rec.harness,
+          status: "cancelled",
+          title: rec.spec.title,
+        });
+      }
     }
     // Remove orphaned media folders
     if (existsSync(this.mediaDir)) {

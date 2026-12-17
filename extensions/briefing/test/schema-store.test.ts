@@ -3,9 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { extractLocalAttachments } from "../src/attachments.ts";
+import { extractLocalAttachments, MAX_TOTAL_ATTACHMENTS_BYTES } from "../src/attachments.ts";
 import { loadConfig } from "../src/config.ts";
+import { MAX_AGENT_CREATE_BYTES } from "../src/hub.ts";
+import { compareSemver, isCompatibleHubVersion } from "../src/hub-client.ts";
 import {
+  MAX_BRIEFING_BYTES,
   validateBriefingSpec,
   validateFeedbackSubmission,
   ValidationError,
@@ -171,7 +174,8 @@ describe("attachments and config", () => {
         chunks: [
           {
             title: "Screenshots",
-            mainPoint: "Local image ![local](shot.png) and remote ![remote](https://example.com/a.png)",
+            mainPoint: "Local image ![local](shot.png?v=1) and remote ![remote](https://example.com/a.png)",
+            details: "```markdown\n![example](shot.png)\n```",
           },
         ],
       });
@@ -180,6 +184,19 @@ describe("attachments and config", () => {
       assert.equal(attachments[0].mime, "image/png");
       assert.match(rewritten.chunks[0].mainPoint, /__BRIEFING_MEDIA__\/[a-f0-9]{16}\.png/);
       assert.match(rewritten.chunks[0].mainPoint, /https:\/\/example\.com\/a\.png/);
+      // Fenced code block example must remain untouched
+      assert.match(rewritten.chunks[0].details!, /!\[example\]\(shot\.png\)/);
+
+      // Hub HTTP body budget must accommodate base64-expanded max attachments + spec
+      assert.ok(
+        MAX_AGENT_CREATE_BYTES >= Math.ceil((MAX_TOTAL_ATTACHMENTS_BYTES * 4) / 3) + MAX_BRIEFING_BYTES,
+      );
+
+      // Semver hub compatibility policy: never downgrade a newer minor/patch, replace older
+      assert.equal(compareSemver("1.0.0", "1.1.0") < 0, true);
+      assert.equal(isCompatibleHubVersion("1.2.0", "1.0.0"), true);
+      assert.equal(isCompatibleHubVersion("0.9.0", "1.0.0"), false);
+      assert.equal(isCompatibleHubVersion("2.0.0", "1.0.0"), false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

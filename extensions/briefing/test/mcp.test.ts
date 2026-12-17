@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { BriefingHub } from "../src/hub.ts";
 import { matchClientProfile, resolveHoldStrategy } from "../src/mcp-server.ts";
 
@@ -62,6 +63,21 @@ describe("MCP client hold profiles", () => {
     });
     assert.equal(claude.hold, "progress");
     assert.equal(claude.maxWaitSecs, 86_400);
+
+    // Caller-provided waitSeconds must be clamped to client's safe ceiling!
+    const cowClamped = resolveHoldStrategy({
+      clientName: "Claude Desktop Cowork",
+      supportsElicitation: false,
+      requestedWaitSecs: 3600,
+    });
+    assert.equal(cowClamped.maxWaitSecs, 50);
+
+    const cowShorter = resolveHoldStrategy({
+      clientName: "Claude Desktop Cowork",
+      supportsElicitation: false,
+      requestedWaitSecs: 15,
+    });
+    assert.equal(cowShorter.maxWaitSecs, 15);
   });
 });
 
@@ -133,8 +149,101 @@ describe("Streamable HTTP MCP (/mcp) integration", () => {
       });
       const cancelled = JSON.parse((cancelRes.content as Array<{ text: string }>)[0].text) as { status: string };
       assert.equal(cancelled.status, "cancelled");
+
+      // 5. Protocol compliance: missing session ID returns 400; unknown/stale session ID returns 404
+      const missingSidRes = await fetch(`${hub.meta.origin}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list", params: {} }),
+      });
+      assert.equal(missingSidRes.status, 400);
+
+      const staleSidRes = await fetch(`${hub.meta.origin}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "mcp-session-id": "stale-session-id" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 100, method: "tools/list", params: {} }),
+      });
+      assert.equal(staleSidRes.status, 404);
     } finally {
       await client.close();
+      await hub.close();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles Codex form elicitation (browser-first completion and decline-to-cancel) and idle exit after abandoned HTTP session", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "briefing-mcp-elicit-"));
+    let idleExited = false;
+    const hub = await BriefingHub.start({
+      stateDir,
+      bind: "127.0.0.1",
+      port: 0,
+      enableMcp: true,
+      onDemand: true,
+      idleExitMs: 350,
+      onIdleShutdown: () => {
+        idleExited = true;
+      },
+    });
+
+    const codexClient = new Client(
+      { name: "codex-cli", version: "1.0.0" },
+      { capabilities: { elicitation: { form: {} } } },
+    );
+    let elicitCount = 0;
+    let elicitAction: "accept" | "decline" = "decline";
+    codexClient.setRequestHandler(ElicitRequestSchema, async () => {
+      elicitCount += 1;
+      if (elicitAction === "decline") {
+        return { action: "decline" };
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      return { action: "accept", content: { submitted: true } };
+    });
+
+    const transport = new StreamableHTTPClientTransport(new URL(`${hub.meta.origin}/mcp`));
+    try {
+      await codexClient.connect(transport);
+
+      // Decline elicitation -> cancels the briefing cleanly
+      const c1 = JSON.parse(
+        ((await codexClient.callTool({ name: "brief_user", arguments: sampleArgs("Elicit Decline") })).content as Array<{ text: string }>)[0].text,
+      ) as { briefingId: string };
+      elicitAction = "decline";
+      const r1 = JSON.parse(
+        ((await codexClient.callTool({ name: "await_briefing", arguments: { briefingId: c1.briefingId } })).content as Array<{ text: string }>)[0].text,
+      ) as { status: string };
+      assert.equal(r1.status, "cancelled");
+      assert.ok(elicitCount >= 1);
+
+      // Browser-first completion while elicitation is pending -> returns completed feedback immediately
+      const c2 = JSON.parse(
+        ((await codexClient.callTool({ name: "brief_user", arguments: sampleArgs("Elicit Browser First") })).content as Array<{ text: string }>)[0].text,
+      ) as { briefingId: string };
+      elicitAction = "accept";
+      const waitP = codexClient.callTool({ name: "await_briefing", arguments: { briefingId: c2.briefingId } });
+      setTimeout(() => {
+        hub.store.complete(c2.briefingId, {
+          questions: [{ question: "Which track?", section: "Decision", selected: ["Fast track"], answer: "Browser won" }],
+          annotations: [],
+          notes: ["Submitted in browser"],
+        });
+      }, 40);
+      const r2 = JSON.parse(((await waitP).content as Array<{ text: string }>)[0].text) as {
+        status: string;
+        feedback: { notes: string[] };
+      };
+      assert.equal(r2.status, "completed");
+      assert.equal(r2.feedback.notes[0], "Submitted in browser");
+
+      // Close client WITHOUT calling terminateSession() (abandoned session) -> on-demand daemon must still idle-exit!
+      await codexClient.close();
+      const deadline = Date.now() + 2_500;
+      while (!idleExited && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(idleExited, true);
+    } finally {
       await hub.close();
       rmSync(stateDir, { recursive: true, force: true });
     }

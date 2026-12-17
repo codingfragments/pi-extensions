@@ -8,6 +8,9 @@
     feedback: null,
     step: 0, // 0..chunks.length-1 are chunks, chunks.length is review
     draft: { revision: 0, step: 0, answers: {}, annotations: [], notes: [] },
+    localVersion: 0,
+    syncedVersion: 0,
+    renderGen: 0,
     seenQuestionKeys: new Set(),
     pendingSelection: null,
     cancelArmed: false,
@@ -124,20 +127,40 @@
   }
 
   // Markdown + rich rendering
+  function escapeAttr(str) {
+    return String(str || "")
+      .replaceAll("&", "&amp;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;");
+  }
+
+  function createMarkedOptions() {
+    if (!window.marked) return null;
+    const renderer = new window.marked.Renderer();
+    const defaultImage = renderer.image.bind(renderer);
+    renderer.image = function (token) {
+      const href = typeof token === "string" ? token : token && token.href ? token.href : "";
+      const title = typeof token === "object" && token ? token.title || "" : "";
+      const text = typeof token === "object" && token ? token.text || "" : "";
+      const cleanHref = String(href).split(/[?#]/, 1)[0];
+      if (/\.(mp4|mov|webm)$/i.test(cleanHref)) {
+        const titleAttr = title ? ` title="${escapeAttr(title)}"` : "";
+        return `<video controls playsinline preload="metadata" src="${escapeAttr(href)}" aria-label="${escapeAttr(text)}"${titleAttr}></video>`;
+      }
+      return defaultImage(token);
+    };
+    return { gfm: true, breaks: false, renderer };
+  }
+
   function renderMarkdownHtml(md) {
     if (!md) return "";
-    // Convert markdown video links ![alt](url.mp4|mov|webm) before marked
-    const withVideos = String(md).replace(
-      /!\[([^\]]*)\]\(([^)\s]+\.(?:mp4|mov|webm)(?:\?[^)\s]*)?)\)/gi,
-      (_m, alt, url) => `<video controls playsinline preload="metadata" src="${url}" aria-label="${alt}"></video>`,
-    );
-    const rawHtml = window.marked
-      ? window.marked.parse(withVideos, { gfm: true, breaks: false })
-      : withVideos;
+    const opts = createMarkedOptions();
+    const rawHtml = window.marked ? window.marked.parse(String(md), opts) : String(md);
     return window.DOMPurify
       ? window.DOMPurify.sanitize(rawHtml, {
           ADD_TAGS: ["video", "source"],
-          ADD_ATTR: ["controls", "playsinline", "preload", "src", "aria-label", "class", "target"],
+          ADD_ATTR: ["controls", "playsinline", "preload", "src", "aria-label", "title", "class", "target"],
         })
       : rawHtml;
   }
@@ -223,14 +246,71 @@
     }
   }
 
-  // Draft persistence (localStorage + debounced server PUT)
-  function scheduleDraftSave() {
-    if (state.status !== "active") return;
+  // Draft persistence (localStorage + debounced server PUT with timestamp merge)
+  function mergeDraftSnapshots(base, incoming) {
+    const answers = { ...(base.answers || {}) };
+    if (incoming && incoming.answers && typeof incoming.answers === "object") {
+      for (const [k, val] of Object.entries(incoming.answers)) {
+        if (!val || typeof val !== "object") continue;
+        const prev = answers[k];
+        const ts = typeof val.updatedAt === "number" ? val.updatedAt : 0;
+        if (!prev || ts >= (prev.updatedAt || 0)) {
+          answers[k] = {
+            selected: Array.isArray(val.selected) ? [...val.selected] : [],
+            answer: typeof val.answer === "string" ? val.answer : "",
+            updatedAt: ts,
+          };
+        }
+      }
+    }
+
+    const annMap = new Map();
+    for (const a of base.annotations || []) annMap.set(a.id, { ...a });
+    for (const a of (incoming && incoming.annotations) || []) {
+      if (!a || typeof a.id !== "string") continue;
+      const prev = annMap.get(a.id);
+      if (!prev || (a.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        annMap.set(a.id, { ...a });
+      }
+    }
+
+    const noteMap = new Map();
+    for (const n of base.notes || []) noteMap.set(n.id, { ...n });
+    for (const n of (incoming && incoming.notes) || []) {
+      if (!n || typeof n.id !== "string") continue;
+      const prev = noteMap.get(n.id);
+      if (!prev || (n.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        noteMap.set(n.id, { ...n });
+      }
+    }
+
+    return {
+      revision: Math.max(base.revision || 0, (incoming && incoming.revision) || 0),
+      step: typeof base.step === "number" ? base.step : (incoming && incoming.step) || 0,
+      answers,
+      annotations: Array.from(annMap.values()),
+      notes: Array.from(noteMap.values()),
+    };
+  }
+
+  function persistLocalCache() {
     try {
-      localStorage.setItem(localKey(), JSON.stringify(state.draft));
+      localStorage.setItem(
+        localKey(),
+        JSON.stringify({
+          draft: state.draft,
+          dirty: state.localVersion > state.syncedVersion,
+        }),
+      );
     } catch {
       // Ignore quota errors.
     }
+  }
+
+  function scheduleDraftSave() {
+    if (state.status !== "active") return;
+    state.localVersion += 1;
+    persistLocalCache();
     setSyncText("Saving...");
     if (state.saveTimer) clearTimeout(state.saveTimer);
     state.saveTimer = setTimeout(flushDraftSave, 450);
@@ -238,12 +318,14 @@
 
   async function flushDraftSave() {
     if (state.status !== "active" || state.saving) return;
+    const flushingVersion = state.localVersion;
+    const snapshot = JSON.parse(JSON.stringify(state.draft));
     state.saving = true;
     try {
       const res = await fetch("/api/briefings/" + encodeURIComponent(briefingId) + "/draft", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(state.draft),
+        body: JSON.stringify(snapshot),
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -255,12 +337,19 @@
       }
       const data = await res.json();
       if (data && data.draft) {
-        state.draft = data.draft;
-        try {
-          localStorage.setItem(localKey(), JSON.stringify(state.draft));
-        } catch {}
+        // Merge server response with any newer local edits made while PUT was in flight
+        state.draft = mergeDraftSnapshots(data.draft, state.draft);
+        state.draft.revision = data.draft.revision;
       }
-      setSyncText("Saved");
+      state.syncedVersion = Math.max(state.syncedVersion, flushingVersion);
+      persistLocalCache();
+      if (state.localVersion > state.syncedVersion) {
+        setSyncText("Saving...");
+        if (state.saveTimer) clearTimeout(state.saveTimer);
+        state.saveTimer = setTimeout(flushDraftSave, 200);
+      } else {
+        setSyncText("Saved");
+      }
     } catch {
       setSyncText("Unsaved — offline", true);
     } finally {
@@ -414,9 +503,11 @@
     if (!regionStart || regionStart !== regionEnd) return null;
 
     const fullText = regionStart.textContent || "";
-    const rawStart = getTextOffset(regionStart, range.startContainer, range.startOffset);
-    const startOffset = fullText.indexOf(quote, Math.max(0, rawStart - 4));
-    const resolvedStart = startOffset >= 0 ? startOffset : rawStart;
+    const rawSelected = sel.toString();
+    const leadingWs = rawSelected.length - rawSelected.trimStart().length;
+    const rawStart = getTextOffset(regionStart, range.startContainer, range.startOffset) + leadingWs;
+    const exactMatch = fullText.slice(rawStart, rawStart + quote.length) === quote;
+    const resolvedStart = exactMatch ? rawStart : Math.max(0, fullText.indexOf(quote, Math.max(0, rawStart)));
     const endOffset = resolvedStart + quote.length;
     const rect = range.getBoundingClientRect();
 
@@ -452,8 +543,11 @@
       const comment = textarea.value.trim();
       if (!comment) return;
       if (existingAnn) {
-        existingAnn.comment = comment;
-        existingAnn.updatedAt = Date.now();
+        const live = state.draft.annotations.find((a) => a.id === existingAnn.id);
+        if (live) {
+          live.comment = comment;
+          live.updatedAt = Date.now();
+        }
       } else {
         state.draft.annotations.push({
           id: makeId("ann"),
@@ -523,8 +617,11 @@
           delBtn.textContent = "Confirm delete";
           return;
         }
-        ann.deleted = true;
-        ann.updatedAt = Date.now();
+        const live = state.draft.annotations.find((a) => a.id === ann.id);
+        if (live) {
+          live.deleted = true;
+          live.updatedAt = Date.now();
+        }
         closePopover();
         scheduleDraftSave();
         renderSidebar();
@@ -561,15 +658,24 @@
     }, 10);
   });
 
-  selectionBtn.addEventListener("mousedown", (ev) => ev.preventDefault());
-  selectionBtn.addEventListener("click", () => {
+  selectionBtn.addEventListener("mousedown", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+  });
+  selectionBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
     if (state.pendingSelection) {
       openCommentComposer(state.pendingSelection, null);
     }
   });
 
   document.addEventListener("click", (ev) => {
-    if (!commentPopover.classList.contains("hidden") && !commentPopover.contains(ev.target) && !ev.target.closest("mark.inline-highlight")) {
+    if (
+      !commentPopover.classList.contains("hidden") &&
+      !commentPopover.contains(ev.target) &&
+      ev.target !== selectionBtn &&
+      !ev.target.closest("mark.inline-highlight")
+    ) {
       closePopover();
     }
   });
@@ -742,8 +848,11 @@
           const del = el("button", "ghost-btn small", "Remove");
           del.type = "button";
           del.addEventListener("click", () => {
-            note.deleted = true;
-            note.updatedAt = Date.now();
+            const live = state.draft.notes.find((n) => n.id === note.id);
+            if (live) {
+              live.deleted = true;
+              live.updatedAt = Date.now();
+            }
             scheduleDraftSave();
             renderSidebar();
             if (state.step === state.spec.chunks.length) renderCurrentScreen();
@@ -958,6 +1067,10 @@
       if (!res.ok) {
         throw new Error(data.error || "Cancel failed (" + res.status + ")");
       }
+      if (data.status && data.status !== "cancelled") {
+        await reloadFromServer();
+        return;
+      }
       state.status = "cancelled";
       try {
         localStorage.removeItem(localKey());
@@ -988,31 +1101,33 @@
   // Render active chunk or review screen
   async function renderCurrentScreen() {
     if (!state.spec) return;
+    const renderGen = ++state.renderGen;
+    const step = state.step;
     hideSelectionControls();
     closePopover();
     state.cancelArmed = false;
 
     const totalChunks = state.spec.chunks.length;
-    const isReview = state.step >= totalChunks;
+    const isReview = step >= totalChunks;
 
-    const pct = Math.round(((Math.min(state.step, totalChunks) + 1) / (totalChunks + 1)) * 100);
+    const pct = Math.round(((Math.min(step, totalChunks) + 1) / (totalChunks + 1)) * 100);
     progressFill.style.width = pct + "%";
     progressLabel.textContent = isReview
       ? "Review & Submit"
-      : "Step " + (state.step + 1) + " of " + totalChunks;
+      : "Step " + (step + 1) + " of " + totalChunks;
 
     card.replaceChildren();
     pager.classList.remove("hidden");
-    btnPrev.disabled = state.step === 0;
+    btnPrev.disabled = step === 0;
     btnNext.classList.toggle("hidden", isReview);
     pagerHint.textContent = isReview ? "" : "Select text to comment · ← / → to navigate";
 
     if (!isReview) {
-      const chunk = state.spec.chunks[state.step];
+      const chunk = state.spec.chunks[step];
       const annotatable = el("div", "annotatable");
       annotatable.dataset.region = "chunk";
-      annotatable.dataset.sectionIndex = String(state.step);
-      annotatable.dataset.location = "Section " + (state.step + 1) + ": " + chunk.title;
+      annotatable.dataset.sectionIndex = String(step);
+      annotatable.dataset.location = "Section " + (step + 1) + ": " + chunk.title;
 
       if (chunk.purpose) {
         annotatable.appendChild(el("p", "chunk-purpose", chunk.purpose));
@@ -1054,17 +1169,19 @@
 
       card.appendChild(annotatable);
       await enhanceRichBlocks(annotatable);
-      applyHighlightsToRegion(annotatable, "chunk", state.step);
+      // Abort stale async render if user navigated away while Mermaid/Vega was rendering
+      if (renderGen !== state.renderGen) return;
+      applyHighlightsToRegion(annotatable, "chunk", step);
 
       if (Array.isArray(chunk.questions) && chunk.questions.length > 0) {
         const qSection = el("section", "questions-section");
         chunk.questions.forEach((q, qIdx) => {
-          qSection.appendChild(renderQuestionCard(q, questionKey(state.step, qIdx)));
+          qSection.appendChild(renderQuestionCard(q, questionKey(step, qIdx)));
         });
         card.appendChild(qSection);
       }
 
-      btnNext.textContent = state.step === totalChunks - 1 ? "Review & Submit →" : "Next →";
+      btnNext.textContent = step === totalChunks - 1 ? "Review & Submit →" : "Next →";
     } else {
       // Review screen
       card.appendChild(el("p", "chunk-purpose", "Final review"));
@@ -1270,12 +1387,18 @@
       state.feedback = data.feedback || null;
       state.draft = data.draft || { revision: 0, step: 0, answers: {}, annotations: [], notes: [] };
 
-      // Merge any unsynced localStorage draft if server revision is lower
+      // Merge any unsynced localStorage draft even when server revision is equal
       if (state.status === "active") {
         try {
-          const cached = JSON.parse(localStorage.getItem(localKey()) || "null");
-          if (cached && typeof cached.revision === "number" && cached.revision > state.draft.revision) {
-            state.draft = cached;
+          const rawCached = JSON.parse(localStorage.getItem(localKey()) || "null");
+          const cachedDraft = rawCached && rawCached.draft ? rawCached.draft : rawCached;
+          const isDirty = Boolean(rawCached && rawCached.dirty);
+          if (
+            cachedDraft &&
+            typeof cachedDraft === "object" &&
+            (isDirty || (typeof cachedDraft.revision === "number" && cachedDraft.revision > state.draft.revision))
+          ) {
+            state.draft = mergeDraftSnapshots(state.draft, cachedDraft);
             scheduleDraftSave();
           }
         } catch {}

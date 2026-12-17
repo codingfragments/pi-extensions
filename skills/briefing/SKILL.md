@@ -32,7 +32,7 @@ Use `brief_user` to present complex, multi-part explanations or contextual decis
 - **Pi (non-blocking):** `brief_user` returns immediately with `{ briefingId, url }` so Pi stays interactive. Share the link in one short sentence and **stop** — do not repeat the briefing content or act on unanswered questions. Submitted feedback arrives automatically in a follow-up turn.
 - **MCP (Claude Code, Codex, Cowork, Antithesis):** `brief_user` returns `{ briefingId, url }`. Show the link, then call `await_briefing(briefingId)` (or `get_briefing_result(briefingId)` if the harness uses short timeouts).
 - **CLI fallback:**
-  - `briefing present spec.json --json`
+  - `briefing present spec.json --json` (local relative media paths resolve against the spec file's directory; stdin `-` resolves against `cwd`)
   - `briefing await <id> --json`
 
 ## Acting on feedback

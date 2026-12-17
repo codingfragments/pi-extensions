@@ -6,7 +6,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { extractLocalAttachments } from "./src/attachments.ts";
 import { buildSetupGuide } from "./src/cli.ts";
 import { loadConfig, type BriefingConfig } from "./src/config.ts";
-import { HubClient, openInSystemBrowser } from "./src/hub-client.ts";
+import { HubClient, HubNotFoundError, openInSystemBrowser } from "./src/hub-client.ts";
 import {
   BRIEFING_JSON_SCHEMA,
   buildPiGuidelines,
@@ -20,7 +20,7 @@ const EXT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEMO_PATH = join(EXT_DIR, "src", "ui", "demo.json");
 
 export const PENDING_ENTRY = "briefing-pending";
-export const DELIVERED_ENTRY = "briefing-delivered";
+export const EXPIRED_ENTRY = "briefing-expired";
 export const FEEDBACK_MESSAGE_TYPE = "briefing-feedback";
 export const CANCELLED_MESSAGE_TYPE = "briefing-cancelled";
 export const COMMAND_PROMPT_SECTION = "briefing_command";
@@ -34,35 +34,48 @@ export type OpenBriefingRecord = {
   sessionId: string;
 };
 
+/**
+ * Collects briefing ids that have durably reached the session log:
+ * - a persisted `custom_message` from `briefing-feedback` or `briefing-cancelled`
+ * - an explicit `briefing-expired` cleanup entry (TTL sweep / 404)
+ */
+export function deliveredIdsFromEntries(entries: SessionEntry[]): Set<string> {
+  const delivered = new Set<string>();
+  for (const entry of entries) {
+    if (entry.type === "custom_message") {
+      if (entry.customType !== FEEDBACK_MESSAGE_TYPE && entry.customType !== CANCELLED_MESSAGE_TYPE) continue;
+      const bid = (entry.details as { briefingId?: unknown } | undefined)?.briefingId;
+      if (typeof bid === "string") delivered.add(bid);
+      continue;
+    }
+    if (entry.type === "custom" && entry.customType === EXPIRED_ENTRY) {
+      const id = (entry.data as { id?: unknown } | undefined)?.id;
+      if (typeof id === "string") delivered.add(id);
+    }
+  }
+  return delivered;
+}
+
 export function pendingBriefingsFromEntries(
   entries: SessionEntry[],
   currentSessionId: string,
 ): OpenBriefingRecord[] {
+  const delivered = deliveredIdsFromEntries(entries);
   const open = new Map<string, OpenBriefingRecord>();
-  const delivered = new Set<string>();
 
   for (const entry of entries) {
-    if (entry.type !== "custom") continue;
+    if (entry.type !== "custom" || entry.customType !== PENDING_ENTRY) continue;
     const data = entry.data as { id?: unknown; title?: unknown; url?: unknown; sessionId?: unknown } | undefined;
     if (!data || typeof data.id !== "string") continue;
-
-    if (entry.customType === DELIVERED_ENTRY) {
-      delivered.add(data.id);
-      open.delete(data.id);
-      continue;
-    }
-
-    if (entry.customType === PENDING_ENTRY) {
-      // Strictly match sessionId so forked sessions never reattach to parent briefings.
-      if (typeof data.sessionId === "string" && data.sessionId !== currentSessionId) continue;
-      if (delivered.has(data.id)) continue;
-      open.set(data.id, {
-        id: data.id,
-        title: typeof data.title === "string" ? data.title : "Briefing",
-        url: typeof data.url === "string" ? data.url : "",
-        sessionId: currentSessionId,
-      });
-    }
+    // Strictly match sessionId so forked sessions never reattach to parent briefings.
+    if (typeof data.sessionId === "string" && data.sessionId !== currentSessionId) continue;
+    if (delivered.has(data.id)) continue;
+    open.set(data.id, {
+      id: data.id,
+      title: typeof data.title === "string" ? data.title : "Briefing",
+      url: typeof data.url === "string" ? data.url : "",
+      sessionId: currentSessionId,
+    });
   }
 
   return Array.from(open.values());
@@ -137,6 +150,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     let latestCtx: ExtensionContext | undefined;
     let stopSse: (() => void) | undefined;
     let forcedCommandPrompt: string | undefined;
+    let reconciling = false;
 
     function refreshChrome(ctx: ExtensionContext | undefined = latestCtx): void {
       if (!ctx || !ctx.hasUI) return;
@@ -161,9 +175,17 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     function ensureSseConnected(): void {
       if (stopSse || !currentSessionId) return;
       const sid = currentSessionId;
-      stopSse = hubClient.subscribeEvents(sid, (event) => {
-        handleHubEvent(event);
-      });
+      stopSse = hubClient.subscribeEvents(
+        sid,
+        (event) => {
+          handleHubEvent(event);
+        },
+        {
+          onReady: () => {
+            void reconcileTrackedBriefings();
+          },
+        },
+      );
     }
 
     function stopSseIfIdle(): void {
@@ -178,10 +200,11 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       if (deliveredIds.has(id)) return;
       deliveredIds.add(id);
       openBriefings.delete(id);
-      pi.appendEntry(DELIVERED_ENTRY, { id, status: "completed", sessionId: currentSessionId });
       refreshChrome();
       stopSseIfIdle();
 
+      // Durable delivery proof is the persisted custom_message entry itself, so we never
+      // suppress feedback prematurely if Pi exits while a followUp is still queued.
       pi.sendMessage(
         {
           customType: FEEDBACK_MESSAGE_TYPE,
@@ -197,7 +220,6 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       if (deliveredIds.has(id)) return;
       deliveredIds.add(id);
       openBriefings.delete(id);
-      pi.appendEntry(DELIVERED_ENTRY, { id, status: "cancelled", sessionId: currentSessionId });
       refreshChrome();
       stopSseIfIdle();
 
@@ -212,6 +234,15 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       );
     }
 
+    function dropExpired(id: string): void {
+      if (deliveredIds.has(id)) return;
+      deliveredIds.add(id);
+      openBriefings.delete(id);
+      pi.appendEntry(EXPIRED_ENTRY, { id, sessionId: currentSessionId });
+      refreshChrome();
+      stopSseIfIdle();
+    }
+
     function handleHubEvent(event: BriefingEvent & { url?: string }): void {
       if (!currentSessionId) return;
       if (event.sessionId && event.sessionId !== currentSessionId) return;
@@ -222,6 +253,42 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
         deliverCompleted(event.briefingId, title, event.feedback);
       } else if (event.type === "cancelled") {
         deliverCancelled(event.briefingId, title);
+      } else if (event.type === "expired") {
+        dropExpired(event.briefingId);
+      }
+    }
+
+    async function reconcileTrackedBriefings(): Promise<void> {
+      if (reconciling || openBriefings.size === 0) return;
+      reconciling = true;
+      try {
+        const snapshot = Array.from(openBriefings.values());
+        for (const item of snapshot) {
+          if (deliveredIds.has(item.id)) {
+            openBriefings.delete(item.id);
+            continue;
+          }
+          try {
+            const outcome = await hubClient.getOutcome(item.id);
+            if (outcome.status === "completed") {
+              deliverCompleted(item.id, item.title, outcome.feedback);
+            } else if (outcome.status === "cancelled") {
+              deliverCancelled(item.id, item.title);
+            } else if (outcome.url && item.url !== outcome.url) {
+              openBriefings.set(item.id, { ...item, url: outcome.url });
+            }
+          } catch (err) {
+            if (err instanceof HubNotFoundError) {
+              // Confirmed expired/deleted on hub: clean up stale widget & entry.
+              dropExpired(item.id);
+            }
+            // Transient network/hub error: retain in openBriefings so next SSE onReady retries.
+          }
+        }
+        refreshChrome();
+        stopSseIfIdle();
+      } finally {
+        reconciling = false;
       }
     }
 
@@ -242,23 +309,13 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       const pending = pendingBriefingsFromEntries(ctx.sessionManager.getBranch(), sid);
       if (pending.length === 0) return;
 
+      // Populate openBriefings BEFORE querying hub so transient failures remain tracked
+      // and automatically reconcile once SSE connects.
       for (const item of pending) {
-        try {
-          const outcome = await hubClient.getOutcome(item.id);
-          if (outcome.status === "completed") {
-            deliverCompleted(item.id, item.title, outcome.feedback);
-          } else if (outcome.status === "cancelled") {
-            deliverCancelled(item.id, item.title);
-          } else {
-            openBriefings.set(item.id, {
-              ...item,
-              url: outcome.url ?? item.url,
-            });
-          }
-        } catch {
-          // Briefing expired or hub unavailable — leave session clean.
-        }
+        openBriefings.set(item.id, item);
       }
+      refreshChrome(ctx);
+      await reconcileTrackedBriefings();
 
       if (openBriefings.size > 0) {
         ensureSseConnected();
@@ -389,12 +446,9 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       openBriefings.clear();
       deliveredIds.clear();
 
-      // Pre-populate deliveredIds from branch so duplicates are impossible
-      for (const entry of ctx.sessionManager.getBranch()) {
-        if (entry.type === "custom" && entry.customType === DELIVERED_ENTRY) {
-          const id = (entry.data as { id?: unknown } | undefined)?.id;
-          if (typeof id === "string") deliveredIds.add(id);
-        }
+      // Pre-populate deliveredIds from persisted custom_message / expired entries on the branch
+      for (const id of deliveredIdsFromEntries(ctx.sessionManager.getBranch())) {
+        deliveredIds.add(id);
       }
 
       if (event.reason !== "new" && event.reason !== "fork") {
@@ -521,11 +575,22 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
           return;
         }
         try {
-          await hubClient.cancel(target.id);
-          deliverCancelled(target.id, target.title);
-          ctx.ui.notify(`Cancelled briefing: ${target.title}`, "info");
+          const outcome = await hubClient.cancel(target.id);
+          if (outcome.status === "completed") {
+            // Submission beat cancel: deliver the real feedback instead of discarding it!
+            deliverCompleted(target.id, target.title, outcome.feedback);
+            ctx.ui.notify(`Briefing "${target.title}" was already submitted — delivered feedback instead`, "info");
+          } else {
+            deliverCancelled(target.id, target.title);
+            ctx.ui.notify(`Cancelled briefing: ${target.title}`, "info");
+          }
         } catch (err) {
-          ctx.ui.notify(`Cancel failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+          if (err instanceof HubNotFoundError) {
+            dropExpired(target.id);
+            ctx.ui.notify(`Briefing "${target.title}" had already expired`, "info");
+          } else {
+            ctx.ui.notify(`Cancel failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+          }
         }
       },
     });

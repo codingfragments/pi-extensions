@@ -20,6 +20,32 @@ type HealthResponse = {
   pid: number;
 };
 
+export class HubNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HubNotFoundError";
+  }
+}
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string): [number, number, number] => {
+    const m = v.match(/^(\d+)\.(\d+)\.(\d+)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
+
+export function isCompatibleHubVersion(runningVersion: string, clientVersion = HUB_PROTOCOL_VERSION): boolean {
+  const parseMajor = (v: string) => Number((v.match(/^(\d+)\./) ?? ["", "0"])[1]);
+  // Accept same major version as long as running hub is >= client version (never downgrade newer compatible hub).
+  return parseMajor(runningVersion) === parseMajor(clientVersion) && compareSemver(runningVersion, clientVersion) >= 0;
+}
+
 export function openInSystemBrowser(url: string): boolean {
   try {
     let cmd: string;
@@ -35,8 +61,10 @@ export function openInSystemBrowser(url: string): boolean {
       args = [url];
     }
     const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+    // Swallow async ENOENT/EACCES spawn errors so headless systems never crash Pi or MCP.
+    child.on("error", () => {});
     child.unref();
-    return true;
+    return Boolean(child.pid);
   } catch {
     return false;
   }
@@ -99,19 +127,25 @@ export class HubClient {
     if (existing) {
       const health = await probeHealth(existing.origin);
       if (health && health.instanceId === existing.instanceId) {
-        if (health.version === HUB_PROTOCOL_VERSION) {
+        if (isCompatibleHubVersion(health.version, HUB_PROTOCOL_VERSION)) {
           this.origin = existing.origin;
           return existing.origin;
         }
-        // Older hub version: ask it to shut down cleanly and replace it.
-        await fetch(`${existing.origin}/control/shutdown`, {
-          method: "POST",
-          headers: { "X-Briefing-Secret": existing.controlSecret },
-        }).catch(() => {});
-        const deadline = Date.now() + 4_000;
-        while (Date.now() < deadline) {
-          if (!(await probeHealth(existing.origin, 500))) break;
-          await sleep(100);
+        if (compareSemver(health.version, HUB_PROTOCOL_VERSION) < 0) {
+          // Older hub version: ask it to shut down cleanly so we can start our newer version.
+          await fetch(`${existing.origin}/control/shutdown`, {
+            method: "POST",
+            headers: { "X-Briefing-Secret": existing.controlSecret },
+          }).catch(() => {});
+          const deadline = Date.now() + 4_000;
+          while (Date.now() < deadline) {
+            if (!(await probeHealth(existing.origin, 500))) break;
+            await sleep(100);
+          }
+        } else {
+          throw new Error(
+            `Running briefing hub protocol ${health.version} is incompatible with client ${HUB_PROTOCOL_VERSION}`,
+          );
         }
       }
     }
@@ -137,19 +171,30 @@ export class HubClient {
       args.push("--proactive");
     }
 
+    let spawnError: Error | undefined;
     const child = spawn(process.execPath, args, {
       detached: true,
       stdio: "ignore",
       env: process.env,
     });
+    child.on("error", (err) => {
+      spawnError = err;
+    });
     child.unref();
 
     const startDeadline = Date.now() + 8_000;
     while (Date.now() < startDeadline) {
+      if (spawnError) {
+        throw new Error(`Failed to spawn briefing hub daemon: ${spawnError.message}`);
+      }
       const meta = readHubMeta(this.config.stateDir);
       if (meta) {
         const health = await probeHealth(meta.origin, 800);
-        if (health && health.instanceId === meta.instanceId) {
+        if (
+          health &&
+          health.instanceId === meta.instanceId &&
+          isCompatibleHubVersion(health.version, HUB_PROTOCOL_VERSION)
+        ) {
           this.origin = meta.origin;
           return meta.origin;
         }
@@ -207,6 +252,9 @@ export class HubClient {
     const origin = await this.ensureHub();
     const res = await fetch(`${origin}/agent/briefings/${encodeURIComponent(id)}`);
     const data = (await res.json()) as (BriefingOutcome & { summary?: BriefingSummary; error?: string });
+    if (res.status === 404) {
+      throw new HubNotFoundError(data.error ?? `Briefing not found: ${id}`);
+    }
     if (!res.ok) {
       throw new Error(data.error ?? `Hub getOutcome failed (${res.status})`);
     }
@@ -219,6 +267,9 @@ export class HubClient {
       method: "POST",
     });
     const data = (await res.json()) as BriefingOutcome & { error?: string };
+    if (res.status === 404) {
+      throw new HubNotFoundError(data.error ?? `Briefing not found: ${id}`);
+    }
     if (!res.ok) {
       throw new Error(data.error ?? `Hub cancel failed (${res.status})`);
     }
@@ -270,7 +321,7 @@ export class HubClient {
   subscribeEvents(
     sessionId: string | undefined,
     onEvent: (event: BriefingEvent & { url?: string }) => void,
-    options: { onError?: (err: unknown) => void } = {},
+    options: { onReady?: () => void; onError?: (err: unknown) => void } = {},
   ): () => void {
     let stopped = false;
     let activeAbort: AbortController | undefined;
@@ -304,12 +355,16 @@ export class HubClient {
             buffer = lines.pop() ?? "";
             for (const line of lines) {
               if (line === "") {
-                if (dataLines.length > 0 && currentEvent !== "ready") {
-                  try {
-                    const parsed = JSON.parse(dataLines.join("\n")) as BriefingEvent & { url?: string };
-                    onEvent(parsed);
-                  } catch {
-                    // Ignore malformed event.
+                if (dataLines.length > 0) {
+                  if (currentEvent === "ready") {
+                    options.onReady?.();
+                  } else {
+                    try {
+                      const parsed = JSON.parse(dataLines.join("\n")) as BriefingEvent & { url?: string };
+                      onEvent(parsed);
+                    } catch {
+                      // Ignore malformed event.
+                    }
                   }
                 }
                 currentEvent = "message";

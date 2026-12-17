@@ -670,10 +670,10 @@ mark.inline-highlight:focus {
 .pill-unresolved, .pill-active { background: var(--accent-soft); color: var(--accent); }
 .pill-cancelled { background: var(--warn-soft); color: var(--warn); }
 
-/* Floating selection trigger & popover */
+/* Floating selection trigger & popover (above modal backdrop at z-index 70) */
 .selection-btn {
   position: absolute;
-  z-index: 60;
+  z-index: 80;
   background: var(--text);
   color: var(--surface);
   border: none;
@@ -686,7 +686,7 @@ mark.inline-highlight:focus {
 
 .comment-popover {
   position: absolute;
-  z-index: 65;
+  z-index: 85;
   width: min(340px, calc(100vw - 24px));
   background: var(--surface);
   border: 1px solid var(--border-strong);

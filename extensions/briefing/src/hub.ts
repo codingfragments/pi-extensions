@@ -14,10 +14,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { mimeForAttachmentName, type AttachmentPayload } from "./attachments.ts";
+import { MAX_TOTAL_ATTACHMENTS_BYTES, mimeForAttachmentName, type AttachmentPayload } from "./attachments.ts";
 import { DEFAULT_HUB_BIND, DEFAULT_HUB_PORT, DEFAULT_IDLE_EXIT_MS } from "./config.ts";
 import { createBriefingMcpServer, type HoldMode, type McpBackend } from "./mcp-server.ts";
-import { MAX_SUBMISSION_BYTES, ValidationError } from "./schema.ts";
+import { MAX_BRIEFING_BYTES, MAX_SUBMISSION_BYTES, ValidationError } from "./schema.ts";
 import { BriefingStore, type BriefingDraft, type BriefingEvent } from "./store.ts";
 
 export const HUB_PROTOCOL_VERSION = "1.0.0";
@@ -27,11 +27,14 @@ const EXT_ROOT = dirname(SRC_DIR);
 const UI_DIR = join(SRC_DIR, "ui");
 const NODE_MODULES_DIR = join(EXT_ROOT, "node_modules");
 
-const MAX_AGENT_CREATE_BYTES = 70 * 1024 * 1024; // supports staged local attachments up to 64 MiB
+// Account for base64 expansion (~4/3) of max attachments + briefing spec + JSON envelope overhead.
+export const MAX_AGENT_CREATE_BYTES =
+  Math.ceil((MAX_TOTAL_ATTACHMENTS_BYTES * 4) / 3) + MAX_BRIEFING_BYTES + 2 * 1024 * 1024;
 const MAX_WAIT_SECS = 60;
 const DEFAULT_WAIT_SECS = 30;
 const SWEEP_INTERVAL_MS = 60_000;
 const SSE_KEEPALIVE_MS = 20_000;
+const DEFAULT_MCP_SESSION_IDLE_MS = 10 * 60_000;
 
 export type HubMetadata = {
   version: string;
@@ -262,6 +265,12 @@ function acquireLock(stateDir: string): () => void {
   throw new Error("Could not acquire briefing hub lock");
 }
 
+type ManagedMcpSession = {
+  transport: StreamableHTTPServerTransport;
+  lastUsedAt: number;
+  inFlight: number;
+};
+
 export class BriefingHub {
   readonly store: BriefingStore;
   readonly server: HttpServer;
@@ -269,7 +278,7 @@ export class BriefingHub {
   private readonly stateDir: string;
   private readonly releaseLock: () => void;
   private readonly sseClients = new Set<{ res: ServerResponse; sessionId?: string }>();
-  private readonly mcpTransports = new Map<string, StreamableHTTPServerTransport>();
+  private readonly mcpTransports = new Map<string, ManagedMcpSession>();
   private readonly sweepTimer: ReturnType<typeof setInterval>;
   private readonly keepaliveTimer: ReturnType<typeof setInterval>;
   private readonly idleTimer?: ReturnType<typeof setInterval>;
@@ -296,8 +305,12 @@ export class BriefingHub {
       this.broadcastSse(event);
     });
 
+    const idleExitMs = options.onDemand ? (options.idleExitMs ?? DEFAULT_IDLE_EXIT_MS) : 0;
+    const mcpIdleTtlMs = idleExitMs > 0 ? idleExitMs : DEFAULT_MCP_SESSION_IDLE_MS;
+
     this.sweepTimer = setInterval(() => {
       this.store.sweep();
+      this.sweepIdleMcpSessions(mcpIdleTtlMs);
     }, SWEEP_INTERVAL_MS);
     this.sweepTimer.unref?.();
 
@@ -312,14 +325,21 @@ export class BriefingHub {
     }, SSE_KEEPALIVE_MS);
     this.keepaliveTimer.unref?.();
 
-    const idleExitMs = options.onDemand ? (options.idleExitMs ?? DEFAULT_IDLE_EXIT_MS) : 0;
     if (idleExitMs > 0) {
       this.idleTimer = setInterval(() => {
         if (this.closed) return;
+        this.sweepIdleMcpSessions(mcpIdleTtlMs);
+        let hasActiveMcpCall = false;
+        for (const sess of this.mcpTransports.values()) {
+          if (sess.inFlight > 0) {
+            hasActiveMcpCall = true;
+            break;
+          }
+        }
         const busy =
           this.store.activeCount() > 0 ||
           this.sseClients.size > 0 ||
-          this.mcpTransports.size > 0;
+          hasActiveMcpCall;
         if (busy) {
           this.lastActivityAt = Date.now();
           return;
@@ -483,7 +503,7 @@ export class BriefingHub {
           const rawHtml = readFileSync(join(UI_DIR, "page.html"), "utf8");
           const rendered = rawHtml
             .replaceAll("__CSP_NONCE__", nonce)
-            .replaceAll("__BRIEFING_ID__", JSON.stringify(id));
+            .replaceAll("__BRIEFING_ID_JSON__", JSON.stringify(id));
           sendHtml(res, 200, rendered, nonce);
           return;
         }
@@ -666,53 +686,90 @@ export class BriefingHub {
         // Streamable HTTP MCP endpoint (/mcp)
         if ((options.enableMcp ?? true) && pathname === "/mcp") {
           const sessionHeader = req.headers["mcp-session-id"];
-          const mcpSessionId = typeof sessionHeader === "string" ? sessionHeader : undefined;
+          const mcpSessionId = typeof sessionHeader === "string" && sessionHeader.trim() ? sessionHeader.trim() : undefined;
 
           if (method === "POST") {
             const body = await readJsonBody(req, MAX_SUBMISSION_BYTES);
-            let transport = mcpSessionId ? hub?.mcpTransports.get(mcpSessionId) : undefined;
 
-            if (!transport) {
-              if (!mcpSessionId && isInitializeRequest(body)) {
-                const newTransport = new StreamableHTTPServerTransport({
-                  sessionIdGenerator: () => randomUUID(),
-                  onsessioninitialized: (sid) => {
-                    hub?.mcpTransports.set(sid, newTransport);
-                  },
-                });
-                newTransport.onclose = () => {
-                  if (newTransport.sessionId) {
-                    hub?.mcpTransports.delete(newTransport.sessionId);
-                  }
-                };
-                const mcpServer = createBriefingMcpServer({
-                  backend: mcpBackend,
-                  proactive: options.proactive,
-                  holdMode: options.holdMode,
-                  maxWaitSecs: options.maxWaitSecs,
-                });
-                await mcpServer.connect(newTransport);
-                transport = newTransport;
-              } else {
-                sendJson(res, 400, {
+            if (mcpSessionId) {
+              const managed = hub?.mcpTransports.get(mcpSessionId);
+              if (!managed) {
+                sendJson(res, 404, {
                   jsonrpc: "2.0",
-                  error: { code: -32000, message: "Bad Request: missing or unknown MCP session" },
+                  error: { code: -32001, message: "Session not found" },
                   id: null,
                 });
                 return;
               }
+              managed.lastUsedAt = Date.now();
+              managed.inFlight += 1;
+              try {
+                await managed.transport.handleRequest(req, res, body);
+              } finally {
+                managed.inFlight = Math.max(0, managed.inFlight - 1);
+                managed.lastUsedAt = Date.now();
+              }
+              return;
             }
-            await transport.handleRequest(req, res, body);
+
+            if (!isInitializeRequest(body)) {
+              sendJson(res, 400, {
+                jsonrpc: "2.0",
+                error: { code: -32000, message: "Bad Request: missing mcp-session-id" },
+                id: null,
+              });
+              return;
+            }
+
+            let managedRef: ManagedMcpSession | undefined;
+            const newTransport = new StreamableHTTPServerTransport({
+              sessionIdGenerator: () => randomUUID(),
+              onsessioninitialized: (sid) => {
+                managedRef = { transport: newTransport, lastUsedAt: Date.now(), inFlight: 1 };
+                hub?.mcpTransports.set(sid, managedRef);
+              },
+            });
+            newTransport.onclose = () => {
+              if (newTransport.sessionId) {
+                hub?.mcpTransports.delete(newTransport.sessionId);
+              }
+            };
+            const mcpServer = createBriefingMcpServer({
+              backend: mcpBackend,
+              proactive: options.proactive,
+              holdMode: options.holdMode,
+              maxWaitSecs: options.maxWaitSecs,
+            });
+            await mcpServer.connect(newTransport);
+            try {
+              await newTransport.handleRequest(req, res, body);
+            } finally {
+              if (managedRef) {
+                managedRef.inFlight = Math.max(0, managedRef.inFlight - 1);
+                managedRef.lastUsedAt = Date.now();
+              }
+            }
             return;
           }
 
           if (method === "GET" || method === "DELETE") {
-            const transport = mcpSessionId ? hub?.mcpTransports.get(mcpSessionId) : undefined;
-            if (!transport) {
-              sendJson(res, 400, { error: "Invalid or missing mcp-session-id" });
+            if (!mcpSessionId) {
+              sendJson(res, 400, { error: "Missing mcp-session-id header" });
               return;
             }
-            await transport.handleRequest(req, res);
+            const managed = hub?.mcpTransports.get(mcpSessionId);
+            if (!managed) {
+              sendJson(res, 404, { error: "Session not found" });
+              return;
+            }
+            managed.lastUsedAt = Date.now();
+            managed.inFlight += 1;
+            try {
+              await managed.transport.handleRequest(req, res);
+            } finally {
+              managed.inFlight = Math.max(0, managed.inFlight - 1);
+              managed.lastUsedAt = Date.now();
+            }
             return;
           }
 
@@ -763,6 +820,17 @@ export class BriefingHub {
     }
   }
 
+  private sweepIdleMcpSessions(idleTtlMs: number): void {
+    const now = Date.now();
+    for (const [sid, managed] of this.mcpTransports.entries()) {
+      if (managed.inFlight > 0) continue;
+      if (now - managed.lastUsedAt >= idleTtlMs) {
+        this.mcpTransports.delete(sid);
+        void managed.transport.close().catch(() => {});
+      }
+    }
+  }
+
   private broadcastSse(event: BriefingEvent): void {
     const payload = `event: ${event.type}\ndata: ${JSON.stringify({
       ...event,
@@ -795,9 +863,9 @@ export class BriefingHub {
     }
     this.sseClients.clear();
 
-    for (const transport of this.mcpTransports.values()) {
+    for (const managed of this.mcpTransports.values()) {
       try {
-        await transport.close();
+        await managed.transport.close();
       } catch {
         // Ignore.
       }

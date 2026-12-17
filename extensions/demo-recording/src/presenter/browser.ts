@@ -1,23 +1,26 @@
 /**
  * Managed Playwright Presenter Browser Controller (Item 36 PR 3, R4-7).
  *
- * Bridges a live `PresenterSession` with a managed Chromium window (headed by default
- * for live presenting; headless option for automated tests) reusing the app's saved
- * `/demo login` storage state:
- * - Follow mode: attaches read-only `PresenterFollowObserver` (URL/SPA + ARIA milestones).
- * - Drive mode: executes the active cue's storyboard steps via `driveCueSteps()` and
- *   pauses cleanly on the settled screen for live narration.
- * - Independent Overlays toggle: clears all injected DOM when `overlays === false`, or
- *   paints non-destructive closed Shadow DOM highlight rings when `overlays === true`,
- *   while ALWAYS recording exact resolved target bounding boxes into `timeline.json`.
+ * Lifecycle & correctness invariants:
+ * - Single idempotent teardown (`teardownHandles`) races `context.close()` against a 2 s cap
+ *   and ALWAYS invokes `bounded.close()` — both on explicit close AND unexpected page close
+ *   (zero orphaned Chromium processes even if a 2nd tab was opened!).
+ * - Generation counters (`browserGen`, `overlayGen`) prevent stale async overlay resolutions
+ *   or interrupted drives from painting after OFF or mutating a replacement session/browser.
+ * - `syncOverlay()` ALWAYS resolves & records visible target geometry (verified against exact
+ *   `expectedCueId`) whether `overlays` is ON or OFF, while guaranteeing zero injected DOM
+ *   when `overlays === false`!
+ * - Loads per-app `policy.json` (`loadPolicy`) for uniform Drive & start-URL safety.
  */
 
 import type { BrowserContext, Page } from "playwright";
 import { hasState, statePath } from "../auth/session.ts";
 import { type BoundedBrowser, launchBounded } from "../browser/bounded.ts";
+import { type Policy, loadPolicy } from "../browser/safety.ts";
 import { readStoryboard } from "../storyboard/store.ts";
 import type { Storyboard } from "../storyboard/types.ts";
-import { type DriveCueResult, driveCueSteps } from "./driver.ts";
+import { appDir } from "../workdir/layout.ts";
+import { type DriveCueResult, driveCueSteps, evaluatePresenterNavSafety } from "./driver.ts";
 import { PresenterFollowObserver } from "./observer.ts";
 import { clearPresenterOverlay, syncPresenterOverlay } from "./overlay.ts";
 import type { PresenterManager, PresenterSession } from "./session.ts";
@@ -36,6 +39,21 @@ export interface LaunchPresenterBrowserOptions {
   onClosed?: () => void;
 }
 
+async function teardownHandles(
+  ctx: BrowserContext | undefined,
+  bnd: BoundedBrowser | undefined,
+): Promise<void> {
+  if (ctx) {
+    await Promise.race([
+      ctx.close().catch(() => {}),
+      new Promise<void>((r) => setTimeout(r, 2000)),
+    ]);
+  }
+  if (bnd) {
+    await bnd.close().catch(() => {});
+  }
+}
+
 export class PresenterBrowserManager {
   private bounded: BoundedBrowser | undefined;
   private context: BrowserContext | undefined;
@@ -43,10 +61,14 @@ export class PresenterBrowserManager {
   private observer: PresenterFollowObserver | undefined;
   private boundSession: PresenterSession | undefined;
   private boundStoryboard: Storyboard | undefined;
+  private policy: Policy | undefined;
   private appBaseUrl = "";
   private accentColor: string | undefined;
-  private settleMaxMs = 2000;
-  private driving = false;
+  private settleMaxMs = 2500;
+  private browserGen = 0;
+  private overlayGen = 0;
+  private drivingOpId = 0;
+  private activeDriveOp = 0;
   private closing = false;
 
   isOpen(): boolean {
@@ -54,12 +76,16 @@ export class PresenterBrowserManager {
   }
 
   isDriving(): boolean {
-    return this.driving;
+    return this.activeDriveOp !== 0;
   }
 
-  /** Test/diagnostic access to the active page (read-only assertions in E2E tests). */
   currentPage(): Page | undefined {
     return this.page && !this.page.isClosed() ? this.page : undefined;
+  }
+
+  /** Exposed for E2E verification of browser process disconnection on unexpected page close. */
+  currentBrowser(): import("playwright").Browser | undefined {
+    return this.bounded?.browser;
   }
 
   async launch(opts: LaunchPresenterBrowserOptions): Promise<{ url: string }> {
@@ -69,11 +95,13 @@ export class PresenterBrowserManager {
       throw new Error(`storyboard v${opts.session.deck.storyboardVersion} could not be read`);
     }
 
+    const policy = loadPolicy(appDir(opts.root, opts.appSlug));
     const baseUrl = new URL(opts.appBaseUrl).toString();
-    const startUrl = new URL(opts.session.deck.startUrl || "/", baseUrl).toString();
-    if (new URL(startUrl).origin !== new URL(baseUrl).origin) {
-      throw new Error(`presenter start URL "${startUrl}" is outside app origin "${baseUrl}"`);
+    const navCheck = evaluatePresenterNavSafety(opts.session.deck.startUrl || "/", baseUrl, policy);
+    if (!navCheck.ok) {
+      throw new Error(`presenter start URL blocked: ${navCheck.reason}`);
     }
+    const startUrl = navCheck.resolvedUrl;
 
     const bounded = await launchBounded({ headless: opts.headless === true });
     let context: BrowserContext | undefined;
@@ -86,8 +114,14 @@ export class PresenterBrowserManager {
         ...(storageState ? { storageState } : {}),
       });
 
+      const page = await context.newPage();
+      await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+
+      const myGen = ++this.browserGen;
+      this.overlayGen += 1;
       const observer = new PresenterFollowObserver(
         () => {
+          if (this.browserGen !== myGen) return undefined;
           const s = opts.manager.active();
           if (!s || s !== opts.session) return undefined;
           const snap = s.snapshot();
@@ -101,6 +135,7 @@ export class PresenterBrowserManager {
           };
         },
         (targetIdx, reason) => {
+          if (this.browserGen !== myGen) return;
           const s = opts.manager.active();
           if (!s || s !== opts.session) return;
           try {
@@ -117,31 +152,40 @@ export class PresenterBrowserManager {
         { cooldownMs: opts.cooldownMs ?? 1500, pollMs: opts.pollMs ?? 350 },
       );
 
-      await observer.installOnContext(context);
-      const page = await context.newPage();
-      await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
-
       this.bounded = bounded;
       this.context = context;
       this.page = page;
       this.observer = observer;
       this.boundSession = opts.session;
       this.boundStoryboard = stored.storyboard;
+      this.policy = policy;
       this.appBaseUrl = baseUrl;
       this.accentColor = opts.accentColor;
-      this.settleMaxMs = opts.settleMaxMs ?? 2000;
+      this.settleMaxMs = opts.settleMaxMs ?? 2500;
       this.closing = false;
 
+      let handledClose = false;
       const handleUnexpectedClose = () => {
-        if (this.closing || this.page !== page) return;
-        this.observer?.detach();
+        if (handledClose || this.closing || this.browserGen !== myGen) return;
+        handledClose = true;
+        this.browserGen += 1;
+        this.overlayGen += 1;
+        this.activeDriveOp = 0;
+        const obs = this.observer;
+        const ctxRef = this.context;
+        const bndRef = this.bounded;
         this.observer = undefined;
         this.page = undefined;
         this.context = undefined;
         this.bounded = undefined;
         this.boundSession = undefined;
         this.boundStoryboard = undefined;
-        opts.onClosed?.();
+        this.policy = undefined;
+        obs?.detach();
+        // Always tear down context + bounded browser so a 2nd tab never orphans Chromium!
+        void teardownHandles(ctxRef, bndRef).finally(() => {
+          opts.onClosed?.();
+        });
       };
       page.once("close", handleUnexpectedClose);
       bounded.browser.once("disconnected", handleUnexpectedClose);
@@ -151,8 +195,7 @@ export class PresenterBrowserManager {
       await this.syncOverlay();
       return { url: page.url() };
     } catch (err) {
-      await context?.close().catch(() => {});
-      await bounded.close().catch(() => {});
+      await teardownHandles(context, bounded);
       throw err;
     }
   }
@@ -163,96 +206,146 @@ export class PresenterBrowserManager {
     await this.syncOverlay();
   }
 
-  /** Sync (paint if overlays=ON, strictly clear if overlays=OFF) and record target geometry if visible. */
+  /**
+   * Resolve & record visible target geometry INDEPENDENTLY of overlay visibility, and
+   * paint ONLY when `overlays === true` (strictly clear when `false`), protected by
+   * `overlayGen` & `browserGen` so out-of-order async resolutions never paint stale overlays!
+   */
   async syncOverlay(): Promise<void> {
+    const myBrowserGen = this.browserGen;
+    const myOverlayGen = ++this.overlayGen;
     const page = this.page;
     const session = this.boundSession;
     if (!page || page.isClosed() || !session) return;
+
     const snap = session.snapshot();
-    if (!snap.overlays) {
+    const targetCue = snap.currentCue;
+    const wantOverlay = snap.overlays;
+
+    // Immediately clear any existing overlay when OFF so the DOM is clean without waiting for resolution
+    if (!wantOverlay) {
       await clearPresenterOverlay(page);
-      return;
     }
-    const box = await syncPresenterOverlay(page, snap.currentCue, {
-      overlaysEnabled: true,
+
+    // Always resolve target box without painting yet, then re-verify generation before painting/recording!
+    const box = await syncPresenterOverlay(page, targetCue, {
+      overlaysEnabled: false,
       accent: this.accentColor,
     });
+    if (
+      this.browserGen !== myBrowserGen ||
+      this.overlayGen !== myOverlayGen ||
+      this.page !== page ||
+      this.boundSession !== session ||
+      page.isClosed()
+    ) {
+      return;
+    }
+    const fresh = session.snapshot();
+    if (fresh.currentCue.id !== targetCue.id) return;
+
     if (box) {
       try {
-        session.recordTargetBox(box, "system");
+        session.recordTargetBox(box, "system", targetCue.id);
       } catch {
         // session stopped
       }
     }
+    if (fresh.overlays && box) {
+      await syncPresenterOverlay(page, targetCue, {
+        overlaysEnabled: true,
+        accent: this.accentColor,
+      });
+    } else {
+      await clearPresenterOverlay(page);
+    }
   }
 
-  /** Execute the current cue's storyboard steps in Drive/Assist mode and pause cleanly on the result. */
+  /** Execute the current cue's storyboard steps in Drive mode and pause cleanly on the settled screen. */
   async driveCurrentCue(): Promise<DriveCueResult> {
+    const myBrowserGen = this.browserGen;
     const page = this.page;
     const session = this.boundSession;
     const sb = this.boundStoryboard;
+    const policy = this.policy;
     if (!page || page.isClosed() || !session || !sb) {
       throw new Error("launch the presenter browser before driving cues");
     }
-    if (this.driving) {
+    const snap = session.snapshot();
+    if (snap.mode !== "drive") {
+      throw new Error("switch to Drive mode to run cue steps automatically");
+    }
+    if (this.activeDriveOp !== 0) {
       throw new Error("a cue drive step is already running");
     }
-    const snap = session.snapshot();
     const rawScene = sb.scenes[snap.sceneIdx];
     if (!rawScene) {
       throw new Error(`scene "${snap.currentScene.id}" not found in storyboard`);
     }
 
-    this.driving = true;
+    const opId = ++this.drivingOpId;
+    this.activeDriveOp = opId;
+    const expectedCueId = snap.currentCue.id;
+    this.overlayGen += 1;
     this.observer?.noteStep();
-    session.setBrowserStatus(true, `driving ${snap.currentCue.id}…`);
+    session.setBrowserStatus(true, `driving ${expectedCueId}…`);
+
     try {
       const res = await driveCueSteps(page, rawScene, snap.currentCue, {
         appBaseUrl: this.appBaseUrl,
         settleMaxMs: this.settleMaxMs,
+        policy,
       });
+      // Re-verify browser & session identity after async drive!
+      if (
+        this.browserGen !== myBrowserGen ||
+        this.boundSession !== session ||
+        this.page !== page ||
+        page.isClosed()
+      ) {
+        return res;
+      }
       this.observer?.noteStep();
       if (res.lastBox) {
         try {
-          session.recordTargetBox(res.lastBox, "driver");
+          session.recordTargetBox(res.lastBox, "driver", expectedCueId);
         } catch {
-          // ignore if stopped
+          // session stopped
         }
       }
-      // Re-apply overlay ONLY if overlays === true; otherwise strictly guarantee zero DOM traces!
-      const fresh = session.snapshot();
-      await syncPresenterOverlay(page, fresh.currentCue, {
-        overlaysEnabled: fresh.overlays,
-        accent: this.accentColor,
-      });
-      session.setBrowserStatus(
-        true,
+      const statusText =
         res.status === "blocked"
-          ? "paused (safety blocked)"
+          ? `paused (safety blocked: ${res.blockedReason ?? "unsafe action"})`
           : res.status === "error"
-            ? "step error"
-            : "ready",
-      );
+            ? `step error: ${res.error ?? "failed"}`
+            : "ready";
+      session.setBrowserStatus(true, statusText);
+      await this.syncOverlay();
       return res;
     } finally {
-      this.driving = false;
+      if (this.activeDriveOp === opId) {
+        this.activeDriveOp = 0;
+      }
     }
   }
 
   async close(): Promise<void> {
     this.closing = true;
-    this.observer?.detach();
-    this.observer = undefined;
+    this.browserGen += 1;
+    this.overlayGen += 1;
+    this.activeDriveOp = 0;
+    const obs = this.observer;
     const ctx = this.context;
     const bnd = this.bounded;
+    this.observer = undefined;
     this.page = undefined;
     this.context = undefined;
     this.bounded = undefined;
     this.boundSession = undefined;
     this.boundStoryboard = undefined;
-    this.driving = false;
-    await ctx?.close().catch(() => {});
-    await bnd?.close().catch(() => {});
+    this.policy = undefined;
+    obs?.detach();
+    await teardownHandles(ctx, bnd);
     this.closing = false;
   }
 }

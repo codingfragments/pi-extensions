@@ -103,17 +103,29 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     return () => clearTimeout(id);
   }, [data?.undoWindow?.expiresAt]);
 
+  const notifyDriveResult = (dr, showOk = false) => {
+    if (!dr) return;
+    if (dr.status === "blocked") {
+      toast(`Safety paused drive: ${dr.blockedReason}`, { kind: "warn" });
+    } else if (dr.status === "error") {
+      toast(`Drive step error: ${dr.error}`, { kind: "error" });
+    } else if (showOk) {
+      toast(`Ran ${dr.stepsExecuted ?? 0} step(s) — ready for you to speak`, { kind: "ok" });
+    }
+  };
+
   /** Send a navigation command; returns true ONLY when the server accepted it. */
   const sendNav = async (action, extra = {}) => {
     const cur = dataRef.current;
     if (!cur?.active) return false;
     try {
-      await post("/api/presenter-nav", {
+      const res = await post("/api/presenter-nav", {
         project: cur.project,
         action,
         source: "ui",
         ...extra,
       });
+      notifyDriveResult(res?.driveResult, false);
       apiState.reload();
       return true;
     } catch (e) {
@@ -225,19 +237,11 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
   };
 
   const driveCue = async () => {
-    if (!data?.active || !data.browserActive) return;
+    if (!data?.active || !data.browserActive || data.mode !== "drive") return;
     setBusy(true);
     try {
       const res = await post("/api/presenter-drive", { project: data.project });
-      if (res?.driveResult?.status === "blocked") {
-        toast(`Safety paused drive: ${res.driveResult.blockedReason}`, { kind: "warn" });
-      } else if (res?.driveResult?.status === "error") {
-        toast(`Drive step error: ${res.driveResult.error}`, { kind: "error" });
-      } else {
-        toast(`Ran ${res?.driveResult?.stepsExecuted ?? 0} step(s) — ready for you to speak`, {
-          kind: "ok",
-        });
-      }
+      notifyDriveResult(res?.driveResult, true);
       apiState.reload();
     } catch (e) {
       errorToast(e, "drive cue");
@@ -363,6 +367,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         <div class="ds-row-flex" style="gap:var(--space-2)">
           <span class="ds-presenter-kicker">Talk track</span>
           ${cue.mark ? html`<span class="ds-badge" data-tone="info">@${cue.mark}</span>` : null}
+          ${data.browserStatus ? html`<span class="ds-badge" data-browser-status data-tone=${data.browserStatus.includes("blocked") ? "warn" : data.browserStatus.includes("error") ? "err" : "neutral"}>${data.browserStatus}</span>` : null}
           ${undoVisible ? html`<button class="ds-btn ds-btn--sm" type="button" data-act="presenter-undo" onClick=${() => sendNav("undo")}>Undo auto-step</button>` : null}
         </div>
         <ul class="ds-presenter-beats" data-presenter-beats>
@@ -380,7 +385,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         </div>
         <div class="ds-row-flex" style="gap:var(--space-1);flex-wrap:wrap;margin-block-start:auto">
           ${primaryCopyAction ? html`<button class="ds-btn ds-btn--sm ds-presenter-copy" type="button" data-act="copy-cue-val" onClick=${() => copyVal(primaryCopyAction.copyText, primaryCopyAction.copyKind)}>Copy: ${primaryCopyAction.copyText.slice(0, 28)}</button>` : null}
-          ${data.browserActive ? html`<button class="ds-btn ds-btn--sm" type="button" data-act="drive-cue" disabled=${busy} title="Run this cue's storyboard steps in the presenter browser" onClick=${driveCue}>▶ Run</button>` : null}
+          ${data.browserActive && data.mode === "drive" ? html`<button class="ds-btn ds-btn--sm" type="button" data-act="drive-cue" disabled=${busy} title="Run this cue's storyboard steps in the presenter browser" onClick=${driveCue}>▶ Run</button>` : null}
           <span class="ds-grow"></span>
           <button class="ds-btn ds-btn--sm" type="button" data-act="nav-prev" disabled=${data.globalCueIdx <= 0} onClick=${() => sendNav("prev")}>←</button>
           <button class="ds-btn ds-btn--sm" type="button" data-act="nav-pause" onClick=${() => sendNav("toggle_pause")}>${data.paused ? "▶" : "⏸"}</button>
@@ -423,6 +428,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         <button class="ds-chip" type="button" data-act="toggle-hotkeys" aria-pressed=${data.hotkeysActive} disabled=${busy || !data.hotkeySupport?.available} title=${data.hotkeySupport?.reason ?? "Toggle macOS Carbon global hotkeys"} onClick=${toggleHotkeys}>Global hotkeys: ${data.hotkeysActive ? "ON" : "OFF"}</button>
       </div>
 
+      ${data.browserStatus ? html`<div class="ds-small ds-muted" data-browser-status>Browser: <strong>${data.browserStatus}</strong></div>` : null}
       ${undoVisible ? html`<div class="ds-notice" data-tone="info"><span>Auto-advanced (${data.undoWindow.reason})</span><span class="ds-grow"></span><button class="ds-btn ds-btn--sm" type="button" data-act="presenter-undo" onClick=${() => sendNav("undo")}>Undo</button></div>` : null}
     </div>
 
@@ -472,7 +478,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         <button class="ds-btn" type="button" data-act="nav-prev" disabled=${data.globalCueIdx <= 0} onClick=${() => sendNav("prev")}>← Prev cue</button>
         <button class="ds-btn" type="button" data-act="nav-pause" onClick=${() => sendNav("toggle_pause")}>${data.paused ? "Resume ▶" : "Pause ⏸"}</button>
         <button class="ds-btn ds-btn--ghost" type="button" data-act="nav-reset" onClick=${() => sendNav("reset_timer")}>Reset timer</button>
-        ${data.browserActive ? html`<button class="ds-btn" type="button" data-act="drive-cue" disabled=${busy} onClick=${driveCue}>▶ Run cue steps</button>` : null}
+        ${data.browserActive && data.mode === "drive" ? html`<button class="ds-btn" type="button" data-act="drive-cue" disabled=${busy} onClick=${driveCue}>▶ Run cue steps</button>` : null}
         <span class="ds-grow"></span>
         <button class="ds-btn ds-btn--primary" type="button" data-act="nav-next" disabled=${data.globalCueIdx >= data.deck.totalCues - 1} onClick=${() => sendNav("next")}>Next cue →</button>
       </div>

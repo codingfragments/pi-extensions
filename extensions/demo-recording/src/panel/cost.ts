@@ -63,7 +63,7 @@ export const ROUTE_COST: Record<string, CostClass[]> = {
   "presenter-drive": ["local"],
   "presenter-export": ["local"],
   "presenter-hotkeys": ["local"],
-  "presenter-nav": ["none"],
+  "presenter-nav": ["local"],
   "presenter-polish": ["designer"],
   "presenter-start": ["none"],
   "presenter-stop": ["none"],

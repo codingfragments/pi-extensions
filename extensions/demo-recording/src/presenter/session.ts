@@ -361,15 +361,23 @@ export class PresenterSession {
 
   setBrowserStatus(active: boolean, status?: string): void {
     this.browserActive = active;
-    this.browserStatus = status;
+    if (!active) {
+      this.browserStatus = status;
+    } else if (status !== undefined) {
+      this.browserStatus = status;
+    }
   }
 
   recordTargetBox(
     box: { x: number; y: number; w: number; h: number },
     source: PresenterTimelineEvent["source"] = "driver",
-  ): void {
-    if (this.stopped) return;
+    expectedCueId?: string,
+  ): boolean {
+    if (this.stopped) return false;
     const { scene, cue } = this.currentEntry();
+    if (expectedCueId !== undefined && cue.id !== expectedCueId) {
+      return false;
+    }
     this.pushEvent("cue", source, {
       sceneId: scene.id,
       sceneTitle: scene.title,
@@ -378,6 +386,7 @@ export class PresenterSession {
       targetBox: box,
     });
     this.flushTimeline();
+    return true;
   }
 
   /** Apply a navigation or state control action and return the fresh snapshot. */

@@ -1,18 +1,16 @@
 /**
- * Read-Only Follow Mode Auto-Proceed Observer (Item 36 PR 3, R4-7).
+ * Strictly Read-Only Follow Mode Auto-Proceed Observer (Item 36 PR 3, R4-7).
  *
- * Watches a managed Playwright presenter browser WITHOUT ever clicking, typing, or mutating
- * the page:
- * 1. URL / SPA route matching (`framenavigated` + read-only `history.pushState`/`replaceState`/
- *    `popstate`/`hashchange` listener) — matches forward cues/scenes by normalized URL/path/hash.
- * 2. Edge-triggered ARIA milestone matching for single-URL SPAs (like `cf-diary` where URL stays `/`):
- *    checks only the IMMEDIATE next cue's target (`globalCueIdx + 1`) and advances ONLY on a
- *    false -> true visibility transition (so already-visible elements never trigger runaway jumps!).
- * 3. Conservative anti-jitter guardrails: forward-only, configurable cooldown (default 1500 ms),
- *    strictly disabled when paused, in Drive mode, or when `autoProceed === false`.
+ * Zero DOM/history monkey-patching — uses Playwright-native `framenavigated` + `page.url()`
+ * polling + edge-triggered ARIA milestone checks:
+ * 1. URL / SPA route matching (origin + pathname + query + hash) — strictly forward-only.
+ * 2. Edge-triggered ARIA milestone matching for single-URL SPAs (only when the immediate next
+ *    cue has no `expectedUrl`), revalidating observer generation + cue identity after await so
+ *    stale visibility checks can never corrupt baselines or double-advance.
+ * 3. Conservative guardrails: 1.5 s cooldown, forward-only, disabled when paused / Drive / off.
  */
 
-import type { BrowserContext, Frame, Page } from "playwright";
+import type { Frame, Page } from "playwright";
 import { locate } from "../recorder/targets.ts";
 import type { PresenterCue, PresenterScene } from "./model.ts";
 import type { PresenterMode } from "./session.ts";
@@ -25,6 +23,7 @@ export interface FlatCueRef {
 export interface NormalizedUrlKey {
   origin: string;
   pathname: string;
+  search: string;
   hash: string;
 }
 
@@ -37,15 +36,22 @@ export function normalizeUrlForMatch(
     const u = new URL(rawUrl.trim(), baseUrl);
     if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
     const pathname = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, "") : u.pathname;
+    // Canonicalize query param order for deterministic matching while preserving all meaningful params
+    const sp = new URLSearchParams(u.search);
+    sp.sort();
+    const qs = sp.toString();
+    const search = qs ? `?${qs}` : "";
     const hash = u.hash.replace(/\/+$/, "");
-    return { origin: u.origin, pathname, hash };
+    return { origin: u.origin, pathname, search, hash };
   } catch {
     return undefined;
   }
 }
 
 export function urlsMatch(a: NormalizedUrlKey, b: NormalizedUrlKey): boolean {
-  return a.origin === b.origin && a.pathname === b.pathname && a.hash === b.hash;
+  return (
+    a.origin === b.origin && a.pathname === b.pathname && a.search === b.search && a.hash === b.hash
+  );
 }
 
 /**
@@ -72,7 +78,7 @@ export function findForwardUrlMatch(
     if (targetNorm && urlsMatch(curNorm, targetNorm)) {
       return {
         targetIdx: i,
-        reason: `navigated to ${curNorm.pathname}${curNorm.hash}`,
+        reason: `navigated to ${curNorm.pathname}${curNorm.search}${curNorm.hash}`,
       };
     }
   }
@@ -101,30 +107,13 @@ export interface ObserverStateView {
   autoProceed: boolean;
 }
 
-export const SPA_ROUTE_HOOK_SCRIPT = `(() => {
-  if (window.__demoRecRouteHookInstalled) return;
-  window.__demoRecRouteHookInstalled = true;
-  const bump = () => { window.__demoRecLastRoute = location.href; };
-  const wrap = (fn) => function (...args) {
-    const r = fn.apply(this, args);
-    bump();
-    return r;
-  };
-  try {
-    history.pushState = wrap(history.pushState);
-    history.replaceState = wrap(history.replaceState);
-  } catch {}
-  window.addEventListener("popstate", bump);
-  window.addEventListener("hashchange", bump);
-  bump();
-})();`;
-
 export class PresenterFollowObserver {
   private readonly getState: () => ObserverStateView | undefined;
   private readonly onAdvance: (targetIdx: number, reason: string) => void;
   private readonly cooldownMs: number;
   private readonly pollMs: number;
   private timer: ReturnType<typeof setInterval> | undefined;
+  private gen = 0;
   private lastAdvanceAt = 0;
   private lastObservedUrl = "";
   private prevNextCueId: string | undefined;
@@ -145,28 +134,27 @@ export class PresenterFollowObserver {
     this.pollMs = opts.pollMs ?? 350;
   }
 
-  /** Record a manual or assisted step so the observer respects cooldown before auto-advancing again. */
+  /** Record a manual or assisted step; invalidates any in-flight visibility poll! */
   noteStep(now = Date.now()): void {
+    this.gen += 1;
     this.lastAdvanceAt = now;
     this.prevNextCueId = undefined;
     this.prevNextTargetVisible = undefined;
   }
 
-  async installOnContext(context: BrowserContext): Promise<void> {
-    await context.addInitScript(SPA_ROUTE_HOOK_SCRIPT);
-  }
-
   attach(page: Page): void {
     this.detach();
+    this.gen += 1;
     this.detached = false;
     this.page = page;
     this.lastObservedUrl = page.url();
     this.prevNextCueId = undefined;
     this.prevNextTargetVisible = undefined;
 
+    const myGen = this.gen;
     this.navListener = (frame: Frame) => {
-      if (this.detached || frame !== page.mainFrame()) return;
-      void this.checkUrl(frame.url());
+      if (this.detached || this.gen !== myGen || frame !== page.mainFrame()) return;
+      this.consumeUrl(frame.url(), myGen);
     };
     page.on("framenavigated", this.navListener);
 
@@ -176,6 +164,7 @@ export class PresenterFollowObserver {
   }
 
   detach(): void {
+    this.gen += 1;
     this.detached = true;
     if (this.timer) {
       clearInterval(this.timer);
@@ -188,7 +177,12 @@ export class PresenterFollowObserver {
     this.page = undefined;
   }
 
-  private async checkUrl(url: string): Promise<boolean> {
+  /** Unified URL consumption shared by both `framenavigated` and `tick()`. */
+  private consumeUrl(url: string, expectedGen: number): boolean {
+    if (this.detached || this.gen !== expectedGen || !url) return false;
+    if (url === this.lastObservedUrl) return false;
+    this.lastObservedUrl = url;
+
     const st = this.getState();
     if (!st) return false;
     const now = Date.now();
@@ -206,6 +200,7 @@ export class PresenterFollowObserver {
     }
     const hit = findForwardUrlMatch(st.flatCues, st.globalCueIdx, url, st.baseUrl);
     if (!hit) return false;
+    this.gen += 1;
     this.lastAdvanceAt = now;
     this.prevNextCueId = undefined;
     this.prevNextTargetVisible = undefined;
@@ -216,30 +211,36 @@ export class PresenterFollowObserver {
   private async tick(): Promise<void> {
     if (this.detached || this.ticking || !this.page || this.page.isClosed()) return;
     this.ticking = true;
+    const myGen = this.gen;
+    const page = this.page;
     try {
       const st = this.getState();
       if (!st) return;
 
-      // 1. Check live URL (catches SPA pushState/hashchange transitions immediately)
-      const liveUrl = this.page.url();
-      if (liveUrl && liveUrl !== this.lastObservedUrl) {
-        this.lastObservedUrl = liveUrl;
-        if (await this.checkUrl(liveUrl)) return;
-      }
+      // 1. Check live URL (catches SPA pushState/replaceState/hashchange transitions cleanly)
+      const liveUrl = page.url();
+      if (this.consumeUrl(liveUrl, myGen)) return;
 
       // 2. Edge-triggered ARIA milestone for single-URL SPAs (only when immediate next cue has NO URL change!)
       const nextIdx = st.globalCueIdx + 1;
       const nextCue = st.flatCues[nextIdx]?.cue;
       if (!nextCue || nextCue.expectedUrl || !nextCue.target) {
-        this.prevNextCueId = undefined;
-        this.prevNextTargetVisible = undefined;
+        if (this.gen === myGen) {
+          this.prevNextCueId = undefined;
+          this.prevNextTargetVisible = undefined;
+        }
         return;
       }
-      const visible = await locate(this.page, nextCue.target)
+      const visible = await locate(page, nextCue.target)
         .isVisible({ timeout: 150 })
         .catch(() => false);
+
+      // Re-validate generation & live state AFTER await so stale polls never touch state!
+      if (this.detached || this.gen !== myGen || this.page !== page) return;
+      const fresh = this.getState();
+      if (!fresh || fresh.globalCueIdx !== st.globalCueIdx) return;
+
       if (this.prevNextCueId !== nextCue.id) {
-        // Baseline capture — never advance on an element that was ALREADY visible!
         this.prevNextCueId = nextCue.id;
         this.prevNextTargetVisible = visible;
         return;
@@ -254,13 +255,14 @@ export class PresenterFollowObserver {
           now,
           lastAdvanceAt: this.lastAdvanceAt,
           cooldownMs: this.cooldownMs,
-          paused: st.paused,
-          autoProceed: st.autoProceed,
-          mode: st.mode,
+          paused: fresh.paused,
+          autoProceed: fresh.autoProceed,
+          mode: fresh.mode,
         })
       ) {
         return;
       }
+      this.gen += 1;
       this.lastAdvanceAt = now;
       this.prevNextCueId = undefined;
       this.prevNextTargetVisible = undefined;

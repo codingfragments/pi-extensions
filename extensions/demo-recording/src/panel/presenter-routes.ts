@@ -236,12 +236,7 @@ export function presenterRoutes(rt: Runtime): {
         const res = await rt.presenter.stop("ui");
         return { ok: true, ...res };
       },
-      "presenter-nav": async (body) => {
-        const p = requireProject(body.project);
-        const session = rt.presenter.active();
-        if (!session || session.deck.project !== p.slug) {
-          throw new Error("no active presenter session for this project");
-        }
+      "presenter-nav": (body) => {
         const action = body.action;
         if (typeof action !== "string" || !VALID_NAV_ACTIONS.has(action as PresenterNavAction)) {
           throw new Error(`unknown presenter action "${String(action)}"`);
@@ -265,45 +260,56 @@ export function presenterRoutes(rt: Runtime): {
         if (body.autoDrive !== undefined && typeof body.autoDrive !== "boolean") {
           throw new Error('"autoDrive" must be a boolean');
         }
-        const prevGlobalCueIdx = session.snapshot().globalCueIdx;
-        const snap = rt.presenter.navigate(action as PresenterNavAction, {
-          source,
-          ...(sceneIndex !== undefined ? { sceneIndex } : {}),
-          ...(globalCueIndex !== undefined ? { globalCueIndex } : {}),
-          ...(body.mode !== undefined ? { mode: body.mode as PresenterMode } : {}),
-          ...(body.overlays !== undefined ? { overlays: body.overlays as boolean } : {}),
-          ...(body.autoProceed !== undefined ? { autoProceed: body.autoProceed as boolean } : {}),
-          ...(typeof body.note === "string" ? { note: body.note } : {}),
-        });
-        let driveResult:
-          | Awaited<ReturnType<typeof rt.presenterBrowser.driveCurrentCue>>
-          | undefined;
-        if (rt.presenterBrowser.isOpen()) {
-          const movedForward = snap.globalCueIdx !== prevGlobalCueIdx;
-          const shouldDrive =
-            snap.mode === "drive" &&
-            movedForward &&
-            body.autoDrive !== false &&
-            (action === "next" ||
-              action === "next_scene" ||
-              action === "goto_scene" ||
-              action === "goto_cue");
-          if (shouldDrive && !rt.presenterBrowser.isDriving()) {
-            driveResult = await rt.presenterBrowser.driveCurrentCue();
-            rt.presenter.publishCurrent(
-              driveResult.status === "blocked"
-                ? `presenter drive paused: ${driveResult.blockedReason}`
-                : `presenter drove ${snap.currentCue.id}`,
-            );
-          } else {
-            await rt.presenterBrowser.onManualStep();
+        // Serialized under `presenter.withLock` so concurrent Next, Run, Browser Close, and Stop NEVER drift or race!
+        return rt.presenter.withLock(async () => {
+          const p = requireProject(body.project);
+          const session = rt.presenter.active();
+          if (!session || session.deck.project !== p.slug) {
+            throw new Error("no active presenter session for this project");
           }
-        }
-        return {
-          ok: true,
-          state: session.snapshot(),
-          ...(driveResult ? { driveResult } : {}),
-        };
+          const prevGlobalCueIdx = session.snapshot().globalCueIdx;
+          const snap = rt.presenter.navigate(action as PresenterNavAction, {
+            source,
+            ...(sceneIndex !== undefined ? { sceneIndex } : {}),
+            ...(globalCueIndex !== undefined ? { globalCueIndex } : {}),
+            ...(body.mode !== undefined ? { mode: body.mode as PresenterMode } : {}),
+            ...(body.overlays !== undefined ? { overlays: body.overlays as boolean } : {}),
+            ...(body.autoProceed !== undefined ? { autoProceed: body.autoProceed as boolean } : {}),
+            ...(typeof body.note === "string" ? { note: body.note } : {}),
+          });
+          let driveResult:
+            | Awaited<ReturnType<typeof rt.presenterBrowser.driveCurrentCue>>
+            | undefined;
+          if (rt.presenterBrowser.isOpen()) {
+            // Strictly forward-only auto-drive (backward goto_scene / goto_cue NEVER replays actions!)
+            const movedForward = snap.globalCueIdx > prevGlobalCueIdx;
+            const shouldDrive =
+              snap.mode === "drive" &&
+              movedForward &&
+              body.autoDrive !== false &&
+              (action === "next" ||
+                action === "next_scene" ||
+                action === "goto_scene" ||
+                action === "goto_cue");
+            if (shouldDrive) {
+              driveResult = await rt.presenterBrowser.driveCurrentCue();
+              const msg =
+                driveResult.status === "blocked"
+                  ? `presenter drive paused: ${driveResult.blockedReason}`
+                  : driveResult.status === "error"
+                    ? `presenter drive error: ${driveResult.error}`
+                    : `presenter drove ${snap.currentCue.id}`;
+              rt.presenter.publishCurrent(msg);
+            } else {
+              await rt.presenterBrowser.onManualStep();
+            }
+          }
+          return {
+            ok: true,
+            state: session.snapshot(),
+            ...(driveResult ? { driveResult } : {}),
+          };
+        });
       },
       "presenter-browser": (body) => {
         const action = body.action;
@@ -390,27 +396,31 @@ export function presenterRoutes(rt: Runtime): {
           if (!rt.presenterBrowser.isOpen()) {
             throw new Error("launch the presenter browser before driving cue steps");
           }
+          if (session.snapshot().mode !== "drive") {
+            throw new Error("switch to Drive mode before running cue steps automatically");
+          }
           if (body.advance === true) {
             rt.presenter.navigate("next", { source: "driver" });
           }
           const driveResult = await rt.presenterBrowser.driveCurrentCue();
           const snap = session.snapshot();
+          const driveMsg =
+            driveResult.status === "blocked"
+              ? `presenter drive blocked: ${driveResult.blockedReason}`
+              : driveResult.status === "error"
+                ? `presenter drive error: ${driveResult.error}`
+                : `presenter drove ${driveResult.stepsExecuted} step(s) for ${snap.currentCue.id}`;
           rt.bus.publish(
             "presenter.drive",
             {
               cueId: snap.currentCue.id,
               status: driveResult.status,
               stepsExecuted: driveResult.stepsExecuted,
-              message:
-                driveResult.status === "blocked"
-                  ? `presenter drive blocked: ${driveResult.blockedReason}`
-                  : driveResult.status === "error"
-                    ? `presenter drive error: ${driveResult.error}`
-                    : `presenter drove ${driveResult.stepsExecuted} step(s) for ${snap.currentCue.id}`,
+              message: driveMsg,
             },
             p.slug,
           );
-          rt.presenter.publishCurrent(`presenter drove ${snap.currentCue.id}`);
+          rt.presenter.publishCurrent(driveMsg);
           return { ok: true, driveResult, state: snap };
         });
       },

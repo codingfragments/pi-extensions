@@ -218,6 +218,23 @@ export class PresenterFollowObserver {
     return true;
   }
 
+  private async readViewportKey(page: Page): Promise<string | undefined> {
+    return page
+      .evaluate(() => {
+        const w = globalThis as unknown as { innerWidth?: number; innerHeight?: number };
+        return `${w.innerWidth ?? 0}x${w.innerHeight ?? 0}`;
+      })
+      .catch(() => undefined);
+  }
+
+  /** Capture the current viewport dimensions synchronously before the first overlay paint so early resizes are never missed. */
+  async seedViewport(page: Page): Promise<void> {
+    const k = await this.readViewportKey(page);
+    if (k && this.page === page && !this.detached) {
+      this.lastViewportKey = k;
+    }
+  }
+
   private async tick(): Promise<void> {
     if (this.detached || this.ticking || !this.page || this.page.isClosed()) return;
     this.ticking = true;
@@ -235,12 +252,7 @@ export class PresenterFollowObserver {
       // 1b. Detect real window/viewport resize (works with `viewport: null` too!):
       //     reset ARIA milestone baseline (so responsive breakpoints never false-trigger!)
       //     and notify `onResize` so any active live overlay realigns cleanly.
-      const vpKey = await page
-        .evaluate(() => {
-          const w = globalThis as unknown as { innerWidth?: number; innerHeight?: number };
-          return `${w.innerWidth ?? 0}x${w.innerHeight ?? 0}`;
-        })
-        .catch(() => undefined);
+      const vpBefore = await this.readViewportKey(page);
       if (
         this.detached ||
         this.attachGen !== myAttachGen ||
@@ -249,15 +261,15 @@ export class PresenterFollowObserver {
       ) {
         return;
       }
-      if (vpKey) {
-        if (this.lastViewportKey !== undefined && this.lastViewportKey !== vpKey) {
-          this.lastViewportKey = vpKey;
+      if (vpBefore) {
+        if (this.lastViewportKey !== undefined && this.lastViewportKey !== vpBefore) {
+          this.lastViewportKey = vpBefore;
           this.prevNextCueId = undefined;
           this.prevNextTargetVisible = undefined;
           this.onResize?.();
           return;
         }
-        this.lastViewportKey = vpKey;
+        this.lastViewportKey = vpBefore;
       }
 
       // 2. Edge-triggered ARIA milestone for single-URL SPAs (only when immediate next cue has NO URL change!)
@@ -274,13 +286,21 @@ export class PresenterFollowObserver {
         .isVisible({ timeout: 150 })
         .catch(() => false);
 
-      // Re-validate generation & live state AFTER await so stale polls never touch state!
+      // Re-validate generation, viewport size & live state AFTER await so mid-check resizes or steps never false-trigger!
+      const vpAfter = await this.readViewportKey(page);
       if (
         this.detached ||
         this.attachGen !== myAttachGen ||
         this.pollGen !== myPollGen ||
         this.page !== page
       ) {
+        return;
+      }
+      if (vpAfter && this.lastViewportKey !== undefined && vpAfter !== this.lastViewportKey) {
+        this.lastViewportKey = vpAfter;
+        this.prevNextCueId = undefined;
+        this.prevNextTargetVisible = undefined;
+        this.onResize?.();
         return;
       }
       const fresh = this.getState();

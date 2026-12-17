@@ -703,8 +703,13 @@ test(
       const boxAfter = (await followPage.evaluate(
         "document.getElementById('__demo_rec_presenter_overlay__')?.dataset.box ?? ''",
       )) as string;
+      const resizedBb = await followPage.locator("#btn-preset").boundingBox();
+      assert.ok(resizedBb, "resized target has bounding box");
+      const expectedAfter = `${Math.round(resizedBb.x)},${Math.round(resizedBb.y)},${Math.round(resizedBb.width)},${Math.round(resizedBb.height)}`;
       assert.notEqual(boxBefore, "", "overlay painted before resize");
-      assert.notEqual(boxAfter, boxBefore, "overlay coordinates realigned after viewport resize");
+      assert.notEqual(boxAfter, "", "overlay still present after resize");
+      assert.notEqual(boxAfter, boxBefore, "overlay coordinates moved after viewport resize");
+      assert.equal(boxAfter, expectedAfter, "overlay box matches exact resized target coordinates");
       assert.equal(
         rt.presenter.active()?.getEvents().length,
         eventsBeforeResize,

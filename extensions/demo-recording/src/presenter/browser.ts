@@ -228,6 +228,7 @@ export class PresenterBrowserManager {
       bounded.browser.once("disconnected", handleUnexpectedClose);
 
       observer.attach(page);
+      await observer.seedViewport(page);
       opts.session.setBrowserStatus(true, "following");
       await this.syncOverlay();
       return { url: page.url() };

@@ -43,7 +43,7 @@ const SCREEN_BODY = {
   annotations: (p) => html`<${Annotations} events=${p.events} stages=${p.stages} />`,
   render: (p) => html`<${Render} events=${p.events} stages=${p.stages} />`,
   presenter: (p) =>
-    html`<${Presenter} events=${p.events} popout=${p.popout} layoutHint=${p.layoutHint} />`,
+    html`<${Presenter} events=${p.events} popout=${p.popout} layoutHint=${p.layoutHint} query=${p.query} />`,
   config: (p) => html`<${Config} events=${p.events} />`,
   projects: (p) => html`<${Projects} events=${p.events} directorWorking=${p.directorWorking} />`,
   feedback: (p) =>
@@ -127,7 +127,8 @@ export function App() {
       route?.valid &&
       route.screen !== "map" &&
       route.screen !== "projects" &&
-      route.screen !== "feedback"
+      route.screen !== "feedback" &&
+      route.screen !== "presenter"
     )
       writeLastPlace(slug, route);
   }, [slug, route?.raw]);
@@ -322,6 +323,7 @@ export function App() {
     onOpenFeedback: openFeedback,
     popout,
     layoutHint: route?.query?.layout,
+    query: route?.query ?? {},
   });
   // Pop-out presenter companion (e.g. 1400x160 wide strip or 440x820 sidebar) runs chrome-free!
   if (popout) {

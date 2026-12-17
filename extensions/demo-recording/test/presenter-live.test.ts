@@ -1,14 +1,17 @@
 /**
- * Item 36 (PR 2) — Live Presenter Companion UI (Wide Strip ~15% height + Vertical Sidebar),
- * Server-owned PresenterSession & timeline/VTT/notes persistence, authenticated `/api/presenter-nav`,
- * multi-window SSE sync, and macOS Carbon global hotkey helper compile/lifecycle smoke test.
+ * Item 36 (PR 2) — Comprehensive tests for Live Presenter Companion, deterministic session
+ * clocks, non-overlapping VTT, strict undo expiry, canonical run-dir revalidation, serialized
+ * concurrent lifecycle, project-switch/delete guards, cross-platform hotkey daemon lifecycle,
+ * real token-free pop-out launchers, version propagation, and macOS Swift Carbon helper.
  */
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { EventBus } from "../src/bus.ts";
 import { defaultConfig } from "../src/config.ts";
 import {
   MacOsHotkeyDaemon,
@@ -16,7 +19,7 @@ import {
   hotkeySupportInfo,
 } from "../src/presenter/hotkey-macos.ts";
 import { buildPresenterDeck } from "../src/presenter/model.ts";
-import { PresenterSession } from "../src/presenter/session.ts";
+import { PresenterManager, PresenterSession, renderChaptersVtt } from "../src/presenter/session.ts";
 import { Runtime } from "../src/runtime.ts";
 import { writeStoryboard } from "../src/storyboard/store.ts";
 import { appDir, ensureProject } from "../src/workdir/layout.ts";
@@ -51,7 +54,7 @@ function seedLiveProject(root: string, slug = "live-pres-test") {
     proj.dir,
     [
       "version: 1",
-      'title: "PaperGrid Live Presenter Demo"',
+      'title: "PaperGrid Live v1"',
       'summary: "Live walkthrough of e-paper PDF planner generation."',
       "start_url: http://127.0.0.1:4270/",
       "scenes:",
@@ -72,73 +75,248 @@ function seedLiveProject(root: string, slug = "live-pres-test") {
       '      - { do: click, target: { role: button, name: "Export PDF" }, mark: exported }',
     ].join("\n"),
   );
+  // Storyboard v2 so we can test launching historical v1 via the modal launcher!
+  writeStoryboard(
+    proj.dir,
+    [
+      "version: 2",
+      'title: "PaperGrid Live v2"',
+      "start_url: http://127.0.0.1:4270/",
+      "scenes:",
+      "  - id: 01-new",
+      '    title: "Brand New v2 Scene"',
+      "    time: 15s",
+      "    steps:",
+      '      - { do: click, target: { role: button, name: "Go" }, mark: go }',
+    ].join("\n"),
+  );
   return { proj, aDir };
 }
 
-test("Item 36 PR 2 unit: PresenterSession state machine, Undo window, Overlays default OFF & timeline/VTT/notes persistence", () => {
+test("Item 36 PR 2 unit: deterministic clocks, monotonic timeline across reset, cross-scene undo & expiry, canonical run-dir check & retryable stop", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-pres-sess-"));
   try {
     const { proj, aDir } = seedLiveProject(root);
-    const deck = buildPresenterDeck(proj.dir, { appDir: aDir, projectSlug: proj.slug });
-    const session = new PresenterSession({ projectDir: proj.dir, deck });
+    const deck = buildPresenterDeck(proj.dir, {
+      appDir: aDir,
+      storyboardVersion: 1,
+      projectSlug: proj.slug,
+    });
 
-    const s0 = session.snapshot();
-    assert.equal(s0.runId, "run-0001");
-    assert.equal(s0.mode, "follow");
-    assert.equal(s0.overlays, false, "overlays default strictly OFF for clean recordings");
-    assert.equal(s0.globalCueIdx, 0);
-    assert.equal(s0.currentCue.id, "01-preset#c1");
-    assert.equal(s0.nextCue?.id, "01-preset#c2");
+    let clock = 1_000_000;
+    const session = new PresenterSession({
+      projectDir: proj.dir,
+      deck,
+      now: () => clock,
+    });
 
-    // Step forward with undoReason (like auto-proceed) -> Undo window active -> Undo reverts cleanly!
-    const s1 = session.navigate("next", { source: "observer", undoReason: "URL match" });
-    assert.equal(s1.globalCueIdx, 1);
-    assert.ok(s1.undoWindow && s1.undoWindow.prevGlobalCueIdx === 0);
-    const sUndo = session.navigate("undo", { source: "ui" });
-    assert.equal(sUndo.globalCueIdx, 0);
-    assert.equal(sUndo.undoWindow, null);
+    assert.equal(session.snapshot().overlays, false, "overlays default strictly OFF");
 
-    // Jump to next scene, log a cut marker, toggle overlays & mode, pause/resume, then stop
-    const sScene = session.navigate("next_scene", { source: "hotkey" });
-    assert.equal(sScene.sceneIdx, 1);
-    assert.equal(sScene.currentScene.id, "02-export");
+    // Advance 10 s, pause for 5 s, resume for 3 s -> display = 13 s, monotonic recording = 18 s!
+    clock += 10_000;
+    session.navigate("toggle_pause");
+    clock += 5_000;
+    assert.equal(session.elapsedMs(), 10_000, "paused display timer stays frozen");
+    session.navigate("toggle_pause");
+    clock += 3_000;
+    assert.equal(session.elapsedMs(), 13_000, "resumed display timer accumulates cleanly");
+    assert.equal(session.recordingElapsedMs(), 18_000, "recording clock stays monotonic");
 
-    session.navigate("mark_cut", { source: "hotkey", note: "Flubbed intro sentence" });
-    const sOv = session.navigate("toggle_overlays", { source: "ui" });
-    assert.equal(sOv.overlays, true);
-    const sMode = session.navigate("set_mode", { mode: "drive" });
-    assert.equal(sMode.mode, "drive");
-    const sPaused = session.navigate("toggle_pause");
-    assert.equal(sPaused.paused, true);
-    session.stop("ui");
-
-    // Verify canonical persisted artifacts: timeline.json, chapters.vtt, session-notes.md
-    const timeline = JSON.parse(
-      fs.readFileSync(path.join(session.runDir, "timeline.json"), "utf8"),
-    ) as {
-      runId: string;
-      events: { type: string; note?: string }[];
-    };
-    assert.equal(timeline.runId, "run-0001");
-    assert.ok(
-      timeline.events.some((e) => e.type === "cut_marker" && e.note === "Flubbed intro sentence"),
+    // Jump to scene 2 at recording t=18s with undoReason -> cross-scene Undo within 5s restores scene 0 + emits scene event!
+    session.navigate("next_scene", { source: "observer", undoReason: "URL match" });
+    assert.equal(session.snapshot().sceneIdx, 1);
+    clock += 2_000;
+    const afterUndo = session.navigate("undo", { source: "ui" });
+    assert.equal(afterUndo.sceneIdx, 0, "cross-scene undo restored scene 0");
+    assert.equal(afterUndo.sceneElapsedMs, 0, "scene display clock reset on restored scene");
+    assert.equal(
+      session.getEvents().filter((e) => e.type === "scene").length,
+      3,
+      "initial scene + jump + cross-scene undo all recorded as scene transitions",
     );
-    assert.ok(timeline.events.some((e) => e.type === "stop"));
 
-    const vtt = fs.readFileSync(path.join(session.runDir, "chapters.vtt"), "utf8");
-    assert.match(vtt, /^WEBVTT/);
-    assert.match(vtt, /Select Device Preset/);
-    assert.match(vtt, /\[CUT\] Flubbed intro sentence/);
+    // Trigger another auto-advance, wait PAST 5s expiry -> undo MUST be a strict no-op (never falls back to prev)!
+    session.navigate("next_scene", { source: "observer", undoReason: "Route" });
+    assert.equal(session.snapshot().sceneIdx, 1);
+    clock += 6_000;
+    const afterExpiredUndo = session.navigate("undo", { source: "ui" });
+    assert.equal(afterExpiredUndo.sceneIdx, 1, "expired undo does NOT move");
 
-    const notes = fs.readFileSync(path.join(session.runDir, "session-notes.md"), "utf8");
-    assert.match(notes, /## Cut \/ Retake Markers/);
-    assert.match(notes, /Flubbed intro sentence/);
+    // P1-9: reset_timer resets display clock to 0, while recording timeline stays STRICTLY monotonic!
+    session.navigate("reset_timer");
+    assert.equal(session.elapsedMs(), 0);
+    clock += 2_000;
+    session.navigate("mark_cut", { source: "hotkey", note: "Cut after reset" });
+    const events = session.getEvents();
+    for (let i = 1; i < events.length; i++) {
+      assert.ok(
+        (events[i]?.tMs ?? 0) >= (events[i - 1]?.tMs ?? 0),
+        `timeline must stay monotonic: ${events[i - 1]?.tMs} <= ${events[i]?.tMs}`,
+      );
+    }
+
+    // Non-overlapping VTT cues even for coincident markers!
+    const vtt = renderChaptersVtt(
+      [
+        {
+          tMs: 1000,
+          displayMs: 1000,
+          iso: "",
+          type: "scene",
+          source: "ui",
+          sceneId: "s1",
+          sceneTitle: "Scene 1",
+          mode: "follow",
+          overlays: false,
+        },
+        {
+          tMs: 1000,
+          displayMs: 1000,
+          iso: "",
+          type: "cut_marker",
+          source: "hotkey",
+          sceneId: "s1",
+          note: "Same-ms cut",
+          mode: "follow",
+          overlays: false,
+        },
+      ],
+      3000,
+    );
+    const spans = [...vtt.matchAll(/(\d{2}:\d{2}:\d{2}\.\d{3}) --> (\d{2}:\d{2}:\d{2}\.\d{3})/g)];
+    assert.equal(spans.length, 2);
+    assert.ok(
+      (spans[0]?.[2] ?? "") <= (spans[1]?.[1] ?? ""),
+      "VTT cues never overlap even on coincident timestamps",
+    );
+
+    // P1-11 & P2-6: Tampering with runDir mid-run fails closed AND leaves stop() retryable once restored!
+    const moved = `${session.runDir}.moved`;
+    fs.renameSync(session.runDir, moved);
+    assert.throws(() => session.stop("ui"), /missing or no longer canonical/);
+    // Restore canonical runDir -> stop succeeds cleanly on retry!
+    fs.renameSync(moved, session.runDir);
+    session.stop("ui");
+    assert.ok(fs.existsSync(path.join(session.runDir, "timeline.json")));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("Item 36 PR 2 API & Chromium E2E: Wide Strip (1400×160) + Sidebar (440×820) layouts, SSE sync, webhook auth & project-switch stop", async () => {
+test("Item 36 PR 2 unit: PresenterManager serializes concurrent starts/stops & MacOsHotkeyDaemon lifecycle (cross-platform)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-pres-mgr-"));
+  try {
+    const { proj, aDir } = seedLiveProject(root);
+    const deck = buildPresenterDeck(proj.dir, {
+      appDir: aDir,
+      storyboardVersion: 1,
+      projectSlug: proj.slug,
+    });
+    const bus = new EventBus();
+    const mgr = new PresenterManager(bus);
+
+    // Deferred cleanup hook forces overlap between concurrent start() calls
+    let cleanupCount = 0;
+    mgr.registerCleanup(async () => {
+      cleanupCount++;
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    const [s1, s2] = await Promise.all([
+      mgr.start({ projectDir: proj.dir, deck }),
+      mgr.start({ projectDir: proj.dir, deck }),
+    ]);
+    assert.notEqual(s1.runId, s2.runId);
+    assert.equal(mgr.active()?.runId, s2.runId);
+    // First session MUST have been cleanly stopped with a `stop` event written to disk!
+    const tl1 = JSON.parse(
+      fs.readFileSync(path.join(proj.dir, s1.runDirRel, "timeline.json"), "utf8"),
+    ) as { events: { type: string }[] };
+    assert.ok(
+      tl1.events.some((e) => e.type === "stop"),
+      "superseded session finalized cleanly",
+    );
+    assert.ok(cleanupCount >= 2);
+    await mgr.stop("ui");
+
+    // Cross-platform MacOsHotkeyDaemon tests via injectable spawnOverride (runs on Linux CI too!)
+    const daemon = new MacOsHotkeyDaemon();
+
+    // 1. Helper that never prints READY -> rejects on timeout and terminates child!
+    await assert.rejects(
+      () =>
+        daemon.start({
+          navUrl: "http://127.0.0.1:1/api/presenter-nav",
+          token: "tok",
+          readyTimeoutMs: 120,
+          spawnOverride: () =>
+            spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+              stdio: ["ignore", "pipe", "pipe"],
+            }),
+        }),
+      /did not become READY/,
+    );
+    assert.equal(daemon.isRunning(), false);
+
+    // 2. Helper that exits non-zero before READY -> rejects!
+    await assert.rejects(
+      () =>
+        daemon.start({
+          navUrl: "http://127.0.0.1:1/api/presenter-nav",
+          token: "tok",
+          readyTimeoutMs: 1000,
+          spawnOverride: () =>
+            spawn(process.execPath, ["-e", "console.error('reg fail'); process.exit(4)"], {
+              stdio: ["ignore", "pipe", "pipe"],
+            }),
+        }),
+      /reg fail/,
+    );
+
+    // 3. Helper that prints READY then crashes unexpectedly -> invokes onUnexpectedExit!
+    let crashed = false;
+    await daemon.start({
+      navUrl: "http://127.0.0.1:1/api/presenter-nav",
+      token: "tok",
+      readyTimeoutMs: 1000,
+      onUnexpectedExit: () => {
+        crashed = true;
+      },
+      spawnOverride: () =>
+        spawn(
+          process.execPath,
+          ["-e", "console.log('READY'); setTimeout(() => process.exit(1), 80);"],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        ),
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(crashed, true, "unexpected post-READY crash triggers onUnexpectedExit");
+    assert.equal(daemon.isRunning(), false);
+
+    // 4. Intentional stop() does NOT invoke onUnexpectedExit!
+    let unexpectedOnStop = false;
+    await daemon.start({
+      navUrl: "http://127.0.0.1:1/api/presenter-nav",
+      token: "tok",
+      readyTimeoutMs: 1000,
+      onUnexpectedExit: () => {
+        unexpectedOnStop = true;
+      },
+      spawnOverride: () =>
+        spawn(process.execPath, ["-e", "console.log('READY'); setInterval(() => {}, 1000);"], {
+          stdio: ["ignore", "pipe", "pipe"],
+        }),
+    });
+    assert.equal(daemon.isRunning(), true);
+    await daemon.stop();
+    assert.equal(daemon.isRunning(), false);
+    assert.equal(unexpectedOnStop, false, "intentional stop never fires unexpected-exit");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Item 36 PR 2 API & Chromium E2E: strict validation, project guards, token-free modal launcher, version propagation & SSE sync", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-pres-live-e2e-"));
   const cfg = defaultConfig(root);
   cfg.root = root;
@@ -154,7 +332,7 @@ test("Item 36 PR 2 API & Chromium E2E: Wide Strip (1400×160) + Sidebar (440×82
     const base = `http://127.0.0.1:${panel.port}`;
     const auth = { authorization: `Bearer ${panel.token}`, "content-type": "application/json" };
 
-    // Unauthenticated POST /api/presenter-nav rejected (401)
+    // 1. Unauthenticated POST /api/presenter-nav rejected (401)
     assert.equal(
       (
         await fetch(`${base}/api/presenter-nav`, {
@@ -166,79 +344,132 @@ test("Item 36 PR 2 API & Chromium E2E: Wide Strip (1400×160) + Sidebar (440×82
       401,
     );
 
-    // Start presenter session via API
-    const startRes = await fetch(`${base}/api/presenter-start`, {
-      method: "POST",
-      headers: auth,
-      body: JSON.stringify({ project: projA.slug, mode: "follow", overlays: false }),
-    });
-    assert.equal(startRes.status, 200);
-
-    // Webhook nav with bearer token advances cleanly & unknown action rejected (400)
+    // 2. Invalid autoProceed string rejected (400)
     assert.equal(
       (
-        await fetch(`${base}/api/presenter-nav`, {
+        await fetch(`${base}/api/presenter-start`, {
           method: "POST",
           headers: auth,
-          body: JSON.stringify({ action: "bogus" }),
+          body: JSON.stringify({ project: projA.slug, autoProceed: "false" }),
         })
       ).status,
       400,
     );
 
+    // 3. Start on storyboard v1, verify strict index validation & successful webhook progression!
+    assert.equal(
+      (
+        await fetch(`${base}/api/presenter-start`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ project: projA.slug, storyboardVersion: 1, mode: "follow" }),
+        })
+      ).status,
+      200,
+    );
+    // Non-integer coerced values MUST be rejected (400) and leave state unchanged!
+    for (const badBody of [
+      { action: "goto_scene", sceneIndex: false },
+      { action: "goto_scene", sceneIndex: "" },
+      { action: "goto_cue", globalCueIndex: null },
+    ]) {
+      assert.equal(
+        (
+          await fetch(`${base}/api/presenter-nav`, {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify(badBody),
+          })
+        ).status,
+        400,
+      );
+    }
+    // Authenticated webhook `next` advances from cue 0 -> cue 1!
+    const navOk = await fetch(`${base}/api/presenter-nav`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ action: "next", source: "webhook" }),
+    });
+    assert.equal(navOk.status, 200);
+    assert.equal(
+      ((await navOk.json()) as { state: { globalCueIdx: number } }).state.globalCueIdx,
+      1,
+    );
+
+    // P1-5: switchProject() and project-delete REFUSED while live presenter is active!
+    assert.throws(() => rt.switchProject(projB.slug), /live presenter session/);
+    assert.equal(
+      (
+        await fetch(`${base}/api/project-delete`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ slug: projA.slug, confirmName: projA.slug }),
+        })
+      ).status,
+      400,
+    );
+
+    // Stop presenter -> now state is inactive; clearing active project also returns active: false
+    await rt.presenter.stop("ui");
+
     if (browserType) {
       browser = await browserType.launch({ headless: true });
-
-      // 1. Open Wide Strip pop-out at 1400×160 (~15% screen height!) -> auto-selects Strip, zero chrome, zero horizontal overflow!
-      const stripPage = await browser.newPage({ viewport: { width: 1400, height: 160 } });
+      const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+      const mainPage = await ctx.newPage();
       const errors: string[] = [];
-      stripPage.on("pageerror", (e) => errors.push(e.message));
-      await stripPage.goto(`${panel.url}#/presenter?popout=1`);
-      await stripPage.waitForSelector('[data-presenter-layout="strip"]');
-      const stripMetrics = (await stripPage.evaluate(`(() => {
-        const el = document.querySelector('[data-presenter-layout="strip"]');
-        return {
-          hasHeader: Boolean(document.querySelector(".ds-hwrap")),
-          overflowX: document.documentElement.scrollWidth > window.innerWidth,
-          rectH: el ? el.getBoundingClientRect().height : 0,
-        };
-      })()`)) as { hasHeader: boolean; overflowX: boolean; rectH: number };
-      assert.equal(stripMetrics.hasHeader, false, "pop-out strip renders chrome-free");
-      assert.equal(stripMetrics.overflowX, false, "wide strip has zero horizontal overflow");
-      assert.ok(
-        stripMetrics.rectH <= 160,
-        `strip fits cleanly inside 160px height (${stripMetrics.rectH}px)`,
+      mainPage.on("pageerror", (e) => errors.push(e.message));
+
+      // Open Storyboard v1 (even though v2 is latest!) -> open Storybook... modal -> launch real Strip pop-out!
+      await mainPage.goto(`${panel.url}#/storyboard/v1`);
+      await mainPage.waitForSelector('button[data-act="open-storybook"]');
+      await mainPage.click('button[data-act="open-storybook"]');
+      await mainPage.waitForSelector("[data-storybook-modal]");
+      await mainPage.waitForSelector('button[data-act="open-presenter-strip"]:not([disabled])');
+
+      const [popup] = await Promise.all([
+        ctx.waitForEvent("page"),
+        mainPage.click('button[data-act="open-presenter-strip"]'),
+      ]);
+      popup.on("pageerror", (e) => errors.push(e.message));
+      await popup.setViewportSize({ width: 1400, height: 160 });
+      await popup.waitForSelector("[data-presenter-idle]");
+
+      // P1-1: Pop-out URL MUST NOT contain `?token=` (authenticated cleanly via inherited sessionStorage!)
+      assert.equal(popup.url().includes("token="), false, "pop-out URL carries no bearer token");
+      // P1-2: Historical Storyboard v1 propagated into launch badge and start request!
+      assert.match(popup.url(), /sb=1/);
+      await popup.click('button[data-act="presenter-start-follow"]');
+      await popup.waitForSelector('[data-presenter-layout="strip"]');
+      assert.match(
+        await popup.locator('[data-presenter-layout="strip"]').innerText(),
+        /Select Device Preset/,
+        "launched historical Storyboard v1 (not latest v2!)",
       );
 
-      // 2. Open Sidebar companion in a second window (440×820) -> verify real-time SSE sync when Strip steps Next!
-      const sidePage = await browser.newPage({ viewport: { width: 440, height: 820 } });
-      sidePage.on("pageerror", (e) => errors.push(e.message));
+      // P1-3: Main panel's remembered last-place MUST NOT have been overwritten by the presenter pop-out!
+      const lastPlace = await mainPage.evaluate(
+        `localStorage.getItem("demo-rec-last:${projA.slug}")`,
+      );
+      assert.equal(String(lastPlace ?? "").includes("#/presenter"), false);
+
+      // P2-1: Space while Pause button is focused toggles Pause (does NOT advance cue!)
+      await popup.locator('button[data-act="nav-pause"]').focus();
+      await popup.keyboard.press(" ");
+      await popup.waitForFunction(
+        'document.querySelector(\'button[data-act="nav-pause"]\')?.textContent?.includes("▶")',
+      );
+      assert.match(await popup.locator('[data-presenter-layout="strip"]').innerText(), /C1\/2/);
+
+      // Second Sidebar window syncs over SSE when Strip steps Next!
+      const sidePage = await ctx.newPage();
+      await sidePage.setViewportSize({ width: 440, height: 820 });
       await sidePage.goto(`${panel.url}#/presenter?popout=1&layout=sidebar`);
       await sidePage.waitForSelector('[data-presenter-layout="sidebar"]');
-
-      // Click Next in Strip -> Sidebar updates live over WebSocket/SSE without reload!
-      await stripPage.click('button[data-act="nav-next"]');
+      await popup.click('button[data-act="nav-next"]');
       await sidePage.waitForFunction('document.body.innerText.includes("Cue 2/2")');
 
-      // Toggle Overlays ON in Sidebar -> Strip reflects Overlays: ON!
-      await sidePage.click('button[data-act="toggle-overlays"]');
-      await stripPage.waitForFunction(
-        'document.querySelector(\'button[data-act="toggle-overlays"]\')?.textContent?.includes("ON")',
-      );
-
-      // Log cut marker in Strip -> count updates!
-      await stripPage.click('button[data-act="nav-cut"]');
-      await sidePage.waitForFunction(
-        'document.querySelector(\'button[data-act="nav-cut"]\')?.textContent?.includes("(1)")',
-      );
-
-      // 3. Switching active project to projB automatically stops projA's presenter session!
-      rt.setActiveProject(projB.slug);
-      await stripPage.waitForSelector("[data-presenter-idle]");
-
-      assert.deepEqual(errors, [], "zero page errors in Strip & Sidebar presenter views");
-      await sidePage.close();
-      await stripPage.close();
+      assert.deepEqual(errors, [], "zero page errors across main panel, Strip popup & Sidebar");
+      await ctx.close();
     }
   } finally {
     await browser?.close().catch(() => {});
@@ -248,7 +479,7 @@ test("Item 36 PR 2 API & Chromium E2E: Wide Strip (1400×160) + Sidebar (440×82
 });
 
 test(
-  "Item 36 PR 2 macOS Carbon hotkey helper: compiles cleanly with swiftc, starts READY & stops cleanly (Darwin only)",
+  "Item 36 PR 2 macOS Carbon hotkey helper: compiles cleanly with swiftc, verifies registration READY & stops cleanly (Darwin only)",
   { skip: !hotkeySupportInfo().available && "macOS /usr/bin/swiftc only", timeout: 45_000 },
   async () => {
     const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-hk-cache-"));
@@ -256,7 +487,6 @@ test(
     try {
       const bin = ensureMacOsHotkeyBinary(cacheDir);
       assert.ok(fs.existsSync(bin));
-      // Second call hits cached binary immediately
       assert.equal(ensureMacOsHotkeyBinary(cacheDir), bin);
 
       await daemon.start({

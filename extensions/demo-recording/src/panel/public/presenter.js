@@ -1,12 +1,16 @@
 // Live Presenter Companion (Item 36 PR 2, R4-7).
 // Responsive dual layout:
-//   - Wide Strip (~15% screen height, e.g. 1400×160 px): 3-column horizontal teleprompter bar
-//     designed to sit cleanly beside or below/above a full-screen recording scene.
-//   - Vertical Sidebar (360–540 px wide or full tab): stacked cue card, zoomable reference
-//     screenshot, collapsible VO script, live cut-marker logger, and hotkeys/webhook drawer.
+//   - Wide Strip (~15% screen height, e.g. 1400×175 outer / ~1400×160 inner):
+//     3-column horizontal teleprompter bar beside a full-screen recording scene.
+//   - Vertical Sidebar (440×820 or narrow viewports < 800px): stacked cue card,
+//     zoomable reference screenshot, collapsible VO script, cut-marker logger & hotkeys drawer.
 import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
-import { copyText, media, post, token, useApi } from "./core.js";
+import { copyText, media, post, useApi } from "./core.js";
 import { errorToast, toast } from "./dialog.js";
+
+const STRIP_MIN_WIDTH = 800;
+const STRIP_FEATURES = "popup=yes,width=1400,height=175,resizable=yes";
+const SIDEBAR_FEATURES = "popup=yes,width=440,height=820,resizable=yes";
 
 const fmtClock = (ms) => {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -27,10 +31,13 @@ function paceTone(elapsedMs, budgetMs) {
   return "ok";
 }
 
-function detectLayout(hint) {
-  if (hint === "strip" || hint === "sidebar") return hint;
-  // Auto-select wide strip whenever viewport is wide & short (~15–25% of a wide display!)
-  return window.innerWidth >= 820 && window.innerHeight <= 300 ? "strip" : "sidebar";
+function detectLayout(pref) {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  // Never clip the 3-column strip on narrow viewports (< 800 px)
+  if (w < STRIP_MIN_WIDTH) return "sidebar";
+  if (pref === "strip" || pref === "sidebar") return pref;
+  return h <= 300 ? "strip" : "sidebar";
 }
 
 function isEditableEl(el) {
@@ -39,13 +46,28 @@ function isEditableEl(el) {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
 }
 
-export function Presenter({ events, popout = false, layoutHint }) {
+function isInteractiveButton(el) {
+  if (!el) return false;
+  const tag = el.tagName;
+  return tag === "BUTTON" || tag === "A" || tag === "SUMMARY";
+}
+
+function parseQueryInt(v, allowZero = false) {
+  if (v === undefined || v === null || v === "") return undefined;
+  const re = allowZero ? /^(?:0|[1-9]\d*)$/ : /^[1-9]\d*$/;
+  return re.test(String(v).trim()) ? Number(v) : undefined;
+}
+
+export function Presenter({ events, popout = false, layoutHint, query = {} }) {
   const apiState = useApi("/api/presenter-state", events, /^(presenter|project)\./);
   const data = apiState.data;
   const [layoutPref, setLayoutPref] = useState(
     layoutHint === "strip" || layoutHint === "sidebar" ? layoutHint : "auto",
   );
-  const [layout, setLayout] = useState(() => detectLayout(layoutHint));
+  const [layout, setLayout] = useState(() =>
+    detectLayout(layoutHint === "strip" || layoutHint === "sidebar" ? layoutHint : "auto"),
+  );
+  const [canStripHere, setCanStripHere] = useState(() => window.innerWidth >= STRIP_MIN_WIDTH);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const [showScript, setShowScript] = useState(false);
@@ -55,13 +77,16 @@ export function Presenter({ events, popout = false, layoutHint }) {
   dataRef.current = data;
 
   useEffect(() => {
-    const sync = () => setLayout(detectLayout(layoutPref === "auto" ? undefined : layoutPref));
+    const sync = () => {
+      setCanStripHere(window.innerWidth >= STRIP_MIN_WIDTH);
+      setLayout(detectLayout(layoutPref));
+    };
     sync();
     window.addEventListener("resize", sync);
     return () => window.removeEventListener("resize", sync);
   }, [layoutPref]);
 
-  // Smooth 500 ms live timer tick while an unpaused presenter session is running
+  // Smooth 500 ms live timer tick while unpaused
   useEffect(() => {
     if (!data?.active || data.paused) return undefined;
     setNow(Date.now());
@@ -69,9 +94,19 @@ export function Presenter({ events, popout = false, layoutHint }) {
     return () => clearInterval(id);
   }, [data?.active, data?.paused, data?.snapshotAt]);
 
+  // Independent Undo expiry timer — fires even while pacing timer is paused!
+  useEffect(() => {
+    const exp = data?.undoWindow?.expiresAt;
+    if (!exp) return undefined;
+    const left = Math.max(0, exp - Date.now());
+    const id = setTimeout(() => setNow(Date.now()), left + 25);
+    return () => clearTimeout(id);
+  }, [data?.undoWindow?.expiresAt]);
+
+  /** Send a navigation command; returns true ONLY when the server accepted it. */
   const sendNav = async (action, extra = {}) => {
     const cur = dataRef.current;
-    if (!cur?.active) return;
+    if (!cur?.active) return false;
     try {
       await post("/api/presenter-nav", {
         project: cur.project,
@@ -80,16 +115,23 @@ export function Presenter({ events, popout = false, layoutHint }) {
         ...extra,
       });
       apiState.reload();
+      return true;
     } catch (e) {
       errorToast(e, `presenter ${action}`);
+      return false;
     }
   };
 
-  // Local keyboard shortcuts when companion window has focus
+  // Local keyboard shortcuts — respects defaultPrevented, active dialogs, repeats, and focused buttons!
   useEffect(() => {
     const onKey = (ev) => {
-      if (!dataRef.current?.active || isEditableEl(ev.target)) return;
-      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (!dataRef.current?.active) return;
+      if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (isEditableEl(ev.target)) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      if (ev.key === " " && isInteractiveButton(ev.target)) return;
+      if (ev.repeat && ["m", "r", "o", "u"].includes(ev.key)) return;
+
       if (ev.key === " " || ev.key === "ArrowRight" || ev.key === "ArrowDown") {
         ev.preventDefault();
         void sendNav("next");
@@ -104,8 +146,9 @@ export function Presenter({ events, popout = false, layoutHint }) {
         void sendNav("prev_scene");
       } else if (ev.key === "m") {
         ev.preventDefault();
-        void sendNav("mark_cut");
-        toast("Cut marker logged", { kind: "info" });
+        void sendNav("mark_cut").then((ok) => {
+          if (ok) toast("Cut marker logged", { kind: "info" });
+        });
       } else if (ev.key === "u") {
         ev.preventDefault();
         void sendNav("undo");
@@ -124,11 +167,19 @@ export function Presenter({ events, popout = false, layoutHint }) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Propagate exact storyboard / VO / polished-cue selection from launch query (including explicit 0!)
   const startSession = async (mode = "follow") => {
     setBusy(true);
     try {
+      const sbV = parseQueryInt(query.sb, false);
+      const voV = parseQueryInt(query.vo, true);
+      const cueV = parseQueryInt(query.cues, true);
+      const proj = query.project || data?.project;
       await post("/api/presenter-start", {
-        ...(data?.project ? { project: data.project } : {}),
+        ...(proj ? { project: proj } : {}),
+        ...(sbV !== undefined ? { storyboardVersion: sbV } : {}),
+        ...(voV !== undefined ? { voVersion: voV } : {}),
+        ...(cueV !== undefined ? { polishedCueVersion: cueV } : {}),
         mode,
         overlays: false,
       });
@@ -177,12 +228,15 @@ export function Presenter({ events, popout = false, layoutHint }) {
     else toast(`Could not copy ${label}`, { kind: "error" });
   };
 
+  // Clean same-origin pop-out URL (NEVER carries `?token=` — inherits `sessionStorage` from opener!)
   const popOut = (kind) => {
-    const url = `${location.pathname}?token=${encodeURIComponent(token)}#/presenter?popout=1&layout=${kind}`;
-    const feat =
-      kind === "strip"
-        ? "popup=yes,width=1400,height=175,resizable=yes"
-        : "popup=yes,width=440,height=820,resizable=yes";
+    const qs = new URLSearchParams({ popout: "1", layout: kind });
+    if (query.project) qs.set("project", query.project);
+    if (query.sb) qs.set("sb", query.sb);
+    if (query.vo !== undefined && query.vo !== "") qs.set("vo", query.vo);
+    if (query.cues !== undefined && query.cues !== "") qs.set("cues", query.cues);
+    const url = `${location.pathname}#/presenter?${qs.toString()}`;
+    const feat = kind === "strip" ? STRIP_FEATURES : SIDEBAR_FEATURES;
     window.open(url, `demo-rec-presenter-${kind}`, feat);
   };
 
@@ -195,15 +249,27 @@ export function Presenter({ events, popout = false, layoutHint }) {
 
   // Idle launcher view when no presenter session is active
   if (!data.active) {
+    const selectionSummary = [
+      query.sb ? `Storyboard v${query.sb}` : null,
+      query.vo === "0" ? "No VO" : query.vo ? `VO v${query.vo}` : null,
+      query.cues === "0"
+        ? "Deterministic cues"
+        : query.cues
+          ? `Polished cues v${query.cues}`
+          : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
     return html`<section class="ds-root card ds-stack" data-presenter-idle>
       <div class="ds-row-flex" style="flex-wrap:wrap;gap:var(--space-2)">
         <h2 style="margin:0">Live Presenter Companion</h2>
+        ${selectionSummary ? html`<span class="ds-badge" data-tone="info" data-launch-selection>${selectionSummary}</span>` : null}
         <span class="ds-grow"></span>
-        ${!popout ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" onClick=${() => popOut("strip")}>Pop out Wide Strip (1400×175) ↗</button>` : null}
-        ${!popout ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" onClick=${() => popOut("sidebar")}>Pop out Sidebar ↗</button>` : null}
+        ${!popout ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="popout-strip" onClick=${() => popOut("strip")}>Pop out Wide Strip (1400×175) ↗</button>` : null}
+        ${!popout ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="popout-sidebar" onClick=${() => popOut("sidebar")}>Pop out Sidebar ↗</button>` : null}
       </div>
       <p class="ds-small ds-muted">
-        Run your storyboard as a live teleprompter beside the app you are recording — works in a slim <strong>15%-height wide strip</strong> or a vertical sidebar, logs exact cue/cut timestamps (<code>timeline.json</code> & <code>chapters.vtt</code>), and keeps live overlays strictly <strong>OFF</strong> by default.
+        Run your storyboard as a live teleprompter beside the app you are recording — works in a slim <strong>15%-height wide strip</strong> or a vertical sidebar, logs exact chronological timestamps (<code>timeline.json</code> & <code>chapters.vtt</code>), and keeps live overlays strictly <strong>OFF</strong> by default.
       </p>
       <div class="ds-row-flex" style="gap:var(--space-2);flex-wrap:wrap">
         <button class="ds-btn ds-btn--primary" type="button" data-act="presenter-start-follow" disabled=${busy || !data.project} onClick=${() => startSession("follow")}>Start live presenter (Follow mode)</button>
@@ -230,7 +296,7 @@ export function Presenter({ events, popout = false, layoutHint }) {
 
   const webhookCurl = `curl -sS -X POST "${data.webhookEndpoint}" \\\n  -H "Authorization: Bearer <PANEL_TOKEN>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"action":"next","source":"webhook"}'`;
 
-  // ---------- WIDE STRIP LAYOUT (~15% screen height, e.g. 1400×160 px) ----------
+  // ---------- WIDE STRIP LAYOUT (~15% screen height, >= 800px wide) ----------
   if (layout === "strip") {
     return html`<div class="ds-root ds-presenter-strip" data-presenter-active data-presenter-layout="strip">
       <div class="ds-presenter-col">
@@ -274,9 +340,8 @@ export function Presenter({ events, popout = false, layoutHint }) {
           <span class="ds-grow"></span>
           <button class="ds-btn ds-btn--sm" type="button" data-act="nav-prev" disabled=${data.globalCueIdx <= 0} onClick=${() => sendNav("prev")}>←</button>
           <button class="ds-btn ds-btn--sm" type="button" data-act="nav-pause" onClick=${() => sendNav("toggle_pause")}>${data.paused ? "▶" : "⏸"}</button>
-          <button class="ds-btn ds-btn--sm" type="button" data-act="nav-cut" title="Log cut / retake timestamp (M)" onClick=${() => {
-            void sendNav("mark_cut");
-            toast("Cut marker logged", { kind: "info" });
+          <button class="ds-btn ds-btn--sm" type="button" data-act="nav-cut" title="Log cut / retake timestamp (M)" onClick=${async () => {
+            if (await sendNav("mark_cut")) toast("Cut marker logged", { kind: "info" });
           }}>✂ ${data.cutCount || ""}</button>
           <button class="ds-btn ds-btn--primary ds-btn--sm" type="button" data-act="nav-next" disabled=${data.globalCueIdx >= data.deck.totalCues - 1} onClick=${() => sendNav("next")}>Next →</button>
         </div>
@@ -292,8 +357,12 @@ export function Presenter({ events, popout = false, layoutHint }) {
         <span class="ds-presenter-timer" data-pace=${scenePace} data-presenter-timer>${fmtClock(liveSceneMs)} / ${fmtClock(scene.estimatedMs)}</span>
         <span class="ds-small ds-muted">Total ${fmtClock(liveTotalMs)} / ${fmtClock(data.deck.totalEstimatedMs)}</span>
         <span class="ds-grow"></span>
-        <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="switch-layout" onClick=${() => setLayoutPref("strip")}>Wide Strip</button>
-        ${!popout ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" onClick=${() => popOut("strip")}>Pop out Strip ↗</button>` : null}
+        ${
+          canStripHere
+            ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="switch-layout" onClick=${() => setLayoutPref("strip")}>Wide Strip</button>`
+            : html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="popout-strip" onClick=${() => popOut("strip")}>Pop out Strip ↗</button>`
+        }
+        ${!popout && canStripHere ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="popout-strip" onClick=${() => popOut("strip")}>Pop out Strip ↗</button>` : null}
         <button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="presenter-stop" disabled=${busy} onClick=${stopSession}>Stop & save</button>
       </div>
 
@@ -367,9 +436,10 @@ export function Presenter({ events, popout = false, layoutHint }) {
       <div class="ds-row-flex" style="gap:var(--space-2)">
         <input class="ds-input ds-grow" type="text" placeholder="Optional cut / retake note (e.g. flubbed intro)…" value=${cutNote} onInput=${(e) => setCutNote(e.target.value)} />
         <button class="ds-btn" type="button" data-act="nav-cut" onClick=${async () => {
-          await sendNav("mark_cut", { note: cutNote });
-          setCutNote("");
-          toast("Cut marker logged to timeline", { kind: "info" });
+          if (await sendNav("mark_cut", { note: cutNote })) {
+            setCutNote("");
+            toast("Cut marker logged to timeline", { kind: "info" });
+          }
         }}>✂ Log cut (${data.cutCount})</button>
       </div>
       ${

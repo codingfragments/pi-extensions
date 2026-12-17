@@ -1,12 +1,14 @@
 /**
  * Opt-in macOS Global Hotkey Helper via Carbon `RegisterEventHotKey` (Item 36 PR 2, R4-7).
  *
- * Why Carbon `RegisterEventHotKey` instead of `CGEventTap`:
+ * Security & reliability guarantees:
  * - Captures ONLY the 4 exact presenter chords — NEVER sees general keystrokes!
  * - Requires ZERO macOS Input Monitoring / Accessibility permissions!
- * - Compiles lazily (~1 s, cached by source SHA-256) with system `/usr/bin/swiftc` on macOS.
- * - Passes the bearer token strictly via child process `env` (NEVER on `argv` / `ps aux`).
- * - Cleanly reports `{ available: false }` on Linux / Windows / hosts without `swiftc`.
+ * - Passes the bearer token strictly via minimal child process `env` (NEVER on `argv`).
+ * - Swift helper verifies `InstallEventHandler == noErr` AND every `RegisterEventHotKey == noErr`
+ *   before printing `READY` (exits non-zero otherwise).
+ * - Readiness timeout REJECTS and kills the child (never falsely reports enabled!).
+ * - Unexpected post-ready crash invokes `onUnexpectedExit` so UI & SSE update immediately!
  */
 
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
@@ -35,7 +37,6 @@ export interface HotkeySupportInfo {
   chords: readonly HotkeyChordSpec[];
 }
 
-// ~90-line self-contained Swift binary using Carbon RegisterEventHotKey + AppKit event loop (zero Accessibility perms).
 export const MACOS_HOTKEY_SWIFT = `import AppKit
 import Carbon
 import Foundation
@@ -92,7 +93,11 @@ let handler: EventHandlerUPP = { _, event, _ in
     return noErr
 }
 
-InstallEventHandler(GetEventDispatcherTarget(), handler, 1, &eventType, nil, nil)
+let installStatus = InstallEventHandler(GetEventDispatcherTarget(), handler, 1, &eventType, nil, nil)
+guard installStatus == noErr else {
+    fputs("InstallEventHandler failed: \\(installStatus)\\n", stderr)
+    exit(3)
+}
 
 // Modifiers: Ctrl + Option (safe across browsers and editors)
 let mods = UInt32(controlKey | optionKey)
@@ -104,11 +109,11 @@ for (id, keyCode) in bindings {
     var ref: EventHotKeyRef?
     let hkId = EventHotKeyID(signature: sig, id: id)
     let st = RegisterEventHotKey(keyCode, mods, hkId, GetEventDispatcherTarget(), 0, &ref)
-    if st == noErr {
-        refs.append(ref)
-    } else {
-        fputs("failed to register hotkey \\(id): \\(st)\\n", stderr)
+    guard st == noErr else {
+        fputs("RegisterEventHotKey failed for chord \\(id): \\(st)\\n", stderr)
+        exit(4)
     }
+    refs.append(ref)
 }
 
 signal(SIGTERM) { _ in exit(0) }
@@ -193,69 +198,29 @@ export function ensureMacOsHotkeyBinary(cacheDir?: string): string {
   }
 }
 
+export interface StartHotkeyOptions {
+  navUrl: string;
+  token: string;
+  cacheDir?: string;
+  /** Readiness timeout in ms (default 4000). Rejects & kills helper if `READY` is not printed! */
+  readyTimeoutMs?: number;
+  /** Callback fired ONLY when the helper exits unexpectedly AFTER becoming ready (never on intentional stop). */
+  onUnexpectedExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+  /** Test seam: custom spawner so lifecycle/timeout/crash tests run deterministically on Linux CI too. */
+  spawnOverride?: (env: Record<string, string>) => ChildProcess;
+}
+
 export class MacOsHotkeyDaemon {
   private child: ChildProcess | undefined;
+  private stopping = false;
 
   isRunning(): boolean {
     return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
   }
 
-  async start(opts: { navUrl: string; token: string; cacheDir?: string }): Promise<void> {
-    await this.stop();
-    const bin = ensureMacOsHotkeyBinary(opts.cacheDir);
-    await new Promise<void>((resolve, reject) => {
-      // Token passed STRICTLY via env (never argv!), isolated minimal env
-      const child = spawn(bin, [], {
-        env: {
-          PATH: "/usr/bin:/bin",
-          DEMO_REC_PRESENTER_URL: opts.navUrl,
-          DEMO_REC_PRESENTER_TOKEN: opts.token,
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      this.child = child;
-      let settled = false;
-      let stderr = "";
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          resolve();
-        }
-      }, 2500);
-      child.stdout?.on("data", (chunk: Buffer) => {
-        if (!settled && chunk.toString("utf8").includes("READY")) {
-          settled = true;
-          clearTimeout(timer);
-          resolve();
-        }
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8").slice(0, 200);
-      });
-      child.once("error", (err) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          this.child = undefined;
-          reject(err);
-        }
-      });
-      child.once("exit", (code) => {
-        if (this.child === child) this.child = undefined;
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`hotkey helper exited early (${code ?? "signal"}): ${stderr.trim()}`));
-        }
-      });
-    });
-  }
-
-  async stop(): Promise<void> {
-    const ch = this.child;
-    this.child = undefined;
-    if (!ch || ch.exitCode !== null) return;
-    await new Promise<void>((resolve) => {
+  private terminateChild(ch: ChildProcess): Promise<void> {
+    if (ch.exitCode !== null) return Promise.resolve();
+    return new Promise<void>((resolve) => {
       const killTimer = setTimeout(() => {
         try {
           ch.kill("SIGKILL");
@@ -275,5 +240,85 @@ export class MacOsHotkeyDaemon {
         resolve();
       }
     });
+  }
+
+  async start(opts: StartHotkeyOptions): Promise<void> {
+    await this.stop();
+    const env: Record<string, string> = {
+      PATH: "/usr/bin:/bin",
+      DEMO_REC_PRESENTER_URL: opts.navUrl,
+      DEMO_REC_PRESENTER_TOKEN: opts.token,
+    };
+    const child = opts.spawnOverride
+      ? opts.spawnOverride(env)
+      : spawn(ensureMacOsHotkeyBinary(opts.cacheDir), [], {
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+    this.child = child;
+    this.stopping = false;
+    const timeoutMs = opts.readyTimeoutMs ?? 4000;
+
+    await new Promise<void>((resolve, reject) => {
+      let ready = false;
+      let settled = false;
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      const finishErr = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.child === child) this.child = undefined;
+        void this.terminateChild(child).finally(() => reject(err));
+      };
+      const timer = setTimeout(() => {
+        finishErr(
+          new Error(
+            `hotkey helper did not become READY within ${timeoutMs} ms${stderrBuf.trim() ? `: ${stderrBuf.trim()}` : ""}`,
+          ),
+        );
+      }, timeoutMs);
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        if (!settled && /(?:^|\r?\n)READY(?:\r?\n|$)/.test(stdoutBuf)) {
+          ready = true;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (stderrBuf.length < 400) stderrBuf += chunk.toString("utf8").slice(0, 400);
+      });
+      child.once("error", (err) => finishErr(err));
+      child.once("exit", (code, sig) => {
+        const wasCurrent = this.child === child;
+        if (wasCurrent) this.child = undefined;
+        if (!settled) {
+          finishErr(
+            new Error(
+              `hotkey helper failed before READY (${code ?? sig ?? "exit"}): ${stderrBuf.trim() || "registration failed"}`,
+            ),
+          );
+          return;
+        }
+        if (ready && wasCurrent && !this.stopping) {
+          opts.onUnexpectedExit?.(code, sig);
+        }
+      });
+    });
+  }
+
+  async stop(): Promise<void> {
+    const ch = this.child;
+    this.child = undefined;
+    if (!ch || ch.exitCode !== null) return;
+    this.stopping = true;
+    try {
+      await this.terminateChild(ch);
+    } finally {
+      this.stopping = false;
+    }
   }
 }

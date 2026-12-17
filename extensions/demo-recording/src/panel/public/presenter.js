@@ -126,11 +126,10 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
   useEffect(() => {
     const onKey = (ev) => {
       if (!dataRef.current?.active) return;
-      if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.defaultPrevented || ev.repeat || ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (isEditableEl(ev.target)) return;
       if (document.querySelector('[role="dialog"]')) return;
       if (ev.key === " " && isInteractiveButton(ev.target)) return;
-      if (ev.repeat && ["m", "r", "o", "u"].includes(ev.key)) return;
 
       if (ev.key === " " || ev.key === "ArrowRight" || ev.key === "ArrowDown") {
         ev.preventDefault();

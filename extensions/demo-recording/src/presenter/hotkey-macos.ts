@@ -212,10 +212,12 @@ export interface StartHotkeyOptions {
 
 export class MacOsHotkeyDaemon {
   private child: ChildProcess | undefined;
+  private ready = false;
   private stopping = false;
 
+  /** True ONLY after the helper has verified handler + chord registration and emitted READY. */
   isRunning(): boolean {
-    return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+    return Boolean(this.ready && this.child && this.child.exitCode === null && !this.child.killed);
   }
 
   private terminateChild(ch: ChildProcess): Promise<void> {
@@ -256,11 +258,11 @@ export class MacOsHotkeyDaemon {
           stdio: ["ignore", "pipe", "pipe"],
         });
     this.child = child;
+    this.ready = false;
     this.stopping = false;
     const timeoutMs = opts.readyTimeoutMs ?? 4000;
 
     await new Promise<void>((resolve, reject) => {
-      let ready = false;
       let settled = false;
       let stdoutBuf = "";
       let stderrBuf = "";
@@ -268,7 +270,10 @@ export class MacOsHotkeyDaemon {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (this.child === child) this.child = undefined;
+        if (this.child === child) {
+          this.child = undefined;
+          this.ready = false;
+        }
         void this.terminateChild(child).finally(() => reject(err));
       };
       const timer = setTimeout(() => {
@@ -282,7 +287,7 @@ export class MacOsHotkeyDaemon {
       child.stdout?.on("data", (chunk: Buffer) => {
         stdoutBuf += chunk.toString("utf8");
         if (!settled && /(?:^|\r?\n)READY(?:\r?\n|$)/.test(stdoutBuf)) {
-          ready = true;
+          this.ready = true;
           settled = true;
           clearTimeout(timer);
           resolve();
@@ -294,7 +299,11 @@ export class MacOsHotkeyDaemon {
       child.once("error", (err) => finishErr(err));
       child.once("exit", (code, sig) => {
         const wasCurrent = this.child === child;
-        if (wasCurrent) this.child = undefined;
+        const wasReady = this.ready;
+        if (wasCurrent) {
+          this.child = undefined;
+          this.ready = false;
+        }
         if (!settled) {
           finishErr(
             new Error(
@@ -303,7 +312,7 @@ export class MacOsHotkeyDaemon {
           );
           return;
         }
-        if (ready && wasCurrent && !this.stopping) {
+        if (wasReady && wasCurrent && !this.stopping) {
           opts.onUnexpectedExit?.(code, sig);
         }
       });
@@ -313,6 +322,7 @@ export class MacOsHotkeyDaemon {
   async stop(): Promise<void> {
     const ch = this.child;
     this.child = undefined;
+    this.ready = false;
     if (!ch || ch.exitCode !== null) return;
     this.stopping = true;
     try {

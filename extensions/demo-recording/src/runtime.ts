@@ -414,7 +414,8 @@ export class Runtime {
       );
     if (this.discovery && !this.discovery.isClosed)
       throw new Error(`a discovery session of "${this.activeSlug}" is open: close it first`);
-    if (this.presenter.active()?.deck.project === this.activeSlug)
+    const activePres = this.presenter.active();
+    if (this.activeSlug && activePres && activePres.deck.project === this.activeSlug)
       throw new Error(`a live presenter session of "${this.activeSlug}" is active: stop it first`);
     this.setActiveProject(handle.slug);
     this.agent?.appendEntry?.(ACTIVE_ENTRY, { project: handle.slug });

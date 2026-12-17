@@ -242,21 +242,44 @@ test("Item 36 PR 2 unit: PresenterManager serializes concurrent starts/stops & M
     // Cross-platform MacOsHotkeyDaemon tests via injectable spawnOverride (runs on Linux CI too!)
     const daemon = new MacOsHotkeyDaemon();
 
-    // 1. Helper that never prints READY -> rejects on timeout and terminates child!
-    await assert.rejects(
-      () =>
-        daemon.start({
-          navUrl: "http://127.0.0.1:1/api/presenter-nav",
-          token: "tok",
-          readyTimeoutMs: 120,
-          spawnOverride: () =>
-            spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-              stdio: ["ignore", "pipe", "pipe"],
-            }),
-        }),
-      /did not become READY/,
+    // 1. Helper that never prints READY -> isRunning() stays false even AFTER child is live & awaiting READY!
+    let markSpawned!: () => void;
+    const spawned = new Promise<void>((r) => {
+      markSpawned = r;
+    });
+    const pendingStart = daemon.start({
+      navUrl: "http://127.0.0.1:1/api/presenter-nav",
+      token: "tok",
+      readyTimeoutMs: 180,
+      spawnOverride: () => {
+        const ch = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        queueMicrotask(markSpawned);
+        return ch;
+      },
+    });
+    await spawned;
+    assert.equal(
+      daemon.isRunning(),
+      false,
+      "live child awaiting READY MUST report isRunning() === false",
     );
+    await assert.rejects(() => pendingStart, /did not become READY/);
     assert.equal(daemon.isRunning(), false);
+
+    // Replacing a session whose runDir is missing MUST reject and preserve the recoverable active session!
+    const sKeep = await mgr.start({ projectDir: proj.dir, deck });
+    const keepDir = path.join(proj.dir, sKeep.runDirRel);
+    const movedDir = `${keepDir}.moved`;
+    fs.renameSync(keepDir, movedDir);
+    await assert.rejects(
+      () => mgr.start({ projectDir: proj.dir, deck }),
+      /missing or no longer canonical/,
+    );
+    assert.equal(mgr.active()?.runId, sKeep.runId, "failed replacement preserves active session");
+    fs.renameSync(movedDir, keepDir);
+    await mgr.stop("ui");
 
     // 2. Helper that exits non-zero before READY -> rejects!
     await assert.rejects(
@@ -324,7 +347,10 @@ test("Item 36 PR 2 API & Chromium E2E: strict validation, project guards, token-
   const { proj: projA } = seedLiveProject(root, "proj-live-a");
   const { proj: projB } = seedLiveProject(root, "proj-live-b");
   const rt = new Runtime(() => cfg);
-  rt.setActiveProject(projA.slug);
+  // Regression for P1-5: switchProject() from an empty runtime AND after clearActiveProject() MUST succeed!
+  assert.equal(rt.switchProject(projA.slug).slug, projA.slug);
+  rt.clearActiveProject();
+  assert.equal(rt.switchProject(projA.slug).slug, projA.slug);
 
   let browser: import("playwright").Browser | undefined;
   try {
@@ -426,6 +452,16 @@ test("Item 36 PR 2 API & Chromium E2E: strict validation, project guards, token-
       await mainPage.waitForSelector("[data-storybook-modal]");
       await mainPage.waitForSelector('button[data-act="open-presenter-strip"]:not([disabled])');
 
+      // Capture raw URL passed to window.open BEFORE JS bootstrap can call history.replaceState!
+      await mainPage.evaluate(`(() => {
+        window.__openedUrls = [];
+        const origOpen = window.open.bind(window);
+        window.open = function (u, ...rest) {
+          window.__openedUrls.push(String(u));
+          return origOpen(u, ...rest);
+        };
+      })()`);
+
       const [popup] = await Promise.all([
         ctx.waitForEvent("page"),
         mainPage.click('button[data-act="open-presenter-strip"]'),
@@ -434,8 +470,15 @@ test("Item 36 PR 2 API & Chromium E2E: strict validation, project guards, token-
       await popup.setViewportSize({ width: 1400, height: 160 });
       await popup.waitForSelector("[data-presenter-idle]");
 
-      // P1-1: Pop-out URL MUST NOT contain `?token=` (authenticated cleanly via inherited sessionStorage!)
-      assert.equal(popup.url().includes("token="), false, "pop-out URL carries no bearer token");
+      // P1-1: Raw URL passed to window.open MUST NOT contain `token=` (authenticated via inherited sessionStorage!)
+      const openedUrls = (await mainPage.evaluate("window.__openedUrls")) as string[];
+      assert.equal(openedUrls.length, 1);
+      assert.equal(
+        openedUrls[0]?.includes("token="),
+        false,
+        "raw window.open URL carries no bearer token",
+      );
+      assert.equal(popup.url().includes("token="), false);
       // P1-2: Historical Storyboard v1 propagated into launch badge and start request!
       assert.match(popup.url(), /sb=1/);
       await popup.click('button[data-act="presenter-start-follow"]');
@@ -452,12 +495,16 @@ test("Item 36 PR 2 API & Chromium E2E: strict validation, project guards, token-
       );
       assert.equal(String(lastPlace ?? "").includes("#/presenter"), false);
 
-      // P2-1: Space while Pause button is focused toggles Pause (does NOT advance cue!)
+      // P2-1: Space while Pause button is focused toggles Pause (does NOT advance cue!), AND repeated ArrowRight is ignored!
       await popup.locator('button[data-act="nav-pause"]').focus();
       await popup.keyboard.press(" ");
       await popup.waitForFunction(
         'document.querySelector(\'button[data-act="nav-pause"]\')?.textContent?.includes("▶")',
       );
+      await popup.evaluate(
+        `window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", repeat: true, bubbles: true }))`,
+      );
+      await popup.waitForTimeout(80);
       assert.match(await popup.locator('[data-presenter-layout="strip"]').innerText(), /C1\/2/);
 
       // Second Sidebar window syncs over SSE when Strip steps Next!

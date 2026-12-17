@@ -774,15 +774,18 @@ export class PresenterManager {
     return { stopped: true, runId: finalSnap.runId, runDirRel: finalSnap.runDirRel };
   }
 
+  /** Internal unlocked start for callers already holding `withLock`. */
+  async startUnlocked(opts: StartSessionOptions): Promise<PresenterStateSnapshot> {
+    await this.stopUnlocked("system");
+    const created = new PresenterSession(opts);
+    this.session = created;
+    const snap = created.snapshot();
+    this.publishState(snap, `started live presenter (${snap.runId})`);
+    return snap;
+  }
+
   start(opts: StartSessionOptions): Promise<PresenterStateSnapshot> {
-    return this.withLock(async () => {
-      await this.stopUnlocked("system", { forceClearOnFlushError: true });
-      const created = new PresenterSession(opts);
-      this.session = created;
-      const snap = created.snapshot();
-      this.publishState(snap, `started live presenter (${snap.runId})`);
-      return snap;
-    });
+    return this.withLock(() => this.startUnlocked(opts));
   }
 
   navigate(

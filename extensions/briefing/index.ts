@@ -150,7 +150,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     let latestCtx: ExtensionContext | undefined;
     let stopSse: (() => void) | undefined;
     let forcedCommandPrompt: string | undefined;
-    let reconciling = false;
+    let reconcilingGen: number | undefined;
     let reconcileQueued = false;
     let reconcileRetryTimer: ReturnType<typeof setTimeout> | undefined;
     let retryDelayMs = 1_000;
@@ -287,14 +287,14 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
 
     async function reconcileTrackedBriefings(): Promise<void> {
       if (isShutDown) return;
-      if (reconciling) {
-        // Coalesce overlapping triggers (e.g. SSE reconnect during slow fetch) into a trailing pass.
+      const gen = sessionGen;
+      if (reconcilingGen === gen) {
+        // Coalesce overlapping triggers within the same session generation into a trailing pass.
         reconcileQueued = true;
         return;
       }
       if (openBriefings.size === 0) return;
-      const gen = sessionGen;
-      reconciling = true;
+      reconcilingGen = gen;
       clearReconcileRetry();
       let hadTransientError = false;
       try {
@@ -338,7 +338,9 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
         refreshChrome();
         stopSseIfIdle();
       } finally {
-        reconciling = false;
+        if (reconcilingGen === gen) {
+          reconcilingGen = undefined;
+        }
       }
     }
 
@@ -492,6 +494,8 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
 
     pi.on("session_start", async (event, ctx) => {
       sessionGen += 1;
+      reconcilingGen = undefined;
+      reconcileQueued = false;
       isShutDown = false;
       clearReconcileRetry();
       latestCtx = ctx;

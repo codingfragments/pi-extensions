@@ -529,7 +529,7 @@ describe("Pi non-blocking briefing extension", () => {
     }
   });
 
-  it("suppresses in-flight reconciliation delivery after session_shutdown or session replacement", async () => {
+  it("suppresses stale in-flight reconciliation on shutdown and lets a resumed replacement session reconcile immediately", async () => {
     const config = loadConfig({
       stateDir: mkdtempSync(join(tmpdir(), "briefing-shutdown-race-")),
       hubUrl: "http://127.0.0.1:9",
@@ -538,15 +538,26 @@ describe("Pi non-blocking briefing extension", () => {
     });
 
     let triggerReady: (() => void) | undefined;
-    let resolveInFlight: ((v: any) => void) | undefined;
+    let resolveOldInFlight: ((v: any) => void) | undefined;
     const fakeClient = {
       async create() {
-        return { briefingId: "bid-inflight-123456", url: "http://127.0.0.1:9/briefing/bid-inflight-123456", status: "active" as const, openedBrowser: false };
+        return { briefingId: "bid-old-1234567890", url: "http://127.0.0.1:9/briefing/bid-old-1234567890", status: "active" as const, openedBrowser: false };
       },
-      async getOutcome() {
-        return await new Promise((resolve) => {
-          resolveInFlight = resolve;
-        });
+      async getOutcome(id: string) {
+        if (id === "bid-old-1234567890") {
+          return await new Promise((resolve) => {
+            resolveOldInFlight = resolve;
+          });
+        }
+        return {
+          briefingId: id,
+          status: "completed" as const,
+          feedback: {
+            questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "New session OK", status: "answered" as const }],
+            annotations: [],
+            notes: ["New session feedback"],
+          },
+        };
       },
       subscribeEvents(_sid: string | undefined, _onEvent: unknown, opts?: { onReady?: () => void }) {
         triggerReady = opts?.onReady;
@@ -561,17 +572,31 @@ describe("Pi non-blocking briefing extension", () => {
       const tool = host.tools.get("brief_user") as {
         execute: (...args: unknown[]) => Promise<{ details: { briefingId: string } }>;
       };
-      await tool.execute("c-inf", sampleBriefingInput("InFlight"), undefined, undefined, host.ctx);
+      await tool.execute("c-inf", sampleBriefingInput("OldInFlight"), undefined, undefined, host.ctx);
       triggerReady!();
       await new Promise((r) => setTimeout(r, 15));
-      assert.ok(resolveInFlight);
+      assert.ok(resolveOldInFlight);
 
-      // Shut down AND start a new session BEFORE the old in-flight getOutcome resolves
+      // Shut down session A, then resume a replacement session carrying a different pending briefing while A's getOutcome is STILL stalled!
       await host.emit("session_shutdown");
-      await host.emit("session_start", { reason: "new" });
+      host.entries.length = 0;
+      host.entries.push({
+        type: "custom",
+        id: "e-new",
+        parentId: null,
+        timestamp: new Date().toISOString(),
+        customType: "briefing-pending",
+        data: { id: "bid-new-9876543210", title: "NewResumed", url: "http://127.0.0.1:9/briefing/bid-new-9876543210", sessionId: "sess-inflight" },
+      } as SessionEntry);
 
-      resolveInFlight!({
-        briefingId: "bid-inflight-123456",
+      await host.emit("session_start", { reason: "resume" });
+      // New session must reconcile and deliver immediately without being blocked by the stalled old session!
+      assert.equal(host.sentMessages.length, 1);
+      assert.match(host.sentMessages[0].message.content, /New session feedback/);
+
+      // Now resolve the stale old session's outcome -> must be suppressed completely
+      resolveOldInFlight!({
+        briefingId: "bid-old-1234567890",
         status: "completed",
         feedback: {
           questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Late", status: "answered" }],
@@ -580,7 +605,7 @@ describe("Pi non-blocking briefing extension", () => {
         },
       });
       await new Promise((r) => setTimeout(r, 40));
-      assert.equal(host.sentMessages.length, 0, "Stale in-flight outcome must not deliver after shutdown/session switch");
+      assert.equal(host.sentMessages.length, 1, "Stale old outcome must remain suppressed");
       await host.emit("session_shutdown");
     } finally {
       rmSync(config.stateDir, { recursive: true, force: true });

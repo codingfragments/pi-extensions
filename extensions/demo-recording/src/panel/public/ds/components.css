@@ -2045,3 +2045,115 @@ dialog.ds-dialog::backdrop {
 .ds-workers-select {
   min-inline-size: 8.5rem;
 }
+
+/* ---------- Item 36: Live Presenter Companion (Wide Strip ~15% height + Vertical Sidebar) ---------- */
+.ds-presenter-popout {
+  margin: 0;
+  padding: var(--space-2);
+  min-block-size: 100vh;
+  background: var(--surface-canvas);
+  color: var(--text-body);
+}
+.ds-presenter-shell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.ds-presenter-strip {
+  display: grid;
+  grid-template-columns: minmax(13rem, 16rem) minmax(18rem, 1.35fr) minmax(17rem, 1fr);
+  gap: var(--space-3);
+  align-items: stretch;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  block-size: calc(100vh - var(--space-4));
+  min-block-size: 7.5rem;
+  max-block-size: 13.5rem;
+  overflow: hidden;
+}
+.ds-presenter-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow-y: auto;
+}
+.ds-presenter-col--mid {
+  border-inline: 1px solid var(--border-subtle);
+  padding-inline: var(--space-3);
+}
+.ds-presenter-beats {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.ds-presenter-beats li {
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  color: var(--text-strong);
+  line-height: 1.3;
+}
+.ds-presenter-progress {
+  inline-size: 100%;
+  block-size: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  overflow: hidden;
+}
+.ds-presenter-progress > span {
+  display: block;
+  block-size: 100%;
+  background: var(--accent);
+  transition: inline-size 180ms ease;
+}
+.ds-presenter-timer {
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--weight-strong);
+  color: var(--text-strong);
+}
+.ds-presenter-timer[data-pace="warn"] {
+  color: var(--status-warn);
+}
+.ds-presenter-timer[data-pace="over"] {
+  color: var(--status-err);
+}
+.ds-presenter-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ds-presenter-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-inline-size: 56rem;
+}
+.ds-presenter-shot {
+  display: block;
+  max-inline-size: 100%;
+  max-block-size: 14rem;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-canvas);
+}
+.ds-presenter-kicker {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.ds-presenter-ellip {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

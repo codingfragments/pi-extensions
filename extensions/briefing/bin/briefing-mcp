@@ -1,0 +1,10 @@
+#!/usr/bin/env node
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const cliModule = await import(pathToFileURL(join(here, "..", "src", "cli.ts")).href);
+await cliModule.runCli(["mcp", ...process.argv.slice(2)]).catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

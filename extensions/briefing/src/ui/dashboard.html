@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Briefings Hub</title>
+  <link rel="stylesheet" href="/assets/page.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="topbar-title-wrap">
+        <h1 class="topbar-title">Briefings</h1>
+        <span class="progress-label">Local Hub Dashboard</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <button id="btn-refresh" class="ghost-btn" type="button">Refresh</button>
+      <button id="btn-theme" class="ghost-btn" type="button">Dark</button>
+    </div>
+  </header>
+
+  <main class="main dashboard-main">
+    <section class="dashboard-section">
+      <h2>Awaiting feedback</h2>
+      <div id="active-list" class="dashboard-list"><p class="muted">Loading...</p></div>
+    </section>
+    <section class="dashboard-section">
+      <h2>Recent finished</h2>
+      <div id="finished-list" class="dashboard-list"></div>
+    </section>
+  </main>
+
+  <script nonce="__CSP_NONCE__">
+    (function () {
+      const root = document.documentElement;
+      const themeBtn = document.getElementById("btn-theme");
+      const savedTheme = localStorage.getItem("briefing-theme") ||
+        (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      function applyTheme(t) {
+        root.setAttribute("data-theme", t);
+        localStorage.setItem("briefing-theme", t);
+        themeBtn.textContent = t === "dark" ? "Light" : "Dark";
+      }
+      applyTheme(savedTheme);
+      themeBtn.addEventListener("click", () => {
+        applyTheme(root.getAttribute("data-theme") === "dark" ? "light" : "dark");
+      });
+
+      function fmtTime(ts) {
+        try {
+          return new Date(ts).toLocaleString();
+        } catch {
+          return "";
+        }
+      }
+
+      function el(tag, cls, text) {
+        const node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (text !== undefined) node.textContent = text;
+        return node;
+      }
+
+      function renderItem(item) {
+        const card = el("a", "dash-card");
+        card.href = "/briefing/" + encodeURIComponent(item.briefingId);
+        const top = el("div", "dash-card-top");
+        top.appendChild(el("span", "dash-title", item.title));
+        top.appendChild(el("span", "pill pill-" + item.status, item.status));
+        card.appendChild(top);
+        card.appendChild(el("p", "dash-goal", item.goal));
+        const meta = el("div", "dash-meta");
+        const parts = [
+          item.chunkCount + " chunks",
+          item.questionCount + " questions",
+          item.harness || "local",
+          fmtTime(item.createdAt),
+        ];
+        meta.textContent = parts.join(" · ");
+        card.appendChild(meta);
+        return card;
+      }
+
+      async function load() {
+        const activeList = document.getElementById("active-list");
+        const finishedList = document.getElementById("finished-list");
+        try {
+          const res = await fetch("/api/briefings");
+          const data = await res.json();
+          const list = Array.isArray(data.briefings) ? data.briefings : [];
+          const active = list.filter((b) => b.status === "active");
+          const finished = list.filter((b) => b.status !== "active");
+
+          activeList.replaceChildren();
+          if (active.length === 0) {
+            activeList.appendChild(el("p", "muted", "No briefings awaiting feedback."));
+          } else {
+            active.forEach((b) => activeList.appendChild(renderItem(b)));
+          }
+
+          finishedList.replaceChildren();
+          if (finished.length === 0) {
+            finishedList.appendChild(el("p", "muted", "No finished briefings yet."));
+          } else {
+            finished.slice(0, 25).forEach((b) => finishedList.appendChild(renderItem(b)));
+          }
+        } catch (err) {
+          activeList.replaceChildren(el("p", "error-text", "Failed to load briefings: " + String(err)));
+        }
+      }
+
+      document.getElementById("btn-refresh").addEventListener("click", load);
+      load();
+      setInterval(load, 5000);
+    })();
+  </script>
+</body>
+</html>

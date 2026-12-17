@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Briefing</title>
+  <link rel="stylesheet" href="/assets/page.css" />
+  <link rel="stylesheet" id="hljs-theme-light" href="/assets/github.min.css" />
+  <link rel="stylesheet" id="hljs-theme-dark" href="/assets/github-dark.min.css" disabled />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <button id="btn-sidebar" class="icon-btn" type="button" aria-label="Toggle Outline and Notes" aria-expanded="false">
+        <span class="btn-label">Outline</span>
+        <span id="sidebar-badge" class="badge hidden">0</span>
+      </button>
+      <div class="topbar-title-wrap">
+        <h1 id="topbar-title" class="topbar-title">Loading briefing...</h1>
+        <div class="progress-wrap">
+          <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+          <span id="progress-label" class="progress-label"></span>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="sync-status" class="sync-status" aria-live="polite"></span>
+      <button id="btn-context" class="ghost-btn" type="button">Context</button>
+      <button id="btn-theme" class="ghost-btn" type="button" aria-label="Toggle theme">Dark</button>
+    </div>
+  </header>
+
+  <div id="status-banner" class="status-banner hidden" role="status"></div>
+
+  <div class="workspace">
+    <aside id="sidebar" class="sidebar hidden" aria-label="Outline and Notes">
+      <div class="sidebar-tabs" role="tablist">
+        <button id="tab-outline" class="tab-btn active" role="tab" aria-selected="true" type="button">Outline</button>
+        <button id="tab-notes" class="tab-btn" role="tab" aria-selected="false" type="button">
+          Notes <span id="notes-count-badge" class="badge hidden">0</span>
+        </button>
+        <button id="btn-sidebar-close" class="close-btn" type="button" aria-label="Close sidebar">×</button>
+      </div>
+      <div id="panel-outline" class="sidebar-panel" role="tabpanel"></div>
+      <div id="panel-notes" class="sidebar-panel hidden" role="tabpanel">
+        <div class="note-composer">
+          <label for="note-input" class="sr-only">Add a note</label>
+          <textarea id="note-input" rows="3" placeholder="Add a briefing-wide note (Cmd/Ctrl+Enter to save)..."></textarea>
+          <button id="btn-add-note" class="primary-btn small" type="button">Add note</button>
+        </div>
+        <div id="notes-list" class="notes-list"></div>
+        <div id="comments-summary-wrap" class="comments-summary-wrap hidden">
+          <h3 class="sidebar-subheading">Inline comments</h3>
+          <div id="comments-list" class="comments-list"></div>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main" class="main" tabindex="-1">
+      <article id="card" class="card">
+        <p class="muted">Loading briefing...</p>
+      </article>
+      <nav id="pager" class="pager hidden" aria-label="Briefing navigation">
+        <button id="btn-prev" class="ghost-btn" type="button">← Back</button>
+        <div class="pager-center">
+          <span id="pager-hint" class="pager-hint"></span>
+        </div>
+        <button id="btn-next" class="primary-btn" type="button">Next →</button>
+      </nav>
+    </main>
+  </div>
+
+  <!-- Context panel drawer -->
+  <div id="context-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="context-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="context-modal-title">Context</h2>
+        <button id="btn-context-close" class="close-btn" type="button" aria-label="Close context panel">×</button>
+      </div>
+      <div id="context-body" class="modal-body annotatable" data-region="context" data-location="Context panel"></div>
+    </div>
+  </div>
+
+  <!-- Mermaid fullscreen expand modal -->
+  <div id="diagram-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Expanded diagram">
+    <div class="modal-sheet diagram-sheet">
+      <div class="modal-header">
+        <h2>Diagram</h2>
+        <button id="btn-diagram-close" class="close-btn" type="button" aria-label="Close diagram">×</button>
+      </div>
+      <div id="diagram-modal-body" class="diagram-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Floating selection Comment trigger -->
+  <button id="selection-btn" class="selection-btn hidden" type="button">Comment</button>
+
+  <!-- Floating inline comment composer / viewer popover -->
+  <div id="comment-popover" class="comment-popover hidden" role="dialog" aria-label="Inline comment"></div>
+
+  <script nonce="__CSP_NONCE__">
+    window.__BRIEFING_ID__ = __BRIEFING_ID_JSON__;
+  </script>
+  <script src="/assets/marked.min.js"></script>
+  <script src="/assets/purify.min.js"></script>
+  <script src="/assets/highlight.min.js"></script>
+  <script src="/assets/mermaid.min.js"></script>
+  <script src="/assets/vega.min.js"></script>
+  <script src="/assets/vega-lite.min.js"></script>
+  <script src="/assets/vega-embed.min.js"></script>
+  <script src="/assets/page.js"></script>
+</body>
+</html>

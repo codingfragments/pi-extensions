@@ -1,0 +1,707 @@
+export const MAX_BRIEFING_BYTES = 1024 * 1024; // 1 MiB
+export const MAX_FENCED_BLOCK_BYTES = 128 * 1024; // 128 KiB
+export const MAX_CHUNKS = 10;
+export const MAX_KEY_POINTS = 8;
+export const MAX_REMEMBER = 4;
+export const MAX_TRAY_CONTEXT = 6;
+export const MAX_TRAY_OPEN_QUESTIONS = 5;
+export const MAX_TOP_QUESTIONS = 6;
+export const MAX_CHUNK_QUESTIONS = 4;
+export const MIN_OPTIONS = 2;
+export const MAX_OPTIONS = 4;
+export const MAX_TRADEOFFS = 4;
+
+export const MAX_ANNOTATIONS = 500;
+export const MAX_QUOTE_CHARS = 2_000;
+export const MAX_COMMENT_CHARS = 4_000;
+export const MAX_LOCATION_CHARS = 300;
+export const MAX_NOTES = 100;
+export const MAX_USER_TEXT_CHARS = 20_000;
+export const MAX_SUBMISSION_BYTES = 8 * 1024 * 1024; // 8 MiB
+
+export type QuestionOption = {
+  label: string;
+  description?: string | null;
+  tradeoffs?: string[] | null;
+  recommended?: boolean | null;
+};
+
+export type BriefingQuestion = {
+  question: string;
+  context?: string | null;
+  options?: QuestionOption[] | null;
+  multiSelect?: boolean | null;
+};
+
+export type BriefingChunk = {
+  title: string;
+  purpose?: string | null;
+  mainPoint: string;
+  keyPoints?: string[] | null;
+  details?: string | null;
+  remember?: string[] | null;
+  questions?: BriefingQuestion[] | null;
+};
+
+export type BriefingTray = {
+  runningSummary?: string | null;
+  keyContext?: string[] | null;
+  openQuestions?: string[] | null;
+};
+
+export type BriefingSpec = {
+  title: string;
+  goal: string;
+  chunks: BriefingChunk[];
+  tray?: BriefingTray | null;
+  questions?: BriefingQuestion[] | null;
+  completionPrompt?: string | null;
+};
+
+export type QuestionAnswer = {
+  question: string;
+  section?: string;
+  selected: string[];
+  answer: string;
+  status: "answered" | "unresolved";
+};
+
+export type InlineAnnotation = {
+  id?: string;
+  location: string;
+  sectionIndex?: number;
+  region?: string;
+  startOffset?: number;
+  endOffset?: number;
+  prefix?: string;
+  suffix?: string;
+  quote: string;
+  comment: string;
+  target?: Record<string, string>;
+};
+
+export type BriefingFeedback = {
+  questions: QuestionAnswer[];
+  annotations: InlineAnnotation[];
+  notes: string[];
+};
+
+export type BriefingStatus = "active" | "completed" | "cancelled";
+
+export type BriefingOutcome =
+  | { briefingId: string; status: "pending"; url?: string }
+  | { briefingId: string; status: "completed"; feedback: BriefingFeedback; url?: string }
+  | { briefingId: string; status: "cancelled"; feedback: BriefingFeedback; url?: string };
+
+export type BriefingSummary = {
+  briefingId: string;
+  title: string;
+  goal: string;
+  status: BriefingStatus;
+  url: string;
+  sessionId?: string;
+  harness?: string;
+  chunkCount: number;
+  questionCount: number;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+};
+
+/** Canonical JSON Schema compatible with Pi's registerTool and MCP ListTools. */
+export const BRIEFING_JSON_SCHEMA = {
+  type: "object",
+  title: "Briefing",
+  description:
+    "A paced browser briefing: semantic chunks in dependency order, optional context panel, and questions. Every prose field accepts Markdown (GFM tables, fenced code with a language tag, ```mermaid fences for flows/architecture/state, ```vega-lite fences for charts, and `![alt](path)` images/videos from an https URL or a local PNG/JPEG/GIF/WebP/MP4/MOV/WebM file).",
+  additionalProperties: false,
+  required: ["title", "goal", "chunks"],
+  properties: {
+    title: {
+      type: "string",
+      description: "Short title for the briefing.",
+    },
+    goal: {
+      type: "string",
+      description: "The user's current goal or the outcome this presentation supports.",
+    },
+    chunks: {
+      type: "array",
+      minItems: 1,
+      maxItems: MAX_CHUNKS,
+      description: "1-10 semantic chunks in the order the user should encounter them.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title", "mainPoint"],
+        properties: {
+          title: {
+            type: "string",
+            description: "Short descriptive title for this semantic chunk.",
+          },
+          purpose: {
+            type: ["string", "null"],
+            description: "One sentence explaining why this chunk matters to the user's goal.",
+          },
+          mainPoint: {
+            type: "string",
+            description: "The single main claim or idea. Keep it concise and self-contained.",
+          },
+          keyPoints: {
+            type: ["array", "null"],
+            maxItems: MAX_KEY_POINTS,
+            items: { type: "string" },
+            description: "Aim for 3-5 supporting points; use up to 8 only when keeping one semantic chunk coherent.",
+          },
+          details: {
+            type: ["string", "null"],
+            description: "Optional supporting explanation, tables, code, diagrams, or charts that belong on this section.",
+          },
+          remember: {
+            type: ["array", "null"],
+            maxItems: MAX_REMEMBER,
+            items: { type: "string" },
+            description: "1-4 memory anchors needed later.",
+          },
+          questions: {
+            type: ["array", "null"],
+            maxItems: MAX_CHUNK_QUESTIONS,
+            description:
+              "0-4 questions that depend on this section, shown at the bottom of this card right under their context. Prefer these over top-level questions whenever a question refers to one section.",
+            items: questionSchema(),
+          },
+        },
+      },
+    },
+    tray: {
+      type: ["object", "null"],
+      additionalProperties: false,
+      description: "Optional Context panel content: stable context, running summary, and open questions.",
+      properties: {
+        runningSummary: {
+          type: ["string", "null"],
+          description: "Compact synthesis that remains visible throughout.",
+        },
+        keyContext: {
+          type: ["array", "null"],
+          maxItems: MAX_TRAY_CONTEXT,
+          items: { type: "string" },
+          description: "Stable context the user should not have to remember.",
+        },
+        openQuestions: {
+          type: ["array", "null"],
+          maxItems: MAX_TRAY_OPEN_QUESTIONS,
+          items: { type: "string" },
+          description: "Unresolved questions to keep visible.",
+        },
+      },
+    },
+    questions: {
+      type: ["array", "null"],
+      maxItems: MAX_TOP_QUESTIONS,
+      description:
+        "0-6 questions that span the whole briefing, shown on the final review screen. A question about one section belongs in that chunk's `questions` instead.",
+      items: questionSchema(),
+    },
+    completionPrompt: {
+      type: ["string", "null"],
+      description: "Short heading for the final review screen.",
+    },
+  },
+} as const;
+
+function questionSchema() {
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["question"],
+    description:
+      "A question for the user. With options it is a choice (the user can still answer in their own words instead); without options it is an open question. Answers are never required: an unanswered question returns as `unresolved`.",
+    properties: {
+      question: {
+        type: "string",
+        description: "The concrete question for the user.",
+      },
+      context: {
+        type: ["string", "null"],
+        description: "Only the context needed to answer it.",
+      },
+      multiSelect: {
+        type: ["boolean", "null"],
+        description: "Allow several options at once, for independent rather than mutually exclusive choices.",
+      },
+      options: {
+        type: ["array", "null"],
+        minItems: MIN_OPTIONS,
+        maxItems: MAX_OPTIONS,
+        description: "Omit for an open question, or provide 2-4 meaningfully distinct options with the recommended one first.",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["label"],
+          properties: {
+            label: { type: "string", description: "Short option label." },
+            description: { type: ["string", "null"], description: "What this option means and when it fits." },
+            tradeoffs: {
+              type: ["array", "null"],
+              maxItems: MAX_TRADEOFFS,
+              items: { type: "string" },
+              description: "Concrete implications or tradeoffs.",
+            },
+            recommended: {
+              type: ["boolean", "null"],
+              description: "Mark true only when recommending this option.",
+            },
+          },
+        },
+      },
+    },
+  } as const;
+}
+
+export class ValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ValidationError";
+  }
+}
+
+function assertObject(value: unknown, path: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ValidationError(`${path} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertAllowedKeys(obj: Record<string, unknown>, allowed: readonly string[], path: string): void {
+  const set = new Set(allowed);
+  for (const key of Object.keys(obj)) {
+    if (!set.has(key)) {
+      throw new ValidationError(`Unknown field ${JSON.stringify(key)} at ${path}`);
+    }
+  }
+}
+
+function assertNonEmptyString(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ValidationError(`${path} must be a non-empty string`);
+  }
+  checkFencedBlockSizes(value, path);
+  return value;
+}
+
+function assertOptionalString(value: unknown, path: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new ValidationError(`${path} must be a string or null`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  checkFencedBlockSizes(value, path);
+  return value;
+}
+
+function assertOptionalStringArray(value: unknown, max: number, path: string): string[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    throw new ValidationError(`${path} must be an array`);
+  }
+  if (value.length > max) {
+    throw new ValidationError(`${path} has ${value.length} items; maximum is ${max}`);
+  }
+  return value.map((item, idx) => assertNonEmptyString(item, `${path}[${idx}]`));
+}
+
+function checkFencedBlockSizes(text: string, path: string): void {
+  const fenceRegex = /^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)^\1[ \t]*$/gm;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRegex.exec(text)) !== null) {
+    const blockBytes = Buffer.byteLength(match[0], "utf8");
+    if (blockBytes > MAX_FENCED_BLOCK_BYTES) {
+      throw new ValidationError(
+        `Fenced block at ${path} is ${blockBytes} bytes; maximum is ${MAX_FENCED_BLOCK_BYTES} bytes`,
+      );
+    }
+  }
+}
+
+function validateQuestion(raw: unknown, path: string): BriefingQuestion {
+  const obj = assertObject(raw, path);
+  assertAllowedKeys(obj, ["question", "context", "options", "multiSelect"], path);
+
+  const question = assertNonEmptyString(obj.question, `${path}.question`);
+  const context = assertOptionalString(obj.context, `${path}.context`);
+
+  let multiSelect: boolean | undefined;
+  if (obj.multiSelect !== undefined && obj.multiSelect !== null) {
+    if (typeof obj.multiSelect !== "boolean") {
+      throw new ValidationError(`${path}.multiSelect must be a boolean`);
+    }
+    multiSelect = obj.multiSelect;
+  }
+
+  let options: QuestionOption[] | undefined;
+  if (obj.options !== undefined && obj.options !== null) {
+    if (!Array.isArray(obj.options)) {
+      throw new ValidationError(`${path}.options must be an array`);
+    }
+    if (obj.options.length > 0 && (obj.options.length < MIN_OPTIONS || obj.options.length > MAX_OPTIONS)) {
+      throw new ValidationError(
+        `${path}.options must have ${MIN_OPTIONS}-${MAX_OPTIONS} options (got ${obj.options.length})`,
+      );
+    }
+    if (obj.options.length > 0) {
+      const seenLabels = new Set<string>();
+      options = obj.options.map((rawOpt, idx) => {
+        const optPath = `${path}.options[${idx}]`;
+        const opt = assertObject(rawOpt, optPath);
+        assertAllowedKeys(opt, ["label", "description", "tradeoffs", "recommended"], optPath);
+        const label = assertNonEmptyString(opt.label, `${optPath}.label`).trim();
+        if (seenLabels.has(label)) {
+          throw new ValidationError(`Duplicate option label ${JSON.stringify(label)} at ${path}.options`);
+        }
+        seenLabels.add(label);
+        const description = assertOptionalString(opt.description, `${optPath}.description`);
+        const tradeoffs = assertOptionalStringArray(opt.tradeoffs, MAX_TRADEOFFS, `${optPath}.tradeoffs`);
+        let recommended: boolean | undefined;
+        if (opt.recommended !== undefined && opt.recommended !== null) {
+          if (typeof opt.recommended !== "boolean") {
+            throw new ValidationError(`${optPath}.recommended must be a boolean`);
+          }
+          recommended = opt.recommended;
+        }
+        return {
+          label,
+          ...(description !== undefined ? { description } : {}),
+          ...(tradeoffs !== undefined ? { tradeoffs } : {}),
+          ...(recommended !== undefined ? { recommended } : {}),
+        };
+      });
+    }
+  }
+
+  return {
+    question,
+    ...(context !== undefined ? { context } : {}),
+    ...(options !== undefined ? { options } : {}),
+    ...(multiSelect !== undefined ? { multiSelect } : {}),
+  };
+}
+
+export function validateBriefingSpec(raw: unknown): BriefingSpec {
+  const serializedBytes = Buffer.byteLength(JSON.stringify(raw ?? null), "utf8");
+  if (serializedBytes > MAX_BRIEFING_BYTES) {
+    throw new ValidationError(
+      `Briefing payload is ${serializedBytes} bytes; maximum is ${MAX_BRIEFING_BYTES} bytes`,
+    );
+  }
+
+  const obj = assertObject(raw, "briefing");
+  assertAllowedKeys(obj, ["title", "goal", "chunks", "tray", "questions", "completionPrompt"], "briefing");
+
+  const title = assertNonEmptyString(obj.title, "briefing.title").trim();
+  const goal = assertNonEmptyString(obj.goal, "briefing.goal").trim();
+  const completionPrompt = assertOptionalString(obj.completionPrompt, "briefing.completionPrompt");
+
+  if (!Array.isArray(obj.chunks) || obj.chunks.length < 1 || obj.chunks.length > MAX_CHUNKS) {
+    throw new ValidationError(`briefing.chunks must be an array of 1-${MAX_CHUNKS} chunks`);
+  }
+
+  const chunks: BriefingChunk[] = obj.chunks.map((rawChunk, idx) => {
+    const cPath = `briefing.chunks[${idx}]`;
+    const chunk = assertObject(rawChunk, cPath);
+    assertAllowedKeys(
+      chunk,
+      ["title", "purpose", "mainPoint", "keyPoints", "details", "remember", "questions"],
+      cPath,
+    );
+
+    const cTitle = assertNonEmptyString(chunk.title, `${cPath}.title`).trim();
+    const purpose = assertOptionalString(chunk.purpose, `${cPath}.purpose`);
+    const mainPoint = assertNonEmptyString(chunk.mainPoint, `${cPath}.mainPoint`);
+    const keyPoints = assertOptionalStringArray(chunk.keyPoints, MAX_KEY_POINTS, `${cPath}.keyPoints`);
+    const details = assertOptionalString(chunk.details, `${cPath}.details`);
+    const remember = assertOptionalStringArray(chunk.remember, MAX_REMEMBER, `${cPath}.remember`);
+
+    let questions: BriefingQuestion[] | undefined;
+    if (chunk.questions !== undefined && chunk.questions !== null) {
+      if (!Array.isArray(chunk.questions)) {
+        throw new ValidationError(`${cPath}.questions must be an array`);
+      }
+      if (chunk.questions.length > MAX_CHUNK_QUESTIONS) {
+        throw new ValidationError(
+          `${cPath}.questions has ${chunk.questions.length} items; maximum is ${MAX_CHUNK_QUESTIONS}`,
+        );
+      }
+      if (chunk.questions.length > 0) {
+        questions = chunk.questions.map((q, qIdx) => validateQuestion(q, `${cPath}.questions[${qIdx}]`));
+      }
+    }
+
+    return {
+      title: cTitle,
+      mainPoint,
+      ...(purpose !== undefined ? { purpose } : {}),
+      ...(keyPoints !== undefined ? { keyPoints } : {}),
+      ...(details !== undefined ? { details } : {}),
+      ...(remember !== undefined ? { remember } : {}),
+      ...(questions !== undefined ? { questions } : {}),
+    };
+  });
+
+  let tray: BriefingTray | undefined;
+  if (obj.tray !== undefined && obj.tray !== null) {
+    const tObj = assertObject(obj.tray, "briefing.tray");
+    assertAllowedKeys(tObj, ["runningSummary", "keyContext", "openQuestions"], "briefing.tray");
+    const runningSummary = assertOptionalString(tObj.runningSummary, "briefing.tray.runningSummary");
+    const keyContext = assertOptionalStringArray(tObj.keyContext, MAX_TRAY_CONTEXT, "briefing.tray.keyContext");
+    const openQuestions = assertOptionalStringArray(
+      tObj.openQuestions,
+      MAX_TRAY_OPEN_QUESTIONS,
+      "briefing.tray.openQuestions",
+    );
+    tray = {
+      ...(runningSummary !== undefined ? { runningSummary } : {}),
+      ...(keyContext !== undefined ? { keyContext } : {}),
+      ...(openQuestions !== undefined ? { openQuestions } : {}),
+    };
+  }
+
+  let questions: BriefingQuestion[] | undefined;
+  if (obj.questions !== undefined && obj.questions !== null) {
+    if (!Array.isArray(obj.questions)) {
+      throw new ValidationError("briefing.questions must be an array");
+    }
+    if (obj.questions.length > MAX_TOP_QUESTIONS) {
+      throw new ValidationError(
+        `briefing.questions has ${obj.questions.length} items; maximum is ${MAX_TOP_QUESTIONS}`,
+      );
+    }
+    if (obj.questions.length > 0) {
+      questions = obj.questions.map((q, qIdx) => validateQuestion(q, `briefing.questions[${qIdx}]`));
+    }
+  }
+
+  return {
+    title,
+    goal,
+    chunks,
+    ...(tray !== undefined ? { tray } : {}),
+    ...(questions !== undefined ? { questions } : {}),
+    ...(completionPrompt !== undefined ? { completionPrompt } : {}),
+  };
+}
+
+export type ExpectedQuestion = {
+  key: string;
+  question: string;
+  section?: string;
+  options: Set<string>;
+  multiSelect: boolean;
+};
+
+export function collectExpectedQuestions(spec: BriefingSpec): ExpectedQuestion[] {
+  const out: ExpectedQuestion[] = [];
+  spec.chunks.forEach((chunk, cIdx) => {
+    (chunk.questions ?? []).forEach((q, qIdx) => {
+      out.push({
+        key: `chunk:${cIdx}:${qIdx}`,
+        question: q.question,
+        section: chunk.title,
+        options: new Set((q.options ?? []).map((o) => o.label)),
+        multiSelect: Boolean(q.multiSelect),
+      });
+    });
+  });
+  (spec.questions ?? []).forEach((q, qIdx) => {
+    out.push({
+      key: `review:${qIdx}`,
+      question: q.question,
+      section: undefined,
+      options: new Set((q.options ?? []).map((o) => o.label)),
+      multiSelect: Boolean(q.multiSelect),
+    });
+  });
+  return out;
+}
+
+export function validateFeedbackSubmission(spec: BriefingSpec, raw: unknown): BriefingFeedback {
+  const bytes = Buffer.byteLength(JSON.stringify(raw ?? null), "utf8");
+  if (bytes > MAX_SUBMISSION_BYTES) {
+    throw new ValidationError(`Submission payload is ${bytes} bytes; maximum is ${MAX_SUBMISSION_BYTES}`);
+  }
+  const obj = assertObject(raw, "submission");
+  assertAllowedKeys(obj, ["questions", "annotations", "notes"], "submission");
+
+  const expected = collectExpectedQuestions(spec);
+  if (!Array.isArray(obj.questions)) {
+    throw new ValidationError("submission.questions must be an array");
+  }
+  if (obj.questions.length !== expected.length) {
+    throw new ValidationError(
+      `submission.questions has ${obj.questions.length} entries; expected ${expected.length}`,
+    );
+  }
+
+  const questions: QuestionAnswer[] = obj.questions.map((rawAns, idx) => {
+    const aPath = `submission.questions[${idx}]`;
+    const ans = assertObject(rawAns, aPath);
+    assertAllowedKeys(ans, ["question", "section", "selected", "answer", "status"], aPath);
+    const exp = expected[idx];
+
+    if (ans.question !== exp.question) {
+      throw new ValidationError(`${aPath}.question does not match expected question`);
+    }
+    if (exp.section !== undefined && ans.section !== undefined && ans.section !== exp.section) {
+      throw new ValidationError(`${aPath}.section does not match expected section`);
+    }
+    if (!Array.isArray(ans.selected) || ans.selected.some((s) => typeof s !== "string")) {
+      throw new ValidationError(`${aPath}.selected must be an array of strings`);
+    }
+    const selected = Array.from(new Set(ans.selected as string[]));
+    if (exp.options.size === 0 && selected.length > 0) {
+      throw new ValidationError(`${aPath}.selected must be empty for an open question`);
+    }
+    if (!exp.multiSelect && selected.length > 1) {
+      throw new ValidationError(`${aPath}.selected allows at most one option`);
+    }
+    for (const choice of selected) {
+      if (!exp.options.has(choice)) {
+        throw new ValidationError(`${aPath}.selected contains unknown option ${JSON.stringify(choice)}`);
+      }
+    }
+    if (typeof ans.answer !== "string") {
+      throw new ValidationError(`${aPath}.answer must be a string`);
+    }
+    if (ans.answer.length > MAX_USER_TEXT_CHARS) {
+      throw new ValidationError(`${aPath}.answer exceeds ${MAX_USER_TEXT_CHARS} characters`);
+    }
+    const trimmedAnswer = ans.answer.trim();
+    const computedStatus: "answered" | "unresolved" =
+      selected.length > 0 || trimmedAnswer.length > 0 ? "answered" : "unresolved";
+    if (ans.status !== undefined && ans.status !== computedStatus) {
+      throw new ValidationError(
+        `${aPath}.status is ${JSON.stringify(ans.status)}; expected ${JSON.stringify(computedStatus)}`,
+      );
+    }
+
+    return {
+      question: exp.question,
+      ...(exp.section !== undefined ? { section: exp.section } : {}),
+      selected,
+      answer: trimmedAnswer,
+      status: computedStatus,
+    };
+  });
+
+  if (!Array.isArray(obj.annotations)) {
+    throw new ValidationError("submission.annotations must be an array");
+  }
+  if (obj.annotations.length > MAX_ANNOTATIONS) {
+    throw new ValidationError(`submission.annotations exceeds ${MAX_ANNOTATIONS} items`);
+  }
+  const annotations: InlineAnnotation[] = obj.annotations.map((rawAnn, idx) => {
+    const p = `submission.annotations[${idx}]`;
+    const ann = assertObject(rawAnn, p);
+    assertAllowedKeys(
+      ann,
+      ["id", "location", "sectionIndex", "region", "startOffset", "endOffset", "prefix", "suffix", "quote", "comment", "target"],
+      p,
+    );
+    if (typeof ann.location !== "string" || ann.location.trim().length === 0 || ann.location.length > MAX_LOCATION_CHARS) {
+      throw new ValidationError(`${p}.location must be a non-empty string <= ${MAX_LOCATION_CHARS} chars`);
+    }
+    if (typeof ann.quote !== "string" || ann.quote.trim().length === 0 || ann.quote.length > MAX_QUOTE_CHARS) {
+      throw new ValidationError(`${p}.quote must be a non-empty string <= ${MAX_QUOTE_CHARS} chars`);
+    }
+    if (typeof ann.comment !== "string" || ann.comment.trim().length === 0 || ann.comment.length > MAX_COMMENT_CHARS) {
+      throw new ValidationError(`${p}.comment must be a non-empty string <= ${MAX_COMMENT_CHARS} chars`);
+    }
+    let target: Record<string, string> | undefined;
+    if (ann.target !== undefined) {
+      const tObj = assertObject(ann.target, `${p}.target`);
+      target = {};
+      for (const [k, v] of Object.entries(tObj)) {
+        if (typeof v !== "string") {
+          throw new ValidationError(`${p}.target.${k} must be a string`);
+        }
+        target[k] = v;
+      }
+    }
+    return {
+      location: ann.location.trim(),
+      quote: ann.quote.trim(),
+      comment: ann.comment.trim(),
+      ...(target ? { target } : {}),
+    };
+  });
+
+  if (!Array.isArray(obj.notes)) {
+    throw new ValidationError("submission.notes must be an array");
+  }
+  if (obj.notes.length > MAX_NOTES) {
+    throw new ValidationError(`submission.notes exceeds ${MAX_NOTES} items`);
+  }
+  const notes: string[] = [];
+  obj.notes.forEach((rawNote, idx) => {
+    if (typeof rawNote !== "string") {
+      throw new ValidationError(`submission.notes[${idx}] must be a string`);
+    }
+    if (rawNote.length > MAX_USER_TEXT_CHARS) {
+      throw new ValidationError(`submission.notes[${idx}] exceeds ${MAX_USER_TEXT_CHARS} characters`);
+    }
+    const trimmed = rawNote.trim();
+    if (trimmed.length > 0) notes.push(trimmed);
+  });
+
+  return { questions, annotations, notes };
+}
+
+export function emptyFeedbackFor(spec: BriefingSpec): BriefingFeedback {
+  const expected = collectExpectedQuestions(spec);
+  return {
+    questions: expected.map((exp) => ({
+      question: exp.question,
+      ...(exp.section !== undefined ? { section: exp.section } : {}),
+      selected: [],
+      answer: "",
+      status: "unresolved",
+    })),
+    annotations: [],
+    notes: [],
+  };
+}
+
+export function summarizeFeedback(feedback: BriefingFeedback): string {
+  const answered = feedback.questions.filter((q) => q.status === "answered").length;
+  const unresolved = feedback.questions.length - answered;
+  return `${answered} answered, ${unresolved} unresolved, ${feedback.annotations.length} inline comments, ${feedback.notes.length} notes`;
+}
+
+export function buildPiGuidelines(proactive: boolean): string[] {
+  const triggerRule = proactive
+    ? "Use brief_user whenever the user asks for a briefing, and proactively for detailed multi-part answers that would take more than a couple of paragraphs. Keep short, simple answers in chat."
+    : "Use brief_user ONLY when the user explicitly asks for a briefing (or runs /brief). Never open a briefing proactively on your own.";
+
+  return [
+    triggerRule,
+    "Finish your research and reasoning first, then call brief_user once with 3-8 semantic chunks (at most 10) in dependency order: one main idea per chunk, 3-5 keyPoints each (at most 8), focused details, stable context in tray, and questions placed on the chunk they depend on (top-level questions only for whole-briefing decisions).",
+    "Give choices 2-4 distinct options with the recommended option first and marked (`recommended: true`), or omit options for open questions. To refer back to an earlier chunk, link `[text](#section-N)` (1-based).",
+    "Markdown fields support GFM tables, fenced code blocks, ```mermaid diagrams, ```vega-lite charts, and `![alt](path)` images/videos (https URL or local PNG/JPEG/GIF/WebP/MP4/MOV/WebM path). Use rich blocks only when they clarify.",
+    "brief_user returns immediately with the briefing URL so Pi stays interactive — do NOT repeat the briefing content in chat and do NOT act on unanswered questions yet. Share the link in one short sentence and wait; submitted feedback arrives automatically in a follow-up message.",
+    "When briefing feedback arrives, respond ONLY to the feedback: act on question answers, treat any `unresolved` question as still open (never as approval), address every inline comment using its location and quote, and act on free-standing notes.",
+  ];
+}
+
+export function buildMcpInstructions(proactive: boolean): string {
+  const triggerRule = proactive
+    ? "Use brief_user when the user asks for a briefing or for detailed multi-part answers where paced reading and structured feedback beat a long chat reply."
+    : "Use brief_user when the user explicitly asks for a briefing.";
+
+  return [
+    triggerRule,
+    "Finish research first, then call brief_user to open the browser briefing and get `{ briefingId, url }`.",
+    "Show the user the link, then call await_briefing(briefingId) to wait for submission (do not busy-poll). If await_briefing returns `{ status: 'pending' }`, either call await_briefing again or tell the user they can say 'done' and use get_briefing_result(briefingId).",
+    "When completed feedback returns, respond ONLY to the feedback: act on answers, treat `unresolved` questions as open (never approval), address inline comments, and act on notes.",
+  ].join("\n");
+}

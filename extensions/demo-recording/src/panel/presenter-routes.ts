@@ -189,8 +189,7 @@ export function presenterRoutes(rt: Runtime): {
       },
     },
     post: {
-      "presenter-start": async (body) => {
-        const p = requireProject(body.project);
+      "presenter-start": (body) => {
         const sbV = parseStrictInt(body.storyboardVersion, "storyboardVersion");
         const voV = parseStrictInt(body.voVersion, "voVersion", { allowZero: true });
         const cueV = parseStrictInt(body.polishedCueVersion, "polishedCueVersion", {
@@ -209,23 +208,27 @@ export function presenterRoutes(rt: Runtime): {
         if (body.autoProceed !== undefined && typeof body.autoProceed !== "boolean") {
           throw new Error('"autoProceed" must be a boolean');
         }
-        const cfg = rt.getConfig();
-        const aDir = appDir(cfg.root, p.app.slug);
-        const deck = buildPresenterDeck(p.dir, {
-          appDir: aDir,
-          storyboardVersion: sbV,
-          voVersion: voV,
-          polishedCueVersion: cueV,
-          projectSlug: p.slug,
+        // Coordinated under `presenter.withLock` with project archive/delete so a presenter never starts mid-delete!
+        return rt.presenter.withLock(async () => {
+          const p = requireProject(body.project);
+          const cfg = rt.getConfig();
+          const aDir = appDir(cfg.root, p.app.slug);
+          const deck = buildPresenterDeck(p.dir, {
+            appDir: aDir,
+            storyboardVersion: sbV,
+            voVersion: voV,
+            polishedCueVersion: cueV,
+            projectSlug: p.slug,
+          });
+          const snap = await rt.presenter.startUnlocked({
+            projectDir: p.dir,
+            deck,
+            mode,
+            overlays: body.overlays === true,
+            autoProceed: body.autoProceed !== false,
+          });
+          return { ok: true, state: snap };
         });
-        const snap = await rt.presenter.start({
-          projectDir: p.dir,
-          deck,
-          mode,
-          overlays: body.overlays === true,
-          autoProceed: body.autoProceed !== false,
-        });
-        return { ok: true, state: snap };
       },
       "presenter-stop": async (body) => {
         requireProject(body.project);

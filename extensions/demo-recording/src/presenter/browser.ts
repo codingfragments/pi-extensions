@@ -1,0 +1,353 @@
+/**
+ * Managed Playwright Presenter Browser Controller (Item 36 PR 3, R4-7).
+ *
+ * Lifecycle & correctness invariants:
+ * - Single idempotent teardown (`teardownHandles`) races `context.close()` against a 2 s cap
+ *   and ALWAYS invokes `bounded.close()` — both on explicit close AND unexpected page close
+ *   (zero orphaned Chromium processes even if a 2nd tab was opened!).
+ * - Generation counters (`browserGen`, `overlayGen`) prevent stale async overlay resolutions
+ *   or interrupted drives from painting after OFF or mutating a replacement session/browser.
+ * - `syncOverlay()` ALWAYS resolves & records visible target geometry (verified against exact
+ *   `expectedCueId`) whether `overlays` is ON or OFF, while guaranteeing zero injected DOM
+ *   when `overlays === false`!
+ * - Loads per-app `policy.json` (`loadPolicy`) for uniform Drive & start-URL safety.
+ */
+
+import type { BrowserContext, Page } from "playwright";
+import { hasState, statePath } from "../auth/session.ts";
+import { type BoundedBrowser, launchBounded } from "../browser/bounded.ts";
+import { type Policy, loadPolicy } from "../browser/safety.ts";
+import { readStoryboard } from "../storyboard/store.ts";
+import type { Storyboard } from "../storyboard/types.ts";
+import { appDir } from "../workdir/layout.ts";
+import { type DriveCueResult, driveCueSteps, evaluatePresenterNavSafety } from "./driver.ts";
+import { PresenterFollowObserver } from "./observer.ts";
+import {
+  clearPresenterOverlay,
+  paintPresenterOverlay,
+  resolvePresenterTargetBox,
+} from "./overlay.ts";
+import type { PresenterManager, PresenterSession } from "./session.ts";
+
+export interface LaunchPresenterBrowserOptions {
+  root: string;
+  appSlug: string;
+  appBaseUrl: string;
+  session: PresenterSession;
+  manager: PresenterManager;
+  accentColor?: string;
+  headless?: boolean;
+  settleMaxMs?: number;
+  cooldownMs?: number;
+  pollMs?: number;
+  onClosed?: () => void;
+}
+
+async function teardownHandles(
+  ctx: BrowserContext | undefined,
+  bnd: BoundedBrowser | undefined,
+): Promise<void> {
+  if (ctx) {
+    await Promise.race([
+      ctx.close().catch(() => {}),
+      new Promise<void>((r) => setTimeout(r, 2000)),
+    ]);
+  }
+  if (bnd) {
+    await bnd.close().catch(() => {});
+  }
+}
+
+export class PresenterBrowserManager {
+  private bounded: BoundedBrowser | undefined;
+  private context: BrowserContext | undefined;
+  private page: Page | undefined;
+  private observer: PresenterFollowObserver | undefined;
+  private boundSession: PresenterSession | undefined;
+  private boundStoryboard: Storyboard | undefined;
+  private policy: Policy | undefined;
+  private appBaseUrl = "";
+  private accentColor: string | undefined;
+  private settleMaxMs = 2500;
+  private browserGen = 0;
+  private overlayGen = 0;
+  private drivingOpId = 0;
+  private activeDriveOp = 0;
+  private closing = false;
+
+  isOpen(): boolean {
+    return Boolean(this.page && !this.page.isClosed() && this.bounded);
+  }
+
+  isDriving(): boolean {
+    return this.activeDriveOp !== 0;
+  }
+
+  currentPage(): Page | undefined {
+    return this.page && !this.page.isClosed() ? this.page : undefined;
+  }
+
+  /** Exposed for E2E verification of browser process disconnection on unexpected page close. */
+  currentBrowser(): import("playwright").Browser | undefined {
+    return this.bounded?.browser;
+  }
+
+  async launch(opts: LaunchPresenterBrowserOptions): Promise<{ url: string }> {
+    await this.close();
+    const stored = readStoryboard(opts.session.projectDir, opts.session.deck.storyboardVersion);
+    if (!stored) {
+      throw new Error(`storyboard v${opts.session.deck.storyboardVersion} could not be read`);
+    }
+
+    const policy = loadPolicy(appDir(opts.root, opts.appSlug));
+    const baseUrl = new URL(opts.appBaseUrl).toString();
+    const navCheck = evaluatePresenterNavSafety(opts.session.deck.startUrl || "/", baseUrl, policy);
+    if (!navCheck.ok) {
+      throw new Error(`presenter start URL blocked: ${navCheck.reason}`);
+    }
+    const startUrl = navCheck.resolvedUrl;
+
+    const bounded = await launchBounded({ headless: opts.headless === true });
+    let context: BrowserContext | undefined;
+    try {
+      const storageState = hasState(opts.root, opts.appSlug)
+        ? statePath(opts.root, opts.appSlug)
+        : undefined;
+      context = await bounded.browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        ...(storageState ? { storageState } : {}),
+      });
+
+      const page = await context.newPage();
+      await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+
+      const myGen = ++this.browserGen;
+      this.overlayGen += 1;
+      const observer = new PresenterFollowObserver(
+        () => {
+          if (this.browserGen !== myGen) return undefined;
+          const s = opts.manager.active();
+          if (!s || s !== opts.session) return undefined;
+          const snap = s.snapshot();
+          return {
+            flatCues: s.flatCues,
+            globalCueIdx: snap.globalCueIdx,
+            baseUrl,
+            mode: snap.mode,
+            paused: snap.paused,
+            autoProceed: snap.autoProceed,
+          };
+        },
+        (targetIdx, reason) => {
+          if (this.browserGen !== myGen) return;
+          const s = opts.manager.active();
+          if (!s || s !== opts.session) return;
+          try {
+            opts.manager.navigate("goto_cue", {
+              source: "observer",
+              globalCueIndex: targetIdx,
+              undoReason: reason,
+            });
+            void this.syncOverlay();
+          } catch {
+            // session stopped concurrently
+          }
+        },
+        { cooldownMs: opts.cooldownMs ?? 1500, pollMs: opts.pollMs ?? 350 },
+      );
+
+      this.bounded = bounded;
+      this.context = context;
+      this.page = page;
+      this.observer = observer;
+      this.boundSession = opts.session;
+      this.boundStoryboard = stored.storyboard;
+      this.policy = policy;
+      this.appBaseUrl = baseUrl;
+      this.accentColor = opts.accentColor;
+      this.settleMaxMs = opts.settleMaxMs ?? 2500;
+      this.closing = false;
+
+      let handledClose = false;
+      const handleUnexpectedClose = () => {
+        if (handledClose || this.closing || this.browserGen !== myGen) return;
+        handledClose = true;
+        const closedGen = ++this.browserGen;
+        this.overlayGen += 1;
+        this.activeDriveOp = 0;
+        const obs = this.observer;
+        const ctxRef = this.context;
+        const bndRef = this.bounded;
+        this.observer = undefined;
+        this.page = undefined;
+        this.context = undefined;
+        this.bounded = undefined;
+        this.boundSession = undefined;
+        this.boundStoryboard = undefined;
+        this.policy = undefined;
+        obs?.detach();
+        // Guard `onClosed` with `closedGen` so a same-session relaunch during teardown is NEVER clobbered!
+        void teardownHandles(ctxRef, bndRef).finally(() => {
+          if (this.browserGen === closedGen) {
+            opts.onClosed?.();
+          }
+        });
+      };
+      page.once("close", handleUnexpectedClose);
+      bounded.browser.once("disconnected", handleUnexpectedClose);
+
+      observer.attach(page);
+      opts.session.setBrowserStatus(true, "following");
+      await this.syncOverlay();
+      return { url: page.url() };
+    } catch (err) {
+      await teardownHandles(context, bounded);
+      throw err;
+    }
+  }
+
+  /** Notify observer that a manual/assisted cue step happened and sync/clear live DOM overlays. */
+  async onManualStep(): Promise<void> {
+    this.observer?.noteStep();
+    await this.syncOverlay();
+  }
+
+  /**
+   * Resolve & record visible target geometry INDEPENDENTLY of overlay visibility, and
+   * paint ONLY when `overlays === true` (strictly clear when `false`), protected by
+   * `overlayGen` & `browserGen` so out-of-order async resolutions never paint stale overlays!
+   */
+  async syncOverlay(): Promise<void> {
+    const myBrowserGen = this.browserGen;
+    const myOverlayGen = ++this.overlayGen;
+    const page = this.page;
+    const session = this.boundSession;
+    if (!page || page.isClosed() || !session) return;
+
+    const snap = session.snapshot();
+    const targetCue = snap.currentCue;
+    const wantOverlay = snap.overlays;
+
+    // Immediately clear any existing overlay when OFF so the DOM is clean without waiting for resolution
+    if (!wantOverlay) {
+      await clearPresenterOverlay(page);
+    }
+
+    // Pure read-only geometry lookup (ZERO DOM mutation!), then strictly validate generation before ANY write!
+    const box = await resolvePresenterTargetBox(page, targetCue);
+    if (
+      this.browserGen !== myBrowserGen ||
+      this.overlayGen !== myOverlayGen ||
+      this.page !== page ||
+      this.boundSession !== session ||
+      page.isClosed()
+    ) {
+      return;
+    }
+    const fresh = session.snapshot();
+    if (fresh.currentCue.id !== targetCue.id) return;
+
+    if (box) {
+      try {
+        session.recordTargetBox(box, "system", targetCue.id);
+      } catch {
+        // session stopped
+      }
+    }
+    // Paint directly using the already-resolved box (no second async lookup!) or clear cleanly
+    if (fresh.overlays && box) {
+      const label = targetCue.emphasis || (targetCue.mark ? `@${targetCue.mark}` : targetCue.title);
+      await paintPresenterOverlay(page, { box, label, accent: this.accentColor });
+    } else {
+      await clearPresenterOverlay(page);
+    }
+  }
+
+  /** Execute the current cue's storyboard steps in Drive mode and pause cleanly on the settled screen. */
+  async driveCurrentCue(): Promise<DriveCueResult> {
+    const myBrowserGen = this.browserGen;
+    const page = this.page;
+    const session = this.boundSession;
+    const sb = this.boundStoryboard;
+    const policy = this.policy;
+    if (!page || page.isClosed() || !session || !sb) {
+      throw new Error("launch the presenter browser before driving cues");
+    }
+    const snap = session.snapshot();
+    if (snap.mode !== "drive") {
+      throw new Error("switch to Drive mode to run cue steps automatically");
+    }
+    if (this.activeDriveOp !== 0) {
+      throw new Error("a cue drive step is already running");
+    }
+    const rawScene = sb.scenes[snap.sceneIdx];
+    if (!rawScene) {
+      throw new Error(`scene "${snap.currentScene.id}" not found in storyboard`);
+    }
+
+    const opId = ++this.drivingOpId;
+    this.activeDriveOp = opId;
+    const expectedCueId = snap.currentCue.id;
+    this.overlayGen += 1;
+    this.observer?.noteStep();
+    session.setBrowserStatus(true, `driving ${expectedCueId}…`);
+
+    try {
+      const res = await driveCueSteps(page, rawScene, snap.currentCue, {
+        appBaseUrl: this.appBaseUrl,
+        settleMaxMs: this.settleMaxMs,
+        policy,
+      });
+      // Re-verify browser & session identity after async drive!
+      if (
+        this.browserGen !== myBrowserGen ||
+        this.boundSession !== session ||
+        this.page !== page ||
+        page.isClosed()
+      ) {
+        return res;
+      }
+      this.observer?.noteStep();
+      if (res.lastBox) {
+        try {
+          session.recordTargetBox(res.lastBox, "driver", expectedCueId);
+        } catch {
+          // session stopped
+        }
+      }
+      const statusText =
+        res.status === "blocked"
+          ? `paused (safety blocked: ${res.blockedReason ?? "unsafe action"})`
+          : res.status === "error"
+            ? `step error: ${res.error ?? "failed"}`
+            : "ready";
+      session.setBrowserStatus(true, statusText);
+      await this.syncOverlay();
+      return res;
+    } finally {
+      if (this.activeDriveOp === opId) {
+        this.activeDriveOp = 0;
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    this.browserGen += 1;
+    this.overlayGen += 1;
+    this.activeDriveOp = 0;
+    const obs = this.observer;
+    const ctx = this.context;
+    const bnd = this.bounded;
+    this.observer = undefined;
+    this.page = undefined;
+    this.context = undefined;
+    this.bounded = undefined;
+    this.boundSession = undefined;
+    this.boundStoryboard = undefined;
+    this.policy = undefined;
+    obs?.detach();
+    await teardownHandles(ctx, bnd);
+    this.closing = false;
+  }
+}

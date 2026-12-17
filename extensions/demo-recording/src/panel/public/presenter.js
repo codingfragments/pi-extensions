@@ -103,17 +103,29 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     return () => clearTimeout(id);
   }, [data?.undoWindow?.expiresAt]);
 
+  const notifyDriveResult = (dr, showOk = false) => {
+    if (!dr) return;
+    if (dr.status === "blocked") {
+      toast(`Safety paused drive: ${dr.blockedReason}`, { kind: "warn" });
+    } else if (dr.status === "error") {
+      toast(`Drive step error: ${dr.error}`, { kind: "error" });
+    } else if (showOk) {
+      toast(`Ran ${dr.stepsExecuted ?? 0} step(s) — ready for you to speak`, { kind: "ok" });
+    }
+  };
+
   /** Send a navigation command; returns true ONLY when the server accepted it. */
   const sendNav = async (action, extra = {}) => {
     const cur = dataRef.current;
     if (!cur?.active) return false;
     try {
-      await post("/api/presenter-nav", {
+      const res = await post("/api/presenter-nav", {
         project: cur.project,
         action,
         source: "ui",
         ...extra,
       });
+      notifyDriveResult(res?.driveResult, false);
       apiState.reload();
       return true;
     } catch (e) {
@@ -199,6 +211,40 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
       apiState.reload();
     } catch (e) {
       errorToast(e, "stop live presenter");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleBrowser = async () => {
+    if (!data?.active) return;
+    setBusy(true);
+    try {
+      const nextAction = data.browserActive ? "close" : "launch";
+      await post("/api/presenter-browser", { project: data.project, action: nextAction });
+      toast(
+        nextAction === "launch"
+          ? "Opened presenter browser window (reusing saved login if present)"
+          : "Closed presenter browser window",
+        { kind: "ok" },
+      );
+      apiState.reload();
+    } catch (e) {
+      errorToast(e, "presenter browser");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const driveCue = async () => {
+    if (!data?.active || !data.browserActive || data.mode !== "drive") return;
+    setBusy(true);
+    try {
+      const res = await post("/api/presenter-drive", { project: data.project });
+      notifyDriveResult(res?.driveResult, true);
+      apiState.reload();
+    } catch (e) {
+      errorToast(e, "drive cue");
     } finally {
       setBusy(false);
     }
@@ -307,7 +353,9 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         <strong class="ds-small ds-presenter-ellip">${scene.title}</strong>
         <div class="ds-presenter-progress" aria-label="Deck progress"><span style=${`inline-size:${pct}%`}></span></div>
         <div class="ds-row-flex" style="gap:var(--space-1);flex-wrap:wrap">
+          <button class="ds-chip" type="button" data-act="toggle-browser" aria-pressed=${data.browserActive} disabled=${busy} onClick=${toggleBrowser}>${data.browserActive ? "App: ON" : "Launch app"}</button>
           <button class="ds-chip" type="button" data-act="toggle-mode" aria-pressed=${data.mode === "drive"} onClick=${() => sendNav("set_mode", { mode: data.mode === "drive" ? "follow" : "drive" })}>${data.mode === "drive" ? "Drive" : "Follow"}</button>
+          ${data.mode === "follow" ? html`<button class="ds-chip" type="button" data-act="toggle-auto" aria-pressed=${data.autoProceed} onClick=${() => sendNav("set_auto_proceed", { autoProceed: !data.autoProceed })}>Auto: ${data.autoProceed ? "ON" : "OFF"}</button>` : null}
           <button class="ds-chip" type="button" data-act="toggle-overlays" aria-pressed=${data.overlays} onClick=${() => sendNav("toggle_overlays")}>Overlays: ${data.overlays ? "ON" : "OFF"}</button>
           ${data.hotkeySupport?.available ? html`<button class="ds-chip" type="button" data-act="toggle-hotkeys" aria-pressed=${data.hotkeysActive} disabled=${busy} onClick=${toggleHotkeys}>Keys: ${data.hotkeysActive ? "ON" : "OFF"}</button>` : null}
           <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="switch-layout" title="Switch to vertical sidebar layout" onClick=${() => setLayoutPref("sidebar")}>Sidebar</button>
@@ -319,6 +367,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         <div class="ds-row-flex" style="gap:var(--space-2)">
           <span class="ds-presenter-kicker">Talk track</span>
           ${cue.mark ? html`<span class="ds-badge" data-tone="info">@${cue.mark}</span>` : null}
+          ${data.browserStatus ? html`<span class="ds-badge" data-browser-status data-tone=${data.browserStatus.includes("blocked") ? "warn" : data.browserStatus.includes("error") ? "err" : "neutral"}>${data.browserStatus}</span>` : null}
           ${undoVisible ? html`<button class="ds-btn ds-btn--sm" type="button" data-act="presenter-undo" onClick=${() => sendNav("undo")}>Undo auto-step</button>` : null}
         </div>
         <ul class="ds-presenter-beats" data-presenter-beats>
@@ -336,6 +385,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         </div>
         <div class="ds-row-flex" style="gap:var(--space-1);flex-wrap:wrap;margin-block-start:auto">
           ${primaryCopyAction ? html`<button class="ds-btn ds-btn--sm ds-presenter-copy" type="button" data-act="copy-cue-val" onClick=${() => copyVal(primaryCopyAction.copyText, primaryCopyAction.copyKind)}>Copy: ${primaryCopyAction.copyText.slice(0, 28)}</button>` : null}
+          ${data.browserActive && data.mode === "drive" ? html`<button class="ds-btn ds-btn--sm" type="button" data-act="drive-cue" disabled=${busy} title="Run this cue's storyboard steps in the presenter browser" onClick=${driveCue}>▶ Run</button>` : null}
           <span class="ds-grow"></span>
           <button class="ds-btn ds-btn--sm" type="button" data-act="nav-prev" disabled=${data.globalCueIdx <= 0} onClick=${() => sendNav("prev")}>←</button>
           <button class="ds-btn ds-btn--sm" type="button" data-act="nav-pause" onClick=${() => sendNav("toggle_pause")}>${data.paused ? "▶" : "⏸"}</button>
@@ -371,11 +421,14 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         <select class="ds-input" aria-label="Jump to scene" data-scene-jump value=${String(data.sceneIdx)} onChange=${(e) => sendNav("goto_scene", { sceneIndex: Number(e.target.value) })}>
           ${data.deck.scenes.map((s) => html`<option key=${s.id} value=${String(s.index)}>${s.index + 1}. ${s.title}</option>`)}
         </select>
+        <button class="ds-chip" type="button" data-act="toggle-browser" aria-pressed=${data.browserActive} disabled=${busy} onClick=${toggleBrowser}>${data.browserActive ? "Close app window" : "Launch app & follow/drive"}</button>
         <button class="ds-chip" type="button" data-act="toggle-mode" aria-pressed=${data.mode === "drive"} onClick=${() => sendNav("set_mode", { mode: data.mode === "drive" ? "follow" : "drive" })}>Mode: ${data.mode === "drive" ? "Drive / Assist" : "Follow"}</button>
+        ${data.mode === "follow" ? html`<button class="ds-chip" type="button" data-act="toggle-auto" aria-pressed=${data.autoProceed} onClick=${() => sendNav("set_auto_proceed", { autoProceed: !data.autoProceed })}>Auto-proceed: ${data.autoProceed ? "ON" : "OFF"}</button>` : null}
         <button class="ds-chip" type="button" data-act="toggle-overlays" aria-pressed=${data.overlays} onClick=${() => sendNav("toggle_overlays")}>Live overlays: ${data.overlays ? "ON" : "OFF"}</button>
         <button class="ds-chip" type="button" data-act="toggle-hotkeys" aria-pressed=${data.hotkeysActive} disabled=${busy || !data.hotkeySupport?.available} title=${data.hotkeySupport?.reason ?? "Toggle macOS Carbon global hotkeys"} onClick=${toggleHotkeys}>Global hotkeys: ${data.hotkeysActive ? "ON" : "OFF"}</button>
       </div>
 
+      ${data.browserStatus ? html`<div class="ds-small ds-muted" data-browser-status>Browser: <strong>${data.browserStatus}</strong></div>` : null}
       ${undoVisible ? html`<div class="ds-notice" data-tone="info"><span>Auto-advanced (${data.undoWindow.reason})</span><span class="ds-grow"></span><button class="ds-btn ds-btn--sm" type="button" data-act="presenter-undo" onClick=${() => sendNav("undo")}>Undo</button></div>` : null}
     </div>
 
@@ -425,6 +478,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         <button class="ds-btn" type="button" data-act="nav-prev" disabled=${data.globalCueIdx <= 0} onClick=${() => sendNav("prev")}>← Prev cue</button>
         <button class="ds-btn" type="button" data-act="nav-pause" onClick=${() => sendNav("toggle_pause")}>${data.paused ? "Resume ▶" : "Pause ⏸"}</button>
         <button class="ds-btn ds-btn--ghost" type="button" data-act="nav-reset" onClick=${() => sendNav("reset_timer")}>Reset timer</button>
+        ${data.browserActive && data.mode === "drive" ? html`<button class="ds-btn" type="button" data-act="drive-cue" disabled=${busy} onClick=${driveCue}>▶ Run cue steps</button>` : null}
         <span class="ds-grow"></span>
         <button class="ds-btn ds-btn--primary" type="button" data-act="nav-next" disabled=${data.globalCueIdx >= data.deck.totalCues - 1} onClick=${() => sendNav("next")}>Next cue →</button>
       </div>

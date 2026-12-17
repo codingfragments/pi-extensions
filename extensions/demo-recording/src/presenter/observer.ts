@@ -119,8 +119,10 @@ export class PresenterFollowObserver {
   private pollGen = 0;
   private lastAdvanceAt = 0;
   private lastObservedUrl = "";
+  private lastViewportKey: string | undefined;
   private prevNextCueId: string | undefined;
   private prevNextTargetVisible: boolean | undefined;
+  private readonly onResize: (() => void) | undefined;
   private ticking = false;
   private detached = false;
   private navListener: ((frame: Frame) => void) | undefined;
@@ -129,12 +131,13 @@ export class PresenterFollowObserver {
   constructor(
     getState: () => ObserverStateView | undefined,
     onAdvance: (targetIdx: number, reason: string) => void,
-    opts: { cooldownMs?: number; pollMs?: number } = {},
+    opts: { cooldownMs?: number; pollMs?: number; onResize?: () => void } = {},
   ) {
     this.getState = getState;
     this.onAdvance = onAdvance;
     this.cooldownMs = opts.cooldownMs ?? 1500;
     this.pollMs = opts.pollMs ?? 350;
+    this.onResize = opts.onResize;
   }
 
   /** Record a manual or assisted step; invalidates any in-flight visibility poll! */
@@ -152,6 +155,7 @@ export class PresenterFollowObserver {
     this.detached = false;
     this.page = page;
     this.lastObservedUrl = page.url();
+    this.lastViewportKey = undefined;
     this.prevNextCueId = undefined;
     this.prevNextTargetVisible = undefined;
 
@@ -214,6 +218,23 @@ export class PresenterFollowObserver {
     return true;
   }
 
+  private async readViewportKey(page: Page): Promise<string | undefined> {
+    return page
+      .evaluate(() => {
+        const w = globalThis as unknown as { innerWidth?: number; innerHeight?: number };
+        return `${w.innerWidth ?? 0}x${w.innerHeight ?? 0}`;
+      })
+      .catch(() => undefined);
+  }
+
+  /** Capture the current viewport dimensions synchronously before the first overlay paint so early resizes are never missed. */
+  async seedViewport(page: Page): Promise<void> {
+    const k = await this.readViewportKey(page);
+    if (k && this.page === page && !this.detached) {
+      this.lastViewportKey = k;
+    }
+  }
+
   private async tick(): Promise<void> {
     if (this.detached || this.ticking || !this.page || this.page.isClosed()) return;
     this.ticking = true;
@@ -227,6 +248,29 @@ export class PresenterFollowObserver {
       // 1. Check live URL (catches SPA pushState/replaceState/hashchange transitions cleanly)
       const liveUrl = page.url();
       if (this.consumeUrl(liveUrl, myAttachGen)) return;
+
+      // 1b. Detect real window/viewport resize (works with `viewport: null` too!):
+      //     reset ARIA milestone baseline (so responsive breakpoints never false-trigger!)
+      //     and notify `onResize` so any active live overlay realigns cleanly.
+      const vpBefore = await this.readViewportKey(page);
+      if (
+        this.detached ||
+        this.attachGen !== myAttachGen ||
+        this.pollGen !== myPollGen ||
+        this.page !== page
+      ) {
+        return;
+      }
+      if (vpBefore) {
+        if (this.lastViewportKey !== undefined && this.lastViewportKey !== vpBefore) {
+          this.lastViewportKey = vpBefore;
+          this.prevNextCueId = undefined;
+          this.prevNextTargetVisible = undefined;
+          this.onResize?.();
+          return;
+        }
+        this.lastViewportKey = vpBefore;
+      }
 
       // 2. Edge-triggered ARIA milestone for single-URL SPAs (only when immediate next cue has NO URL change!)
       const nextIdx = st.globalCueIdx + 1;
@@ -242,13 +286,21 @@ export class PresenterFollowObserver {
         .isVisible({ timeout: 150 })
         .catch(() => false);
 
-      // Re-validate generation & live state AFTER await so stale polls never touch state!
+      // Re-validate generation, viewport size & live state AFTER await so mid-check resizes or steps never false-trigger!
+      const vpAfter = await this.readViewportKey(page);
       if (
         this.detached ||
         this.attachGen !== myAttachGen ||
         this.pollGen !== myPollGen ||
         this.page !== page
       ) {
+        return;
+      }
+      if (vpAfter && this.lastViewportKey !== undefined && vpAfter !== this.lastViewportKey) {
+        this.lastViewportKey = vpAfter;
+        this.prevNextCueId = undefined;
+        this.prevNextTargetVisible = undefined;
+        this.onResize?.();
         return;
       }
       const fresh = this.getState();

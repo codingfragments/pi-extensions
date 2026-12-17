@@ -45,6 +45,7 @@ export async function paintPresenterOverlay(
       if (old) old.remove();
       const host = document.createElement("div");
       host.id = id;
+      host.dataset.box = box.x + "," + box.y + "," + box.w + "," + box.h;
       host.style.cssText =
         "position:fixed;inset:0;pointer-events:none;z-index:2147483647;margin:0;padding:0;";
       const shadow = host.attachShadow({ mode: "closed" });

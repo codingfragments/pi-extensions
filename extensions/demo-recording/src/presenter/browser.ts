@@ -58,6 +58,25 @@ async function teardownHandles(
   }
 }
 
+export const DEFAULT_PRESENTER_VIEWPORT = { width: 1280, height: 800 } as const;
+
+/**
+ * Headed presenter windows MUST use `viewport: null` so resizing/maximizing/tiling the OS
+ * browser window dynamically resizes the page viewport instead of locking it at 1280×800!
+ * Headless runs (tests) have no OS window and keep a deterministic 1280×800 viewport.
+ */
+export function presenterContextViewport(
+  headless: boolean,
+): { width: number; height: number } | null {
+  return headless ? { ...DEFAULT_PRESENTER_VIEWPORT } : null;
+}
+
+export function presenterLaunchArgs(headless: boolean): string[] {
+  return headless
+    ? []
+    : [`--window-size=${DEFAULT_PRESENTER_VIEWPORT.width},${DEFAULT_PRESENTER_VIEWPORT.height}`];
+}
+
 export class PresenterBrowserManager {
   private bounded: BoundedBrowser | undefined;
   private context: BrowserContext | undefined;
@@ -107,14 +126,18 @@ export class PresenterBrowserManager {
     }
     const startUrl = navCheck.resolvedUrl;
 
-    const bounded = await launchBounded({ headless: opts.headless === true });
+    const headless = opts.headless === true;
+    const bounded = await launchBounded({
+      headless,
+      args: presenterLaunchArgs(headless),
+    });
     let context: BrowserContext | undefined;
     try {
       const storageState = hasState(opts.root, opts.appSlug)
         ? statePath(opts.root, opts.appSlug)
         : undefined;
       context = await bounded.browser.newContext({
-        viewport: { width: 1280, height: 800 },
+        viewport: presenterContextViewport(headless),
         ...(storageState ? { storageState } : {}),
       });
 
@@ -153,7 +176,15 @@ export class PresenterBrowserManager {
             // session stopped concurrently
           }
         },
-        { cooldownMs: opts.cooldownMs ?? 1500, pollMs: opts.pollMs ?? 350 },
+        {
+          cooldownMs: opts.cooldownMs ?? 1500,
+          pollMs: opts.pollMs ?? 350,
+          onResize: () => {
+            if (this.browserGen !== myGen) return;
+            // Realign live overlay on viewport resize WITHOUT appending duplicate timeline events!
+            void this.syncOverlay({ recordGeometry: false });
+          },
+        },
       );
 
       this.bounded = bounded;
@@ -197,6 +228,7 @@ export class PresenterBrowserManager {
       bounded.browser.once("disconnected", handleUnexpectedClose);
 
       observer.attach(page);
+      await observer.seedViewport(page);
       opts.session.setBrowserStatus(true, "following");
       await this.syncOverlay();
       return { url: page.url() };
@@ -216,8 +248,10 @@ export class PresenterBrowserManager {
    * Resolve & record visible target geometry INDEPENDENTLY of overlay visibility, and
    * paint ONLY when `overlays === true` (strictly clear when `false`), protected by
    * `overlayGen` & `browserGen` so out-of-order async resolutions never paint stale overlays!
+   * Pass `{ recordGeometry: false }` for viewport-resize repaints so timeline.json stays clean.
    */
-  async syncOverlay(): Promise<void> {
+  async syncOverlay(opts: { recordGeometry?: boolean } = {}): Promise<void> {
+    const recordGeometry = opts.recordGeometry !== false;
     const myBrowserGen = this.browserGen;
     const myOverlayGen = ++this.overlayGen;
     const page = this.page;
@@ -231,6 +265,7 @@ export class PresenterBrowserManager {
     // Immediately clear any existing overlay when OFF so the DOM is clean without waiting for resolution
     if (!wantOverlay) {
       await clearPresenterOverlay(page);
+      if (!recordGeometry) return;
     }
 
     // Pure read-only geometry lookup (ZERO DOM mutation!), then strictly validate generation before ANY write!
@@ -247,7 +282,7 @@ export class PresenterBrowserManager {
     const fresh = session.snapshot();
     if (fresh.currentCue.id !== targetCue.id) return;
 
-    if (box) {
+    if (recordGeometry && box) {
       try {
         session.recordTargetBox(box, "system", targetCue.id);
       } catch {

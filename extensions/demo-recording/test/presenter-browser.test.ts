@@ -26,6 +26,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { Policy } from "../src/browser/safety.ts";
 import { defaultConfig } from "../src/config.ts";
+import { presenterContextViewport, presenterLaunchArgs } from "../src/presenter/browser.ts";
 import { evaluatePresenterNavSafety } from "../src/presenter/driver.ts";
 import { buildPresenterDeck } from "../src/presenter/model.ts";
 import {
@@ -53,7 +54,7 @@ const FIXTURE_SPA_HTML = `<!DOCTYPE html>
 <head><meta charset="utf-8" /><title>PaperGrid Fixture SPA</title></head>
 <body style="font-family:system-ui;padding:24px;background:#0f172a;color:#f8fafc">
   <h1>PaperGrid Studio</h1>
-  <nav style="display:flex;gap:12px;margin-bottom:20px">
+  <nav style="display:flex;justify-content:center;gap:12px;margin-bottom:20px">
     <button id="btn-preset" type="button">Device preset</button>
     <button id="btn-tab-grid" type="button">Open Grid Tab</button>
     <a id="link-query" href="?tab=details">Details Tab</a>
@@ -136,6 +137,12 @@ async function startFixtureSpa(): Promise<{ url: string; close: () => Promise<vo
 
 test("Item 36 PR 3 unit (CI-always): query-only routes, subpath nav safety & policy, cue-box guard & status preservation", () => {
   const base = "http://127.0.0.1:4270/studio/";
+
+  // Headed presenter windows use `viewport: null` + `--window-size` so resizing the OS window resizes the page!
+  assert.equal(presenterContextViewport(false), null);
+  assert.deepEqual(presenterLaunchArgs(false), ["--window-size=1280,800"]);
+  assert.deepEqual(presenterContextViewport(true), { width: 1280, height: 800 });
+  assert.deepEqual(presenterLaunchArgs(true), []);
 
   // P1-8: Query-only SPA routes stay distinct!
   assert.deepEqual(normalizeUrlForMatch("/?tab=overview", base), {
@@ -675,12 +682,41 @@ test(
         "P1-6: blocked browserStatus survives GET /api/presenter-state",
       );
 
-      // P1-5: Out-of-order overlay sync (ON immediately followed by OFF) leaves ZERO overlay host!
+      // Responsive viewport resize check: centered `#btn-preset` moves when window widens ->
+      // live overlay realigns to its new X coordinate WITHOUT appending duplicate timeline events!
       await fetch(`${base}/api/presenter-nav`, {
         method: "POST",
         headers: auth,
         body: JSON.stringify({ project: proj.slug, action: "goto_scene", sceneIndex: 0 }),
       });
+      await fetch(`${base}/api/presenter-nav`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ project: proj.slug, action: "set_overlays", overlays: true }),
+      });
+      const boxBefore = (await followPage.evaluate(
+        "document.getElementById('__demo_rec_presenter_overlay__')?.dataset.box ?? ''",
+      )) as string;
+      const eventsBeforeResize = rt.presenter.active()?.getEvents().length ?? 0;
+      await followPage.setViewportSize({ width: 1520, height: 860 });
+      await followPage.waitForTimeout(600);
+      const boxAfter = (await followPage.evaluate(
+        "document.getElementById('__demo_rec_presenter_overlay__')?.dataset.box ?? ''",
+      )) as string;
+      const resizedBb = await followPage.locator("#btn-preset").boundingBox();
+      assert.ok(resizedBb, "resized target has bounding box");
+      const expectedAfter = `${Math.round(resizedBb.x)},${Math.round(resizedBb.y)},${Math.round(resizedBb.width)},${Math.round(resizedBb.height)}`;
+      assert.notEqual(boxBefore, "", "overlay painted before resize");
+      assert.notEqual(boxAfter, "", "overlay still present after resize");
+      assert.notEqual(boxAfter, boxBefore, "overlay coordinates moved after viewport resize");
+      assert.equal(boxAfter, expectedAfter, "overlay box matches exact resized target coordinates");
+      assert.equal(
+        rt.presenter.active()?.getEvents().length,
+        eventsBeforeResize,
+        "viewport resize does not append duplicate timeline events",
+      );
+
+      // P1-5: Out-of-order overlay sync (ON immediately followed by OFF) leaves ZERO overlay host!
       const onSync = rt.presenter.navigate("set_overlays", { overlays: true });
       assert.equal(onSync.overlays, true);
       const p1 = rt.presenterBrowser.syncOverlay();

@@ -679,15 +679,17 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
         const sid = ctx.sessionManager.getSessionId();
         currentSessionId = sid;
         try {
-          const spec = validateBriefingSpec(JSON.parse(readFileSync(DEMO_PATH, "utf8")));
+          const validated = validateBriefingSpec(JSON.parse(readFileSync(DEMO_PATH, "utf8")));
+          const { spec, attachments } = extractLocalAttachments(validated, dirname(DEMO_PATH));
           const created = await hubClient.create(spec, {
             sessionId: sid,
             harness: "pi",
+            attachments,
             openBrowser: config.openBrowser,
           });
           trackPendingBriefing({
             id: created.briefingId,
-            title: spec.title,
+            title: validated.title,
             url: created.url,
             sessionId: sid,
           });

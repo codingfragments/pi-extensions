@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { extractLocalAttachments } from "../src/attachments.ts";
 import { BriefingHub } from "../src/hub.ts";
+import { validateBriefingSpec } from "../src/schema.ts";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const DEMO_PATH = join(TEST_DIR, "..", "src", "ui", "demo.json");
@@ -104,8 +106,14 @@ describe("Browser SPA end-to-end (Playwright)", () => {
     }
 
     try {
-      const demoSpec = JSON.parse(readFileSync(DEMO_PATH, "utf8")) as Record<string, unknown>;
-      const rec = hub.store.create(demoSpec, { sessionId: "e2e-sess", harness: "pi" });
+      const validatedDemo = validateBriefingSpec(JSON.parse(readFileSync(DEMO_PATH, "utf8")));
+      const extractedDemo = extractLocalAttachments(validatedDemo, dirname(DEMO_PATH));
+      assert.equal(extractedDemo.attachments.length, 1, "Demo must bundle sample mockup PNG");
+      const rec = hub.store.create(extractedDemo.spec, {
+        sessionId: "e2e-sess",
+        harness: "pi",
+        attachments: extractedDemo.attachments,
+      });
       const url = `${hub.meta.origin}/briefing/${rec.id}`;
 
       const context = await browser.newContext();
@@ -118,7 +126,7 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       await page.goto(url, { waitUntil: "networkidle" });
       await page.waitForSelector(".chunk-title");
       const topTitle = await page.textContent("#topbar-title");
-      assert.equal(topTitle, "Non-Blocking Briefing Architecture");
+      assert.equal(topTitle, "Pi Briefing — Full Capability Showcase");
       assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join("; ")}`);
 
       // 2. Mermaid diagram rendered to SVG on Chunk 1
@@ -201,7 +209,14 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       const stillSelected = await page.locator(".option-card.selected").count();
       assert.equal(stillSelected, 1, "Selected option must persist across reload");
 
-      // 7. Navigate to Chunk 2 and verify Vega-Lite chart renders under strict CSP (ast: true)
+      // 7. Navigate to Chunk 2 (Image mockup + multiSelect) & Chunk 3 (Vega-Lite chart under strict CSP)
+      await page.click("#btn-next");
+      await page.waitForSelector(".image-markup-wrap img");
+      // Select two options on Chunk 2's multiSelect question
+      await page.click(".option-card >> nth=0");
+      await page.click(".option-card >> nth=1");
+      assert.equal(await page.locator(".option-card.selected").count(), 2);
+
       await page.click("#btn-next");
       await page.waitForSelector(".chart-wrap svg", { timeout: 10_000 });
       const chartSvgCount = await page.locator(".chart-wrap svg").count();
@@ -215,8 +230,9 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       await page.fill("#note-input", "End-to-end Playwright note.");
       await page.click("#btn-add-note");
 
-      // 9. Advance to Review & Submit (first click may nudge an unseen review question; if still enabled, click again)
-      await page.click("#btn-next");
+      // 9. Jump directly to Review & Submit via Outline sidebar and submit
+      await page.click("#tab-outline");
+      await page.click(".outline-item:has-text('Review & Submit')");
       await page.waitForSelector(".review-actions .primary-btn");
       await page.click(".review-actions .primary-btn");
       const bannerAlreadyVisible = await page.locator("#status-banner:not(.hidden)").count();
@@ -230,11 +246,13 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       }
       await page.waitForSelector("#status-banner:not(.hidden)");
 
-      // 10. Confirm hub store persisted exact structured feedback (including EDITED comment) & zero page errors
+      // 10. Confirm hub store persisted exact structured feedback (including EDITED comment & multiSelect!) & zero page errors
       const finalRec = hub.store.get(rec.id);
       assert.equal(finalRec?.status, "completed");
       assert.equal(finalRec?.feedback?.questions[0].status, "answered");
-      assert.equal(finalRec?.feedback?.questions[1].status, "unresolved");
+      assert.equal(finalRec?.feedback?.questions[1].status, "answered");
+      assert.equal(finalRec?.feedback?.questions[1].selected.length, 2);
+      assert.equal(finalRec?.feedback?.questions[2].status, "unresolved");
       assert.equal(finalRec?.feedback?.annotations.length, 2);
       assert.ok(
         finalRec?.feedback?.annotations.some((a) => a.comment === "Edited inline comment!"),
@@ -244,7 +262,11 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join("; ")}`);
 
       // 11. Two-page concurrent draft merge: Tab A's displayed selection must stay synced with merged server state!
-      const rec2 = hub.store.create(demoSpec, { sessionId: "e2e-multi", harness: "pi" });
+      const rec2 = hub.store.create(extractedDemo.spec, {
+        sessionId: "e2e-multi",
+        harness: "pi",
+        attachments: extractedDemo.attachments,
+      });
       const url2 = `${hub.meta.origin}/briefing/${rec2.id}`;
       const tabA = await context.newPage();
       const tabB = await context.newPage();

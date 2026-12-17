@@ -20,6 +20,8 @@ export const MAX_HEADING_PATH = 6;
 export const MAX_VISUAL_MARKUPS = 50;
 export const MAX_MARKUP_ITEMS = 100;
 export const MAX_FREEHAND_POINTS = 500;
+export const MAX_TREE_NODES = 60;
+export const MAX_TREE_DEPTH = 8;
 export const MAX_NOTES = 100;
 export const MAX_USER_TEXT_CHARS = 20_000;
 export const MAX_SUBMISSION_BYTES = 8 * 1024 * 1024; // 8 MiB
@@ -54,12 +56,107 @@ export type BriefingTray = {
   openQuestions?: string[] | null;
 };
 
+export type DecisionTreeOption = {
+  label: string;
+  description?: string | null;
+  tradeoffs?: string[] | null;
+  recommended?: boolean | null;
+  nextNodeId?: string | null;
+};
+
+export type DecisionTreeNodeSpec = {
+  id: string;
+  title: string;
+  question: string;
+  context?: string | null;
+  options?: DecisionTreeOption[] | null;
+  multiSelect?: boolean | null;
+  summary?: string | null;
+  terminal?: boolean | null;
+};
+
+export type DecisionTreeMode = "dynamic" | "static" | "hybrid";
+
+export type DecisionTreeSpec = {
+  title?: string | null;
+  goal?: string | null;
+  mode?: DecisionTreeMode | null;
+  maxDepth?: number | null;
+  rootId: string;
+  nodes: DecisionTreeNodeSpec[];
+};
+
+export type DecisionTreeNodeState = {
+  id: string;
+  parentId?: string;
+  branchLabel?: string;
+  title: string;
+  question: string;
+  context?: string;
+  options?: DecisionTreeOption[];
+  multiSelect?: boolean;
+  terminal?: boolean;
+  selected: string[];
+  answer: string;
+  decisionSummary?: string;
+  branchSynthesis?: string;
+  status: "unanswered" | "answered";
+  source: "seed" | "static" | "llm";
+  depth: number;
+  updatedAt: number;
+};
+
+export type DecisionTreeEdge = {
+  from: string;
+  to: string;
+  label?: string;
+  parentSelected?: string[];
+  parentAnswer?: string;
+  parentDecisionSummary?: string;
+};
+
+export type DecisionTreeState = {
+  activeNodeId: string;
+  nodes: Record<string, DecisionTreeNodeState>;
+  edges: DecisionTreeEdge[];
+  synthesis?: string;
+  updatedAt: number;
+};
+
+export type DecisionTreePathItem = {
+  nodeId: string;
+  title: string;
+  question: string;
+  selected: string[];
+  answer: string;
+  decisionSummary?: string;
+};
+
+export type DecisionTreeExploredNode = {
+  nodeId: string;
+  parentId?: string;
+  branchLabel?: string;
+  title: string;
+  question: string;
+  selected: string[];
+  answer: string;
+  decisionSummary?: string;
+  status: "answered" | "unanswered";
+};
+
+export type DecisionTreeFeedback = {
+  activePath: DecisionTreePathItem[];
+  exploredNodes: DecisionTreeExploredNode[];
+  synthesis?: string;
+};
+
 export type BriefingSpec = {
   title: string;
   goal: string;
   chunks: BriefingChunk[];
   tray?: BriefingTray | null;
   questions?: BriefingQuestion[] | null;
+  decisionTree?: DecisionTreeSpec | null;
   completionPrompt?: string | null;
 };
 
@@ -137,6 +234,7 @@ export type BriefingFeedback = {
   annotations: InlineAnnotation[];
   notes: string[];
   visualMarkups?: VisualMarkup[];
+  decisionTree?: DecisionTreeFeedback;
 };
 
 export type BriefingStatus = "active" | "completed" | "cancelled";
@@ -258,6 +356,94 @@ export const BRIEFING_JSON_SCHEMA = {
       description:
         "0-6 questions that span the whole briefing, shown on the final review screen. A question about one section belongs in that chunk's `questions` instead.",
       items: questionSchema(),
+    },
+    decisionTree: {
+      type: ["object", "null"],
+      additionalProperties: false,
+      required: ["rootId", "nodes"],
+      description:
+        "Optional interactive decision tree for live brainstorming of dependent decisions. Renders a live SVG graph where answering a node expands the next level (dynamically via Pi's fast model pass in dynamic/hybrid mode, or via static `nextNodeId` links on any harness). Users can click any earlier node to backtrack or fork new branches.",
+      properties: {
+        title: {
+          type: ["string", "null"],
+          description: "Short heading for the decision tree step.",
+        },
+        goal: {
+          type: ["string", "null"],
+          description: "Brainstorming goal used to guide dynamic follow-up questions.",
+        },
+        mode: {
+          type: ["string", "null"],
+          enum: ["dynamic", "static", "hybrid", null],
+          description:
+            "Expansion mode: `dynamic` (LLM expands every answer in Pi), `static` (uses `nextNodeId` links only), or `hybrid` (follows `nextNodeId` when matched, else expands dynamically in Pi). Default: `dynamic`.",
+        },
+        maxDepth: {
+          type: ["integer", "null"],
+          minimum: 1,
+          maximum: MAX_TREE_DEPTH,
+          description: "Maximum branching depth before wrapping up (1-8, default 4).",
+        },
+        rootId: { type: "string", description: "ID of the starting root node in `nodes`." },
+        nodes: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_TREE_NODES,
+          description:
+            "Seed nodes (at minimum the root node, plus any optional static branch targets).",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["id", "title", "question"],
+            properties: {
+              id: { type: "string", description: "Unique short slug id (e.g. 'root', 'auth')." },
+              title: {
+                type: "string",
+                description: "Short node label shown on the live graph (2-6 words).",
+              },
+              question: { type: "string", description: "Decision question for this node." },
+              context: {
+                type: ["string", "null"],
+                description: "Optional Markdown context for this decision.",
+              },
+              multiSelect: {
+                type: ["boolean", "null"],
+                description: "Allow multiple selections on this node.",
+              },
+              summary: { type: ["string", "null"], description: "Optional short node summary." },
+              terminal: {
+                type: ["boolean", "null"],
+                description: "True if this node concludes its branch.",
+              },
+              options: {
+                type: ["array", "null"],
+                minItems: MIN_OPTIONS,
+                maxItems: MAX_OPTIONS,
+                items: {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["label"],
+                  properties: {
+                    label: { type: "string" },
+                    description: { type: ["string", "null"] },
+                    tradeoffs: {
+                      type: ["array", "null"],
+                      maxItems: MAX_TRADEOFFS,
+                      items: { type: "string" },
+                    },
+                    recommended: { type: ["boolean", "null"] },
+                    nextNodeId: {
+                      type: ["string", "null"],
+                      description:
+                        "Optional static target node id in `nodes` when this option is chosen.",
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
     },
     completionPrompt: {
       type: ["string", "null"],
@@ -467,6 +653,192 @@ function validateQuestion(raw: unknown, path: string): BriefingQuestion {
   };
 }
 
+function validateDecisionTreeSpec(raw: unknown, path: string): DecisionTreeSpec {
+  const obj = assertObject(raw, path);
+  assertAllowedKeys(obj, ["title", "goal", "mode", "maxDepth", "rootId", "nodes"], path);
+
+  const title = assertOptionalString(obj.title, `${path}.title`);
+  const goal = assertOptionalString(obj.goal, `${path}.goal`);
+  let mode: DecisionTreeMode = "dynamic";
+  if (obj.mode !== undefined && obj.mode !== null) {
+    if (obj.mode !== "dynamic" && obj.mode !== "static" && obj.mode !== "hybrid") {
+      throw new ValidationError(`${path}.mode must be "dynamic", "static", or "hybrid"`);
+    }
+    mode = obj.mode;
+  }
+
+  let maxDepth = 4;
+  if (obj.maxDepth !== undefined && obj.maxDepth !== null) {
+    if (
+      typeof obj.maxDepth !== "number" ||
+      !Number.isInteger(obj.maxDepth) ||
+      obj.maxDepth < 1 ||
+      obj.maxDepth > MAX_TREE_DEPTH
+    ) {
+      throw new ValidationError(`${path}.maxDepth must be an integer 1..${MAX_TREE_DEPTH}`);
+    }
+    maxDepth = obj.maxDepth;
+  }
+
+  const rootId = assertNonEmptyString(obj.rootId, `${path}.rootId`).trim();
+  if (!Array.isArray(obj.nodes) || obj.nodes.length < 1 || obj.nodes.length > MAX_TREE_NODES) {
+    throw new ValidationError(`${path}.nodes must be an array of 1-${MAX_TREE_NODES} nodes`);
+  }
+
+  const seenIds = new Set<string>();
+  const nodes: DecisionTreeNodeSpec[] = obj.nodes.map((rawNode, idx) => {
+    const nPath = `${path}.nodes[${idx}]`;
+    const node = assertObject(rawNode, nPath);
+    assertAllowedKeys(
+      node,
+      ["id", "title", "question", "context", "options", "multiSelect", "summary", "terminal"],
+      nPath,
+    );
+    const id = assertNonEmptyString(node.id, `${nPath}.id`).trim();
+    if (id.length > 64) {
+      throw new ValidationError(`${nPath}.id must be <= 64 chars`);
+    }
+    if (seenIds.has(id)) {
+      throw new ValidationError(`Duplicate node id ${JSON.stringify(id)} at ${path}.nodes`);
+    }
+    seenIds.add(id);
+
+    const nTitle = assertNonEmptyString(node.title, `${nPath}.title`).trim();
+    const question = assertNonEmptyString(node.question, `${nPath}.question`);
+    const context = assertOptionalString(node.context, `${nPath}.context`);
+    const summary = assertOptionalString(node.summary, `${nPath}.summary`);
+
+    let multiSelect: boolean | undefined;
+    if (node.multiSelect !== undefined && node.multiSelect !== null) {
+      if (typeof node.multiSelect !== "boolean") {
+        throw new ValidationError(`${nPath}.multiSelect must be a boolean`);
+      }
+      multiSelect = node.multiSelect;
+    }
+
+    let terminal: boolean | undefined;
+    if (node.terminal !== undefined && node.terminal !== null) {
+      if (typeof node.terminal !== "boolean") {
+        throw new ValidationError(`${nPath}.terminal must be a boolean`);
+      }
+      terminal = node.terminal;
+    }
+
+    let options: DecisionTreeOption[] | undefined;
+    if (node.options !== undefined && node.options !== null) {
+      if (!Array.isArray(node.options)) {
+        throw new ValidationError(`${nPath}.options must be an array`);
+      }
+      if (
+        node.options.length > 0 &&
+        (node.options.length < MIN_OPTIONS || node.options.length > MAX_OPTIONS)
+      ) {
+        throw new ValidationError(
+          `${nPath}.options must have ${MIN_OPTIONS}-${MAX_OPTIONS} options`,
+        );
+      }
+      if (node.options.length > 0) {
+        const seenLabels = new Set<string>();
+        options = node.options.map((rawOpt, oIdx) => {
+          const oPath = `${nPath}.options[${oIdx}]`;
+          const opt = assertObject(rawOpt, oPath);
+          assertAllowedKeys(
+            opt,
+            ["label", "description", "tradeoffs", "recommended", "nextNodeId"],
+            oPath,
+          );
+          const label = assertNonEmptyString(opt.label, `${oPath}.label`).trim();
+          if (seenLabels.has(label)) {
+            throw new ValidationError(
+              `Duplicate option label ${JSON.stringify(label)} at ${nPath}.options`,
+            );
+          }
+          seenLabels.add(label);
+          const description = assertOptionalString(opt.description, `${oPath}.description`);
+          const tradeoffs = assertOptionalStringArray(
+            opt.tradeoffs,
+            MAX_TRADEOFFS,
+            `${oPath}.tradeoffs`,
+          );
+          const nextNodeId = assertOptionalString(opt.nextNodeId, `${oPath}.nextNodeId`)?.trim();
+          let recommended: boolean | undefined;
+          if (opt.recommended !== undefined && opt.recommended !== null) {
+            if (typeof opt.recommended !== "boolean") {
+              throw new ValidationError(`${oPath}.recommended must be a boolean`);
+            }
+            recommended = opt.recommended;
+          }
+          return {
+            label,
+            ...(description !== undefined ? { description } : {}),
+            ...(tradeoffs !== undefined ? { tradeoffs } : {}),
+            ...(recommended !== undefined ? { recommended } : {}),
+            ...(nextNodeId !== undefined ? { nextNodeId } : {}),
+          };
+        });
+      }
+    }
+
+    return {
+      id,
+      title: nTitle,
+      question,
+      ...(context !== undefined ? { context } : {}),
+      ...(options !== undefined ? { options } : {}),
+      ...(multiSelect !== undefined ? { multiSelect } : {}),
+      ...(summary !== undefined ? { summary } : {}),
+      ...(terminal !== undefined ? { terminal } : {}),
+    };
+  });
+
+  if (!seenIds.has(rootId)) {
+    throw new ValidationError(
+      `${path}.rootId ${JSON.stringify(rootId)} not found in ${path}.nodes`,
+    );
+  }
+  const nodeById = new Map<string, DecisionTreeNodeSpec>();
+  for (const node of nodes) {
+    nodeById.set(node.id, node);
+    for (const opt of node.options ?? []) {
+      if (opt.nextNodeId && !seenIds.has(opt.nextNodeId)) {
+        throw new ValidationError(
+          `Option ${JSON.stringify(opt.label)} on node ${JSON.stringify(node.id)} references unknown nextNodeId ${JSON.stringify(opt.nextNodeId)}`,
+        );
+      }
+    }
+  }
+
+  // Reject static cycles via 3-color DFS so static branching cannot loop infinitely.
+  const color = new Map<string, 0 | 1 | 2>();
+  const dfsCycle = (id: string) => {
+    color.set(id, 1);
+    const n = nodeById.get(id);
+    for (const opt of n?.options ?? []) {
+      if (!opt.nextNodeId) continue;
+      const c = color.get(opt.nextNodeId) ?? 0;
+      if (c === 1) {
+        throw new ValidationError(
+          `Static cycle detected in ${path}.nodes involving ${JSON.stringify(id)} -> ${JSON.stringify(opt.nextNodeId)}`,
+        );
+      }
+      if (c === 0) dfsCycle(opt.nextNodeId);
+    }
+    color.set(id, 2);
+  };
+  for (const node of nodes) {
+    if ((color.get(node.id) ?? 0) === 0) dfsCycle(node.id);
+  }
+
+  return {
+    ...(title !== undefined ? { title } : {}),
+    ...(goal !== undefined ? { goal } : {}),
+    mode,
+    maxDepth,
+    rootId,
+    nodes,
+  };
+}
+
 export function validateBriefingSpec(raw: unknown): BriefingSpec {
   const serializedBytes = Buffer.byteLength(JSON.stringify(raw ?? null), "utf8");
   if (serializedBytes > MAX_BRIEFING_BYTES) {
@@ -478,7 +850,7 @@ export function validateBriefingSpec(raw: unknown): BriefingSpec {
   const obj = assertObject(raw, "briefing");
   assertAllowedKeys(
     obj,
-    ["title", "goal", "chunks", "tray", "questions", "completionPrompt"],
+    ["title", "goal", "chunks", "tray", "questions", "decisionTree", "completionPrompt"],
     "briefing",
   );
 
@@ -580,12 +952,18 @@ export function validateBriefingSpec(raw: unknown): BriefingSpec {
     }
   }
 
+  let decisionTree: DecisionTreeSpec | undefined;
+  if (obj.decisionTree !== undefined && obj.decisionTree !== null) {
+    decisionTree = validateDecisionTreeSpec(obj.decisionTree, "briefing.decisionTree");
+  }
+
   return {
     title,
     goal,
     chunks,
     ...(tray !== undefined ? { tray } : {}),
     ...(questions !== undefined ? { questions } : {}),
+    ...(decisionTree !== undefined ? { decisionTree } : {}),
     ...(completionPrompt !== undefined ? { completionPrompt } : {}),
   };
 }
@@ -894,6 +1272,100 @@ function validateVisualMarkup(
   };
 }
 
+function validateDecisionTreeFeedback(raw: unknown, path: string): DecisionTreeFeedback {
+  const obj = assertObject(raw, path);
+  assertAllowedKeys(obj, ["activePath", "exploredNodes", "synthesis"], path);
+
+  if (!Array.isArray(obj.activePath) || obj.activePath.length > MAX_TREE_NODES) {
+    throw new ValidationError(`${path}.activePath must be an array of <= ${MAX_TREE_NODES} items`);
+  }
+  const activePath: DecisionTreePathItem[] = obj.activePath.map((rawItem, idx) => {
+    const p = `${path}.activePath[${idx}]`;
+    const it = assertObject(rawItem, p);
+    assertAllowedKeys(
+      it,
+      ["nodeId", "title", "question", "selected", "answer", "decisionSummary"],
+      p,
+    );
+    const nodeId = assertNonEmptyString(it.nodeId, `${p}.nodeId`).trim();
+    const title = assertNonEmptyString(it.title, `${p}.title`).trim();
+    const question = assertNonEmptyString(it.question, `${p}.question`);
+    if (!Array.isArray(it.selected) || it.selected.some((s) => typeof s !== "string")) {
+      throw new ValidationError(`${p}.selected must be an array of strings`);
+    }
+    if (typeof it.answer !== "string" || it.answer.length > MAX_USER_TEXT_CHARS) {
+      throw new ValidationError(`${p}.answer must be a string <= ${MAX_USER_TEXT_CHARS} chars`);
+    }
+    const decisionSummary = assertOptionalString(it.decisionSummary, `${p}.decisionSummary`);
+    return {
+      nodeId,
+      title,
+      question,
+      selected: Array.from(new Set(it.selected as string[])),
+      answer: it.answer.trim(),
+      ...(decisionSummary ? { decisionSummary: decisionSummary.slice(0, 500) } : {}),
+    };
+  });
+
+  if (!Array.isArray(obj.exploredNodes) || obj.exploredNodes.length > MAX_TREE_NODES * 2) {
+    throw new ValidationError(
+      `${path}.exploredNodes must be an array of <= ${MAX_TREE_NODES * 2} items`,
+    );
+  }
+  const exploredNodes: DecisionTreeExploredNode[] = obj.exploredNodes.map((rawNode, idx) => {
+    const p = `${path}.exploredNodes[${idx}]`;
+    const it = assertObject(rawNode, p);
+    assertAllowedKeys(
+      it,
+      [
+        "nodeId",
+        "parentId",
+        "branchLabel",
+        "title",
+        "question",
+        "selected",
+        "answer",
+        "decisionSummary",
+        "status",
+      ],
+      p,
+    );
+    const nodeId = assertNonEmptyString(it.nodeId, `${p}.nodeId`).trim();
+    const parentId = assertOptionalString(it.parentId, `${p}.parentId`)?.trim();
+    const branchLabel = assertOptionalString(it.branchLabel, `${p}.branchLabel`)?.trim();
+    const title = assertNonEmptyString(it.title, `${p}.title`).trim();
+    const question = assertNonEmptyString(it.question, `${p}.question`);
+    if (!Array.isArray(it.selected) || it.selected.some((s) => typeof s !== "string")) {
+      throw new ValidationError(`${p}.selected must be an array of strings`);
+    }
+    if (typeof it.answer !== "string" || it.answer.length > MAX_USER_TEXT_CHARS) {
+      throw new ValidationError(`${p}.answer must be a string <= ${MAX_USER_TEXT_CHARS} chars`);
+    }
+    if (it.status !== "answered" && it.status !== "unanswered") {
+      throw new ValidationError(`${p}.status must be "answered" or "unanswered"`);
+    }
+    const decisionSummary = assertOptionalString(it.decisionSummary, `${p}.decisionSummary`);
+    return {
+      nodeId,
+      ...(parentId ? { parentId } : {}),
+      ...(branchLabel ? { branchLabel } : {}),
+      title,
+      question,
+      selected: Array.from(new Set(it.selected as string[])),
+      answer: it.answer.trim(),
+      ...(decisionSummary ? { decisionSummary: decisionSummary.slice(0, 500) } : {}),
+      status: it.status,
+    };
+  });
+
+  const synthesis = assertOptionalString(obj.synthesis, `${path}.synthesis`);
+  return {
+    activePath,
+    exploredNodes,
+    ...(synthesis ? { synthesis: synthesis.slice(0, 4000) } : {}),
+  };
+}
+
 export function validateFeedbackSubmission(
   spec: BriefingSpec,
   raw: unknown,
@@ -906,7 +1378,11 @@ export function validateFeedbackSubmission(
     );
   }
   const obj = assertObject(raw, "submission");
-  assertAllowedKeys(obj, ["questions", "annotations", "notes", "visualMarkups"], "submission");
+  assertAllowedKeys(
+    obj,
+    ["questions", "annotations", "notes", "visualMarkups", "decisionTree"],
+    "submission",
+  );
 
   const expected = collectExpectedQuestions(spec);
   if (!Array.isArray(obj.questions)) {
@@ -1084,11 +1560,17 @@ export function validateFeedbackSubmission(
     }
   }
 
+  let decisionTree: DecisionTreeFeedback | undefined;
+  if (obj.decisionTree !== undefined) {
+    decisionTree = validateDecisionTreeFeedback(obj.decisionTree, "submission.decisionTree");
+  }
+
   return {
     questions,
     annotations,
     notes,
     ...(visualMarkups ? { visualMarkups } : {}),
+    ...(decisionTree ? { decisionTree } : {}),
   };
 }
 
@@ -1111,6 +1593,10 @@ export function summarizeFeedback(feedback: BriefingFeedback): string {
   const answered = feedback.questions.filter((q) => q.status === "answered").length;
   const unresolved = feedback.questions.length - answered;
   const markupCount = feedback.visualMarkups?.length ?? 0;
+  const treeSteps =
+    feedback.decisionTree?.activePath.filter(
+      (s) => s.selected.length > 0 || s.answer.trim().length > 0,
+    ).length ?? 0;
   const parts = [
     `${answered} answered`,
     `${unresolved} unresolved`,
@@ -1118,6 +1604,9 @@ export function summarizeFeedback(feedback: BriefingFeedback): string {
   ];
   if (markupCount > 0) {
     parts.push(`${markupCount} visual ${markupCount === 1 ? "markup" : "markups"}`);
+  }
+  if (treeSteps > 0) {
+    parts.push(`${treeSteps} tree ${treeSteps === 1 ? "decision" : "decisions"}`);
   }
   parts.push(`${feedback.notes.length} notes`);
   return parts.join(", ");

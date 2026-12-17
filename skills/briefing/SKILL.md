@@ -26,6 +26,7 @@ Use `brief_user` to present complex, multi-part explanations or contextual decis
 3. Put stable background in `tray` (`runningSummary`, `keyContext`, `openQuestions`) instead of repeating it on every chunk.
 4. For choice questions, give 2–4 distinct options with the recommended option first (`recommended: true`) and concrete neutral `tradeoffs`. Omit `options` for open questions.
 5. Link earlier chunks via `[text](#section-N)` (1-based).
+6. For interactive brainstorming of dependent decisions, include an optional `decisionTree` (`rootId`, `nodes`, `mode: "dynamic" | "static" | "hybrid"`, `maxDepth: 1..8`). In Pi, answering a node runs a fast direct `modelRegistry` pass (blocking modal busy dialog, cancellable) to generate the next level of questions while updating the live SVG graph and running synthesis; users can click any earlier node to backtrack or fork new branches. Static `nextNodeId` links also work offline and on MCP harnesses.
 
 ## Harness behavior
 
@@ -42,4 +43,5 @@ When completed feedback arrives, respond **only** to that feedback:
 - Treat every `unresolved` question as still open — never as approval.
 - Address every context-rooted inline or element comment using its `location`, `context` (`targetMode`, `elementKind`, `headingPath`, `surroundingText`), and `quote`.
 - Act on any `visualMarkups` on images or Mermaid diagrams — inspect the numbered markup items (`#1`, `#2`, …, including snapped Mermaid `nodeId`/`nodeLabel` or edge targets) and the attached annotated PNG snapshots (`annotatedImagePath` / inline image blocks).
+- Act on `decisionTree` feedback — follow the user's chosen `activePath` and `synthesis`, and respect any alternate `exploredNodes` they compared.
 - Treat free-standing `notes` as first-class feedback.

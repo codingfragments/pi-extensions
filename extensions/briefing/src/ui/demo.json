@@ -156,6 +156,69 @@
       ]
     }
   ],
+  "decisionTree": {
+    "title": "Interactive Rollout Brainstorm",
+    "goal": "Explore dependent deployment & rollback decisions interactively. Picking a preset option follows a fast curated branch (works offline/MCP too); typing your own rationale or clicking Fork on any earlier node triggers a live Pi LLM pass to expand the next level dynamically!",
+    "mode": "hybrid",
+    "maxDepth": 4,
+    "rootId": "root",
+    "nodes": [
+      {
+        "id": "root",
+        "title": "Rollout Goal",
+        "question": "What matters most for this release's rollout strategy?",
+        "context": "Choose a preset branch OR type custom constraints below to let Pi dynamically brainstorm the next question node.",
+        "options": [
+          {
+            "label": "Fastest safe canary",
+            "description": "Promote automatically once p99 latency and error-rate gates stay green.",
+            "recommended": true,
+            "tradeoffs": ["Needs automated rollback thresholds", "Minimal operator toil"],
+            "nextNodeId": "canary-gate"
+          },
+          {
+            "label": "Human-gated regional bake",
+            "description": "Hold in EU-West for 24h with explicit engineer sign-off before US-East.",
+            "tradeoffs": ["Slower time to 100%", "Higher confidence on edge cases"],
+            "nextNodeId": "regional-bake"
+          }
+        ]
+      },
+      {
+        "id": "canary-gate",
+        "title": "Canary Guardrail",
+        "question": "Which metric should auto-abort the canary immediately?",
+        "context": "Now try adding custom rationale below — or click 'Rollout Goal' in the graph above to backtrack and fork an alternate branch!",
+        "options": [
+          {
+            "label": "p99 latency +40ms",
+            "description": "Catch tail-latency regressions like search-idx before users notice.",
+            "recommended": true
+          },
+          {
+            "label": "Error rate > 0.25%",
+            "description": "Allow mild latency variance during cache warmup, abort only on 5xx spikes."
+          }
+        ]
+      },
+      {
+        "id": "regional-bake",
+        "title": "Regional Sign-Off",
+        "question": "Who owns the go/no-go check after the 24h regional bake?",
+        "options": [
+          {
+            "label": "On-call SRE + feature owner",
+            "description": "Shared sign-off across reliability and product owners.",
+            "recommended": true
+          },
+          {
+            "label": "Automated scorecard summary",
+            "description": "Generate a briefing scorecard and promote unless flagged."
+          }
+        ]
+      }
+    ]
+  },
   "questions": [
     {
       "question": "Any overall impressions, rough edges, or ideas from walking through this full showcase?",

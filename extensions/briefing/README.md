@@ -39,6 +39,13 @@ In Pi, `brief_user` returns **immediately** with the briefing URL:
   - Hover or focus any block element (heading, paragraph, bullet, table row, code block, callout, remember box, or Context panel block) to reveal a subtle gutter `+` comment button (multiple comments per block supported via a per-block Edit/Delete/+Add thread popover), or select any passage to comment inline.
   - Every comment captures structured `context` (`targetMode`, `elementKind`, `headingPath`, `surroundingText`) alongside `location` and `quote`.
 
+## Interactive Dynamic Question Trees
+
+- **Live branching brainstorms (`decisionTree`):** Add an optional `decisionTree` (`rootId`, `nodes`, `mode: "dynamic" | "static" | "hybrid"`, `maxDepth`) to any briefing for dependent, non-static decisions.
+- **Interactive SVG decision graph:** Displays the evolving tree in real time with answered summaries, branch labels, and a branch-specific running synthesis banner. Click any earlier node (in the graph or breadcrumbs) to backtrack or fork an alternate branch — previous branches stay preserved with immutable decision snapshots.
+- **Fast Pi-native LLM expansion:** Answering a node opens a blocking modal busy dialog (with Escape/Cancel aborting the underlying model call) and relays `tree_expand_request` over SSE to the owning Pi session, which runs a fast direct `ctx.modelRegistry.streamSimple(..., { reasoning: "low" })` pass with zero chat-transcript clutter.
+- **MCP & offline compatibility:** Static `nextNodeId` branches work everywhere with zero LLM dependency; dynamic nodes gracefully fall back to saving answers locally when no live Pi session is connected.
+
 ### Testing in isolation (fish)
 
 If you previously installed `git:github.com/JacobHayes/briefing`, test this extension cleanly in isolation before removing the external git package from `~/.pi/agent/settings.json`:

@@ -28,6 +28,9 @@ import {
   type BriefingSpec,
   type BriefingStatus,
   type BriefingSummary,
+  type DecisionTreeEdge,
+  type DecisionTreeNodeState,
+  type DecisionTreeState,
   ValidationError,
   type VisualMarkupItem,
   collectExpectedQuestions,
@@ -35,6 +38,7 @@ import {
   validateBriefingSpec,
   validateFeedbackSubmission,
 } from "./schema.ts";
+import { initDecisionTreeState } from "./tree-expander.ts";
 
 export type DraftAnnotation = {
   id: string;
@@ -89,6 +93,7 @@ export type BriefingDraft = {
   annotations: DraftAnnotation[];
   notes: DraftNote[];
   markups?: Record<string, DraftVisualMarkup>;
+  decisionTree?: DecisionTreeState;
   composerDraft?: string;
 };
 
@@ -142,6 +147,44 @@ function atomicWriteJson(filePath: string, data: unknown): void {
 
 function emptyDraft(): BriefingDraft {
   return { revision: 0, step: 0, answers: {}, annotations: [], notes: [], markups: {} };
+}
+
+function mergeDecisionTrees(
+  current: DecisionTreeState | undefined,
+  incoming: DecisionTreeState | undefined,
+): DecisionTreeState | undefined {
+  if (!current && !incoming) return undefined;
+  if (!current) return incoming;
+  if (!incoming) return current;
+
+  const nodes: Record<string, DecisionTreeNodeState> = { ...current.nodes };
+  for (const [id, node] of Object.entries(incoming.nodes || {})) {
+    if (!node || typeof node !== "object") continue;
+    const prev = nodes[id];
+    if (!prev || (node.updatedAt || 0) >= (prev.updatedAt || 0)) {
+      nodes[id] = { ...node };
+    }
+  }
+
+  const edgeKey = (e: DecisionTreeEdge) => `${e.from}->${e.to}`;
+  const edgeMap = new Map<string, DecisionTreeEdge>();
+  for (const e of current.edges || []) edgeMap.set(edgeKey(e), e);
+  for (const e of incoming.edges || []) edgeMap.set(edgeKey(e), e);
+
+  const incomingNewer = (incoming.updatedAt || 0) >= (current.updatedAt || 0);
+  const activeCandidate = incomingNewer ? incoming.activeNodeId : current.activeNodeId;
+  const activeNodeId = nodes[activeCandidate] ? activeCandidate : current.activeNodeId;
+  const synthesis = incomingNewer
+    ? (incoming.synthesis ?? current.synthesis)
+    : (current.synthesis ?? incoming.synthesis);
+
+  return {
+    activeNodeId,
+    nodes,
+    edges: Array.from(edgeMap.values()),
+    ...(synthesis ? { synthesis } : {}),
+    updatedAt: Math.max(current.updatedAt || 0, incoming.updatedAt || 0),
+  };
 }
 
 export function mergeDrafts(
@@ -209,6 +252,8 @@ export function mergeDrafts(
     }
   }
 
+  const decisionTree = mergeDecisionTrees(current.decisionTree, incoming.decisionTree);
+
   return {
     revision: current.revision + 1,
     step: typeof incoming.step === "number" && incoming.step >= 0 ? incoming.step : current.step,
@@ -216,6 +261,7 @@ export function mergeDrafts(
     annotations: Array.from(annMap.values()),
     notes: Array.from(noteMap.values()),
     markups,
+    ...(decisionTree ? { decisionTree } : {}),
     ...(typeof incoming.composerDraft === "string"
       ? { composerDraft: incoming.composerDraft }
       : {}),
@@ -326,6 +372,10 @@ export class BriefingStore {
     }
 
     const now = Date.now();
+    const initialDraft = emptyDraft();
+    if (spec.decisionTree) {
+      initialDraft.decisionTree = initDecisionTreeState(spec.decisionTree);
+    }
     const record: StoredBriefing = {
       version: 1,
       id,
@@ -335,7 +385,7 @@ export class BriefingStore {
       ...(meta.harness ? { harness: meta.harness } : {}),
       createdAt: now,
       updatedAt: now,
-      draft: emptyDraft(),
+      draft: initialDraft,
     };
 
     // Persist before updating memory and waking listeners.
@@ -425,6 +475,30 @@ export class BriefingStore {
     atomicWriteJson(this.recordPath(id), updated);
     this.records.set(id, updated);
     return merged;
+  }
+
+  updateDecisionTree(
+    id: string,
+    tree: DecisionTreeState,
+  ): { draft: BriefingDraft; tree: DecisionTreeState } {
+    const rec = this.get(id);
+    if (!rec) throw new Error(`Briefing not found: ${id}`);
+    if (rec.status !== "active") {
+      throw new Error(`Briefing ${id} is already ${rec.status}`);
+    }
+    const nextDraft: BriefingDraft = {
+      ...rec.draft,
+      revision: rec.draft.revision + 1,
+      decisionTree: tree,
+    };
+    const updated: StoredBriefing = {
+      ...rec,
+      draft: nextDraft,
+      updatedAt: Date.now(),
+    };
+    atomicWriteJson(this.recordPath(id), updated);
+    this.records.set(id, updated);
+    return { draft: nextDraft, tree };
   }
 
   saveSnapshot(id: string, pngBuffer: Buffer): { name: string; diskPath: string } {

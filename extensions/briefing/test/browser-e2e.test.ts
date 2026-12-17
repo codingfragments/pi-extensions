@@ -32,6 +32,14 @@ type PlaywrightPage = {
   textContent(selector: string): Promise<string | null>;
   evaluate<T = unknown>(fn: () => T): Promise<T>;
   locator(selector: string): PlaywrightLocator;
+  route(
+    url: string | RegExp,
+    handler: (route: {
+      fulfill(opts: { status: number; contentType?: string; body?: string }): Promise<void>;
+      continue(): Promise<void>;
+    }) => Promise<void> | void,
+  ): Promise<void>;
+  unroute(url: string | RegExp): Promise<void>;
   keyboard: {
     press(key: string): Promise<void>;
   };
@@ -516,6 +524,213 @@ describe("Browser SPA end-to-end (Playwright)", () => {
         "Submitting from stale Review tab must reconcile latest server draft",
       );
       assert.deepEqual(vErrors, [], `Unexpected visual page errors: ${vErrors.join("; ")}`);
+
+      // 13. Interactive Decision Tree E2E: live SVG graph, static branch, busy modal + LLM expansion, backtrack & fork, reload, and submit!
+      const treePage = await context.newPage();
+      const treeErrors: string[] = [];
+      treePage.on("pageerror", (err: Error) => treeErrors.push(err.message));
+
+      // Connect a mock SSE responder for session "e2e-tree" so dynamic expansion exercises the real modal busy dialog!
+      const { HubClient } = await import("../src/hub-client.ts");
+      const { loadConfig } = await import("../src/config.ts");
+      const treeCfg = loadConfig({
+        stateDir,
+        hubUrl: hub.meta.origin,
+        openBrowser: false,
+        env: {},
+      });
+      const treeClient = new HubClient(treeCfg);
+      let llmRound = 0;
+      let sseReady = false;
+      let cancelledByBrowser = false;
+      const stopTreeSse = treeClient.subscribeEvents("e2e-tree", () => {}, {
+        onReady: () => {
+          sseReady = true;
+        },
+        onTreeExpandCancel: () => {
+          cancelledByBrowser = true;
+        },
+        onTreeExpandRequest: (req) => {
+          llmRound += 1;
+          const round = llmRound;
+          // Round 2 deliberately exceeds the 450ms autosave debounce (650ms) to prove autosave never collides!
+          const delayMs = round === 1 ? 350 : round === 2 ? 650 : 120;
+          setTimeout(() => {
+            void treeClient
+              .replyTreeExpand(req.briefingId, req.requestId, {
+                ok: true,
+                decisionSummary: `LLM summary #${round}`,
+                synthesis: `Live synthesis after round ${round}`,
+                done: false,
+                nextNode: {
+                  title: `Dynamic Level ${round}`,
+                  question: `Dynamic follow-up #${round} based on ${req.answer || req.selected.join(", ")}?`,
+                  options: [
+                    { label: `Dynamic A${round}`, recommended: true },
+                    { label: `Dynamic B${round}` },
+                  ],
+                },
+              })
+              .catch(() => {});
+          }, delayMs);
+        },
+      });
+
+      try {
+        const sseDeadline = Date.now() + 2_000;
+        while (!sseReady && Date.now() < sseDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(sseReady, true, "Tree SSE client should connect");
+
+        const treeRec = hub.store.create(extractedDemo.spec, {
+          sessionId: "e2e-tree",
+          harness: "pi",
+          attachments: extractedDemo.attachments,
+        });
+        await treePage.goto(`${hub.meta.origin}/briefing/${treeRec.id}`, {
+          waitUntil: "networkidle",
+        });
+
+        // Jump directly to Decision Tree step from Outline
+        await treePage.click(".outline-item:has-text('Interactive Rollout Brainstorm')");
+        await treePage.waitForSelector(".tree-graph-svg g.tree-node");
+        assert.equal(await treePage.locator(".tree-graph-svg g.tree-node").count(), 1);
+
+        // 13a. Failed preparatory PUT (HTTP 500) must block expansion and preserve dirty cache across reload!
+        await treePage.route(/\/draft$/, async (route) => {
+          await route.fulfill({
+            status: 500,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "injected failure" }),
+          });
+        });
+        await treePage.click(".tree-active-card .option-card >> nth=0");
+        await treePage.click(".tree-expand-btn");
+        await treePage.waitForSelector(".tree-notice");
+        // Must NOT have expanded past 1 node while draft sync failed
+        assert.equal(await treePage.locator(".tree-graph-svg g.tree-node").count(), 1);
+        await treePage.unroute(/\/draft$/);
+        // Reload restores dirty localStorage cache so the selected option survived!
+        await treePage.reload({ waitUntil: "networkidle" });
+        await treePage.waitForSelector(".tree-active-card .option-card.selected");
+
+        // 13b. Static hybrid option on root -> expands canary-gate immediately (2 nodes)
+        await treePage.click(".tree-expand-btn");
+        await treePage.waitForFunction(
+          () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 2,
+        );
+
+        // 13b. Dynamic LLM pass -> assert blocking modal (#tree-busy-modal) IS visible, background is inert,
+        // and Cancel aborts the request while preserving the user's typed answer!
+        await treePage.click(".tree-active-card .option-card >> nth=0");
+        await treePage.fill(".tree-answer-textarea", "Strict p99 budget for search-idx");
+        await treePage.click(".tree-expand-btn");
+        await treePage.waitForSelector("#tree-busy-modal:not(.hidden)");
+        const workspaceInert = await treePage.evaluate(() =>
+          Boolean(
+            (document.querySelector(".workspace") as HTMLElement & { inert?: boolean })?.inert,
+          ),
+        );
+        assert.equal(
+          workspaceInert,
+          true,
+          "Background workspace must be inert while busy modal is open",
+        );
+        await treePage.click("#btn-tree-busy-cancel");
+        await treePage.waitForSelector("#tree-busy-modal", { state: "hidden" });
+        const cancelDeadline = Date.now() + 2_000;
+        while (!cancelledByBrowser && Date.now() < cancelDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(
+          cancelledByBrowser,
+          true,
+          "Cancel button must notify Pi via tree_expand_cancel",
+        );
+        // Focus must be cleanly restored to the active decision card control after modal cancel + rerender
+        const focusedClass = await treePage.evaluate(() => document.activeElement?.className ?? "");
+        assert.match(focusedClass, /tree-expand-btn|tree-answer-textarea/);
+        // User's typed answer must STILL be preserved in the textarea after cancelling!
+        const preservedText = await treePage.evaluate(
+          () =>
+            (document.querySelector(".tree-answer-textarea") as HTMLTextAreaElement | null)
+              ?.value ?? "",
+        );
+        assert.equal(preservedText, "Strict p99 budget for search-idx");
+
+        // Now expand cleanly (round 2) -> adds 3rd node + synthesis banner!
+        await treePage.click(".tree-expand-btn");
+        await treePage.waitForFunction(
+          () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 3,
+        );
+        await treePage.waitForSelector(".tree-synthesis-banner");
+
+        // 13c. Backtrack to root in SVG graph, FORK a second branch -> 4 nodes total!
+        await treePage.click(".tree-graph-svg g.tree-node[data-tree-node-id='root']");
+        await treePage.waitForSelector(".tree-expand-btn:has-text('Fork new branch')");
+        await treePage.click(".tree-active-card .option-card >> nth=1");
+        await treePage.fill(".tree-answer-textarea", "Explore EU-West 24h bake fork");
+        await treePage.click(".tree-expand-btn");
+        await treePage.waitForFunction(
+          () => document.querySelectorAll(".tree-graph-svg g.tree-node").length === 4,
+        );
+
+        // 13d. Revisit branch 1 (canary-gate), test save-only with delayed POST + newer typing surviving autosave & reload!
+        await treePage.click(".tree-graph-svg g.tree-node[data-tree-node-id='canary-gate']");
+        await treePage.waitForFunction(
+          () => document.getElementById("sync-status")?.textContent === "Saved",
+        );
+        await treePage.route(/\/tree\/expand$/, async (route) => {
+          await new Promise((r) => setTimeout(r, 200));
+          await route.continue();
+        });
+        await treePage.click(".tree-active-card button:has-text('Save answer only')");
+        await treePage.fill(".tree-answer-textarea", "Typed while save-only POST was in flight");
+        await treePage.waitForFunction(
+          () => document.getElementById("sync-status")?.textContent === "Saved",
+        );
+        await treePage.unroute(/\/tree\/expand$/);
+        await treePage.reload({ waitUntil: "networkidle" });
+        await treePage.waitForSelector(".tree-graph-svg g.tree-node");
+        assert.equal(await treePage.locator(".tree-graph-svg g.tree-node").count(), 4);
+        const survivedSaveOnly = await treePage.evaluate(
+          () =>
+            (document.querySelector(".tree-answer-textarea") as HTMLTextAreaElement | null)
+              ?.value ?? "",
+        );
+        assert.equal(
+          survivedSaveOnly,
+          "Typed while save-only POST was in flight",
+          "Newer text typed during delayed save-only POST must survive autosave and reload",
+        );
+
+        // 13e. Advance to Review & Submit -> Decision Tree summary renders and submits cleanly!
+        await treePage.click("#btn-next");
+        await treePage.waitForSelector(".review-actions .primary-btn");
+        await treePage.click(".review-actions .primary-btn");
+        const treeDone = await treePage.locator("#status-banner:not(.hidden)").count();
+        if (treeDone === 0) {
+          const enabledSub = await treePage
+            .locator(".review-actions .primary-btn:not([disabled])")
+            .count();
+          if (enabledSub > 0) await treePage.click(".review-actions .primary-btn");
+        }
+        await treePage.waitForSelector("#status-banner:not(.hidden)");
+
+        const savedTreeRec = hub.store.get(treeRec.id);
+        assert.equal(savedTreeRec?.status, "completed");
+        assert.ok(savedTreeRec?.feedback?.decisionTree, "DecisionTree feedback must be stored");
+        assert.equal(savedTreeRec.feedback.decisionTree.exploredNodes.length, 4);
+        assert.deepEqual(
+          savedTreeRec.feedback.decisionTree.activePath[0].selected,
+          ["Fastest safe canary"],
+          "Revisiting branch 1 must preserve branch 1's original root decision!",
+        );
+        assert.deepEqual(treeErrors, [], `Unexpected tree page errors: ${treeErrors.join("; ")}`);
+      } finally {
+        stopTreeSse();
+      }
 
       await context.close();
     } finally {

@@ -122,7 +122,7 @@ Rule of thumb:
 
 | Extension | Description |
 |---|---|
-| [briefing](extensions/briefing/README.md) | Pi-native non-blocking paced browser briefings with on-demand local hub daemon, SSE push-wakeup, rich offline SPA (Markdown, Mermaid, Vega-Lite, inline comments, drafts), CLI, and stdio/Streamable HTTP MCP server. |
+| [briefing](extensions/briefing/README.md) | Pi-native non-blocking paced browser briefings with on-demand local hub daemon, SSE push-wakeup, rich offline SPA (Markdown, Mermaid, Vega-Lite, popup image/Mermaid visual markup editor with baked PNGs, context-rooted element/selection comments, interactive dynamic question trees, drafts), CLI, and stdio/Streamable HTTP MCP server. |
 | [herdr-display-agent-sync](extensions/herdr-display-agent-sync/index.ts) | Syncs the pi session name (or cwd fallback) into herdr's sidebar `display_agent` label, refreshing on every agent event. |
 | [demo-recording](extensions/demo-recording/README.md) | *(in development, S4 done, S5 in progress)* Automated PoC/demo video recorder for web apps: discovery → approved storyboard → human-like recording → anchored voice-over → ElevenLabs TTS → audio-led edit → branded render, with a local review panel. Plan: [IMPLEMENTATION_PLAN.md](extensions/demo-recording/docs/IMPLEMENTATION_PLAN.md). |
 | [socratic-tutor](extensions/socratic-tutor/README.md) | Standalone web UI sidecar for Socratic tutoring: live Q&A dialog, SVG diagrams & sandboxed interactive examples, dynamic concept dependency mindmap (0–5 mastery rings), and branching train-of-thought tree with time-travel pivots. |

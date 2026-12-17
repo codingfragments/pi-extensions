@@ -7,6 +7,7 @@ import type { BriefingConfig } from "./config.ts";
 import { HUB_PROTOCOL_VERSION, type HubMetadata } from "./hub.ts";
 import type { BriefingOutcome, BriefingStatus, BriefingSummary } from "./schema.ts";
 import type { BriefingEvent } from "./store.ts";
+import type { TreeExpandRequestPayload, TreeExpandResponsePayload } from "./tree-expander.ts";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = join(SRC_DIR, "cli.ts");
@@ -457,6 +458,26 @@ export class HubClient {
     }
   }
 
+  async replyTreeExpand(
+    briefingId: string,
+    requestId: string,
+    payload: TreeExpandResponsePayload,
+  ): Promise<void> {
+    const origin = await this.ensureHub();
+    const res = await fetch(
+      `${origin}/agent/briefings/${encodeURIComponent(briefingId)}/tree/expand/${encodeURIComponent(requestId)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok && res.status !== 404) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error ?? `Hub replyTreeExpand failed (${res.status})`);
+    }
+  }
+
   /**
    * Opens a resilient SSE subscription to `/agent/events` filtered by `sessionId`.
    * Automatically reconnects on transient drops until the returned disposer is called.
@@ -464,7 +485,12 @@ export class HubClient {
   subscribeEvents(
     sessionId: string | undefined,
     onEvent: (event: BriefingEvent & { url?: string }) => void,
-    options: { onReady?: () => void; onError?: (err: unknown) => void } = {},
+    options: {
+      onReady?: () => void;
+      onTreeExpandRequest?: (req: TreeExpandRequestPayload) => void;
+      onTreeExpandCancel?: (cancel: { briefingId: string; requestId: string }) => void;
+      onError?: (err: unknown) => void;
+    } = {},
   ): () => void {
     let stopped = false;
     let activeAbort: AbortController | undefined;
@@ -475,7 +501,10 @@ export class HubClient {
         activeAbort = new AbortController();
         try {
           const origin = await this.ensureHub();
-          const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
+          const params = new URLSearchParams();
+          if (sessionId) params.set("sessionId", sessionId);
+          if (options.onTreeExpandRequest) params.set("expand", "1");
+          const qs = params.toString() ? `?${params.toString()}` : "";
           const res = await fetch(`${origin}/agent/events${qs}`, {
             headers: { Accept: "text/event-stream" },
             signal: activeAbort.signal,
@@ -501,6 +530,23 @@ export class HubClient {
                 if (dataLines.length > 0) {
                   if (currentEvent === "ready") {
                     options.onReady?.();
+                  } else if (currentEvent === "tree_expand_request") {
+                    try {
+                      const parsed = JSON.parse(dataLines.join("\n")) as TreeExpandRequestPayload;
+                      options.onTreeExpandRequest?.(parsed);
+                    } catch {
+                      // Ignore malformed tree expand request.
+                    }
+                  } else if (currentEvent === "tree_expand_cancel") {
+                    try {
+                      const parsed = JSON.parse(dataLines.join("\n")) as {
+                        briefingId: string;
+                        requestId: string;
+                      };
+                      options.onTreeExpandCancel?.(parsed);
+                    } catch {
+                      // Ignore malformed cancel event.
+                    }
                   } else {
                     try {
                       const parsed = JSON.parse(dataLines.join("\n")) as BriefingEvent & {

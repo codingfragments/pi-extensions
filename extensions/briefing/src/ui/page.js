@@ -6,6 +6,8 @@
     feedback: null,
     step: 0, // 0..chunks.length-1 are chunks, chunks.length is review
     draft: { revision: 0, step: 0, answers: {}, annotations: [], notes: [], markups: {} },
+    serverTreeUpdatedAt: null,
+    nodeEditVersions: new Map(),
     localVersion: 0,
     syncedVersion: 0,
     renderGen: 0,
@@ -60,6 +62,117 @@
   const markupEditor = window.BriefingMarkupEditor
     ? window.BriefingMarkupEditor.create({ briefingId })
     : null;
+  const questionTree = window.BriefingQuestionTree
+    ? window.BriefingQuestionTree.create({
+        briefingId,
+        renderMarkdownHtml: (md) => renderMarkdownHtml(md),
+        getLiveNode: (nodeId) => state.draft.decisionTree?.nodes?.[nodeId] || null,
+        getLocalVersion: () => state.localVersion,
+        getNodeEditVersion: (nodeId) => state.nodeEditVersions.get(nodeId) || 0,
+        prepareForTreeExpand: async () => {
+          if (state.saveTimer) {
+            clearTimeout(state.saveTimer);
+            state.saveTimer = null;
+          }
+          if (state.savingPromise) {
+            await state.savingPromise;
+          }
+          if (state.localVersion > state.syncedVersion) {
+            await flushDraftSave();
+          }
+          if (state.status !== "active") {
+            throw new Error(`Briefing is already ${state.status}`);
+          }
+          if (state.localVersion > state.syncedVersion) {
+            throw new Error("Could not sync pending draft edits before expanding — please retry.");
+          }
+          return state.serverTreeUpdatedAt ?? undefined;
+        },
+        onNodeDraftChange: (nodeId, patch) => {
+          const node = state.draft.decisionTree?.nodes?.[nodeId];
+          if (!node) return;
+          const nextSelected = Array.isArray(patch.selected) ? [...patch.selected] : [];
+          const nextAnswer = typeof patch.answer === "string" ? patch.answer : "";
+          node.selected = nextSelected;
+          node.answer = nextAnswer;
+          const hasContent = nextSelected.length > 0 || nextAnswer.trim().length > 0;
+          node.status = hasContent ? "answered" : "unanswered";
+          // Invalidate previous decisionSummary so edited nodes never submit stale summaries
+          // (historical outgoing edge snapshots remain immutable).
+          node.decisionSummary = undefined;
+          node.updatedAt = Date.now();
+          state.draft.decisionTree.updatedAt = node.updatedAt;
+          state.nodeEditVersions.set(nodeId, (state.nodeEditVersions.get(nodeId) || 0) + 1);
+          scheduleDraftSave();
+        },
+        onTreeUpdated: (tree, updatedDraft, meta) => {
+          if (typeof tree?.updatedAt === "number") {
+            state.serverTreeUpdatedAt = tree.updatedAt;
+          }
+          if (updatedDraft && typeof updatedDraft.revision === "number") {
+            state.draft.revision = Math.max(state.draft.revision || 0, updatedDraft.revision);
+          }
+          const editedNodeId = meta?.editedNodeId;
+          const isConflict = Boolean(meta?.isConflict);
+          const isSaveOnly = meta?.mode === "save";
+          const currentNodeVer = editedNodeId ? state.nodeEditVersions.get(editedNodeId) || 0 : 0;
+          const nodeEditedDuringSave =
+            !isConflict &&
+            isSaveOnly &&
+            Boolean(editedNodeId) &&
+            typeof meta?.dispatchedNodeVersion === "number" &&
+            currentNodeVer > meta.dispatchedNodeVersion;
+
+          if (!isConflict && isSaveOnly) {
+            // Merge server response with local tree so edits made to OTHER nodes while a
+            // non-blocking save-only POST was in flight are preserved by ordinary timestamps;
+            // only bump updatedAt for the dispatched node itself if it was directly edited.
+            const merged = mergeDecisionTreesClient(tree, state.draft.decisionTree);
+            if (nodeEditedDuringSave) {
+              const liveEdited = state.draft.decisionTree?.nodes?.[editedNodeId]
+                ? { ...state.draft.decisionTree.nodes[editedNodeId] }
+                : null;
+              if (liveEdited && merged?.nodes?.[editedNodeId]) {
+                const serverNodeTs = tree.nodes?.[editedNodeId]?.updatedAt || 0;
+                const bumpedTs = Math.max(Date.now(), liveEdited.updatedAt || 0, serverNodeTs + 1);
+                liveEdited.updatedAt = bumpedTs;
+                merged.nodes[editedNodeId] = liveEdited;
+                merged.updatedAt = Math.max(merged.updatedAt || 0, bumpedTs);
+              }
+            }
+            state.draft.decisionTree = merged;
+            persistLocalCache();
+            setSyncText(state.localVersion > state.syncedVersion ? "Saving..." : "Saved");
+          } else {
+            state.draft.decisionTree = tree;
+            persistLocalCache();
+            setSyncText(state.localVersion > state.syncedVersion ? "Saving..." : "Saved");
+          }
+          renderSidebar();
+          renderCurrentScreen();
+        },
+        onTreeNodeSelected: (nodeId) => {
+          if (!state.draft.decisionTree?.nodes?.[nodeId]) return;
+          state.draft.decisionTree.activeNodeId = nodeId;
+          state.draft.decisionTree.updatedAt = Date.now();
+          scheduleDraftSave();
+          renderSidebar();
+          renderCurrentScreen();
+        },
+        rerender: () => {
+          renderSidebar();
+          renderCurrentScreen();
+        },
+      })
+    : null;
+
+  function treeStepIndex() {
+    return state.spec?.decisionTree ? state.spec.chunks.length : -1;
+  }
+
+  function reviewStepIndex() {
+    return (state.spec?.chunks.length || 0) + (state.spec?.decisionTree ? 1 : 0);
+  }
 
   // Theme
   const savedTheme =
@@ -123,7 +236,7 @@
     state.draft.markups[result.mediaKey] = result;
     scheduleDraftSave();
     renderSidebar();
-    if (state.step === state.spec.chunks.length) {
+    if (state.step === reviewStepIndex()) {
       renderCurrentScreen();
     } else {
       updateMediaMarkupBadges();
@@ -438,6 +551,8 @@
       }
     }
 
+    const decisionTree = mergeDecisionTreesClient(base.decisionTree, incoming?.decisionTree);
+
     return {
       revision: Math.max(base.revision || 0, incoming?.revision || 0),
       step:
@@ -450,6 +565,39 @@
       annotations: Array.from(annMap.values()),
       notes: Array.from(noteMap.values()),
       markups,
+      ...(decisionTree ? { decisionTree } : {}),
+    };
+  }
+
+  function mergeDecisionTreesClient(baseTree, incomingTree) {
+    if (!baseTree && !incomingTree) return undefined;
+    if (!baseTree) return incomingTree;
+    if (!incomingTree) return baseTree;
+    const nodes = { ...(baseTree.nodes || {}) };
+    for (const [id, n] of Object.entries(incomingTree.nodes || {})) {
+      if (!n || typeof n !== "object") continue;
+      const prev = nodes[id];
+      if (!prev || (n.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        nodes[id] = { ...n };
+      }
+    }
+    const edgeMap = new Map();
+    for (const e of baseTree.edges || []) edgeMap.set(`${e.from}->${e.to}`, e);
+    for (const e of incomingTree.edges || []) edgeMap.set(`${e.from}->${e.to}`, e);
+    const incomingNewer = (incomingTree.updatedAt || 0) >= (baseTree.updatedAt || 0);
+    const activeCandidate = incomingNewer ? incomingTree.activeNodeId : baseTree.activeNodeId;
+    return {
+      activeNodeId: nodes[activeCandidate] ? activeCandidate : baseTree.activeNodeId,
+      nodes,
+      edges: Array.from(edgeMap.values()),
+      ...(incomingNewer
+        ? incomingTree.synthesis || baseTree.synthesis
+          ? { synthesis: incomingTree.synthesis || baseTree.synthesis }
+          : {}
+        : baseTree.synthesis || incomingTree.synthesis
+          ? { synthesis: baseTree.synthesis || incomingTree.synthesis }
+          : {}),
+      updatedAt: Math.max(baseTree.updatedAt || 0, incomingTree.updatedAt || 0),
     };
   }
 
@@ -564,6 +712,35 @@
       host.appendChild(mBlock);
     }
 
+    // Decision tree summary
+    if (payload.decisionTree?.activePath?.length > 0) {
+      const tBlock = el("div", "review-block");
+      tBlock.appendChild(
+        el("h3", "", `Interactive Decision Tree (${payload.decisionTree.activePath.length} steps)`),
+      );
+      if (payload.decisionTree.synthesis) {
+        const synth = el("div", "tree-synthesis-banner");
+        synth.appendChild(el("strong", "", "Synthesis: "));
+        synth.appendChild(document.createTextNode(payload.decisionTree.synthesis));
+        tBlock.appendChild(synth);
+      }
+      payload.decisionTree.activePath.forEach((step, idx) => {
+        const item = el("div", "review-item");
+        item.appendChild(el("strong", "", `${idx + 1}. ${step.title} — ${step.question}`));
+        if (step.selected.length > 0) {
+          item.appendChild(el("div", "", `Selected: ${step.selected.join(", ")}`));
+        }
+        if (step.answer) {
+          item.appendChild(el("div", "muted", `Answer: ${step.answer}`));
+        }
+        if (step.decisionSummary) {
+          item.appendChild(el("div", "muted", `Summary: ${step.decisionSummary}`));
+        }
+        tBlock.appendChild(item);
+      });
+      host.appendChild(tBlock);
+    }
+
     // Free-standing notes summary + quick add
     const nBlock = el("div", "review-block");
     nBlock.appendChild(el("h3", "", `Notes (${payload.notes.length})`));
@@ -642,15 +819,20 @@
             annotations: state.draft.annotations,
             notes: state.draft.notes,
             markups: state.draft.markups || {},
+            decisionTree: state.draft.decisionTree || null,
           });
           // Merge server response with any newer local edits made while PUT was in flight
           state.draft = mergeDraftSnapshots(data.draft, state.draft);
           state.draft.revision = data.draft.revision;
+          if (typeof data.draft.decisionTree?.updatedAt === "number") {
+            state.serverTreeUpdatedAt = data.draft.decisionTree.updatedAt;
+          }
           const afterJson = JSON.stringify({
             answers: state.draft.answers,
             annotations: state.draft.annotations,
             notes: state.draft.notes,
             markups: state.draft.markups || {},
+            decisionTree: state.draft.decisionTree || null,
           });
           if (beforeJson !== afterJson) {
             syncVisibleControlsFromDraft();
@@ -1428,7 +1610,23 @@
       panelOutline.appendChild(item);
     });
 
-    const reviewIdx = state.spec.chunks.length;
+    if (state.spec.decisionTree) {
+      const tIdx = treeStepIndex();
+      const treeItem = el("button", `outline-item${state.step === tIdx ? " active" : ""}`);
+      treeItem.type = "button";
+      const left = el("span");
+      left.appendChild(el("span", "outline-num", "◈"));
+      left.appendChild(document.createTextNode(state.spec.decisionTree.title || "Decision Tree"));
+      treeItem.appendChild(left);
+      const nodeCount = state.draft.decisionTree?.nodes
+        ? Object.keys(state.draft.decisionTree.nodes).length
+        : 1;
+      treeItem.appendChild(el("span", "badge", `${nodeCount}`));
+      treeItem.addEventListener("click", () => goToStep(tIdx));
+      panelOutline.appendChild(treeItem);
+    }
+
+    const reviewIdx = reviewStepIndex();
     const reviewItem = el("button", `outline-item${state.step === reviewIdx ? " active" : ""}`);
     reviewItem.type = "button";
     reviewItem.appendChild(el("span", "", "Review & Submit"));
@@ -1470,7 +1668,7 @@
             }
             scheduleDraftSave();
             renderSidebar();
-            if (state.step === state.spec.chunks.length) renderCurrentScreen();
+            if (state.step === reviewStepIndex()) renderCurrentScreen();
           });
           acts.appendChild(del);
           box.appendChild(acts);
@@ -1507,7 +1705,7 @@
     noteInput.value = "";
     scheduleDraftSave();
     renderSidebar();
-    if (state.step === state.spec.chunks.length) renderCurrentScreen();
+    if (state.step === reviewStepIndex()) renderCurrentScreen();
   }
 
   btnAddNote.addEventListener("click", addNoteFromInput);
@@ -1646,11 +1844,17 @@
       items: m.items,
     }));
 
+    const decisionTree =
+      state.spec.decisionTree && state.draft.decisionTree && questionTree
+        ? questionTree.buildDecisionTreeFeedback(state.draft.decisionTree)
+        : undefined;
+
     return {
       questions,
       annotations,
       notes,
       ...(visualMarkups.length > 0 ? { visualMarkups } : {}),
+      ...(decisionTree ? { decisionTree } : {}),
     };
   }
 
@@ -1787,19 +1991,33 @@
     state.cancelArmed = false;
 
     const totalChunks = state.spec.chunks.length;
-    const isReview = step >= totalChunks;
+    const tIdx = treeStepIndex();
+    const rIdx = reviewStepIndex();
+    const isTreeStep = tIdx >= 0 && step === tIdx;
+    const isReview = step >= rIdx;
 
-    const pct = Math.round(((Math.min(step, totalChunks) + 1) / (totalChunks + 1)) * 100);
+    const pct = Math.round(((Math.min(step, rIdx) + 1) / (rIdx + 1)) * 100);
     progressFill.style.width = `${pct}%`;
-    progressLabel.textContent = isReview ? "Review & Submit" : `Step ${step + 1} of ${totalChunks}`;
+    progressLabel.textContent = isReview
+      ? "Review & Submit"
+      : isTreeStep
+        ? `Decision Tree (${step + 1} of ${rIdx})`
+        : `Step ${step + 1} of ${rIdx}`;
 
     card.replaceChildren();
     pager.classList.remove("hidden");
     btnPrev.disabled = step === 0;
     btnNext.classList.toggle("hidden", isReview);
-    pagerHint.textContent = isReview ? "" : "Select text to comment · ← / → to navigate";
+    pagerHint.textContent = isReview
+      ? ""
+      : isTreeStep
+        ? "Click any graph node to backtrack or fork a new branch"
+        : "Select text to comment · ← / → to navigate";
 
-    if (!isReview) {
+    if (isTreeStep && questionTree) {
+      questionTree.render(card, state.spec, state.draft, state.status);
+      btnNext.textContent = "Review & Submit →";
+    } else if (!isReview) {
       const chunk = state.spec.chunks[step];
       const annotatable = el("div", "annotatable");
       annotatable.dataset.region = "chunk";
@@ -1858,7 +2076,12 @@
         card.appendChild(qSection);
       }
 
-      btnNext.textContent = step === totalChunks - 1 ? "Review & Submit →" : "Next →";
+      btnNext.textContent =
+        step === totalChunks - 1
+          ? state.spec.decisionTree
+            ? "Decision Tree →"
+            : "Review & Submit →"
+          : "Next →";
     } else {
       // Review screen
       card.appendChild(el("p", "chunk-purpose", "Final review"));
@@ -1911,10 +2134,10 @@
   }
 
   function findUnseenUnansweredQuestion() {
-    const cards = Array.from(card.querySelectorAll(".question-card"));
+    const cards = Array.from(card.querySelectorAll(".question-card[data-question-key]"));
     for (const qCard of cards) {
       const key = qCard.dataset.questionKey;
-      if (!isAnswered(key) && !state.seenQuestionKeys.has(key)) {
+      if (key && !isAnswered(key) && !state.seenQuestionKeys.has(key)) {
         return qCard;
       }
     }
@@ -1931,7 +2154,7 @@
 
   function goToStep(nextStep) {
     if (!state.spec) return;
-    const clamped = Math.max(0, Math.min(state.spec.chunks.length, nextStep));
+    const clamped = Math.max(0, Math.min(reviewStepIndex(), nextStep));
     state.step = clamped;
     state.draft.step = clamped;
     scheduleDraftSave();
@@ -1955,6 +2178,10 @@
     const inField = tag === "INPUT" || tag === "TEXTAREA" || ev.target?.isContentEditable;
 
     if (ev.key === "Escape") {
+      if (questionTree?.isBusy()) {
+        questionTree.cancelBusy();
+        return;
+      }
       if (markupEditor?.isOpen()) {
         markupEditor.close();
         return;
@@ -1976,6 +2203,7 @@
 
     if (
       inField ||
+      questionTree?.isBusy() ||
       markupEditor?.isOpen() ||
       !contextModal.classList.contains("hidden") ||
       !diagramModal.classList.contains("hidden")
@@ -1986,7 +2214,7 @@
     if (ev.key === "ArrowLeft" && state.step > 0) {
       ev.preventDefault();
       goToStep(state.step - 1);
-    } else if (ev.key === "ArrowRight" && state.spec && state.step < state.spec.chunks.length) {
+    } else if (ev.key === "ArrowRight" && state.spec && state.step < reviewStepIndex()) {
       ev.preventDefault();
       btnNext.click();
     } else if (ev.key === "n" && !ev.metaKey && !ev.ctrlKey) {
@@ -2022,6 +2250,10 @@
         markups: {},
       };
       if (!state.draft.markups) state.draft.markups = {};
+      state.serverTreeUpdatedAt =
+        typeof data.draft?.decisionTree?.updatedAt === "number"
+          ? data.draft.decisionTree.updatedAt
+          : null;
 
       // Merge any unsynced localStorage draft even when server revision is equal
       let restoredDirty = false;
@@ -2044,7 +2276,7 @@
         } catch {}
       }
 
-      state.step = Math.max(0, Math.min(state.spec.chunks.length, state.draft.step || 0));
+      state.step = Math.max(0, Math.min(reviewStepIndex(), state.draft.step || 0));
       document.title = `${state.spec.title} — Briefing`;
       topbarTitle.textContent = state.spec.title;
       if (!restoredDirty) {

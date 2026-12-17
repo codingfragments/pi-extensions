@@ -10,11 +10,29 @@ import { BriefingHub } from "../src/hub.ts";
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const DEMO_PATH = join(TEST_DIR, "..", "src", "ui", "demo.json");
 
+type PlaywrightLocator = {
+  count(): Promise<number>;
+  textContent(): Promise<string | null>;
+  isVisible(): Promise<boolean>;
+};
+
+type PlaywrightPage = {
+  on(event: string, listener: (arg: Error) => void): void;
+  goto(url: string, opts?: Record<string, unknown>): Promise<unknown>;
+  reload(opts?: Record<string, unknown>): Promise<unknown>;
+  waitForSelector(selector: string, opts?: Record<string, unknown>): Promise<unknown>;
+  waitForFunction(fn: () => unknown, opts?: Record<string, unknown>): Promise<unknown>;
+  click(selector: string): Promise<void>;
+  fill(selector: string, value: string): Promise<void>;
+  evaluate<T = unknown>(fn: () => T): Promise<T>;
+  locator(selector: string): PlaywrightLocator;
+};
+
 type PlaywrightModule = {
   chromium: {
     launch(opts?: { headless?: boolean }): Promise<{
       newContext(): Promise<{
-        newPage(): Promise<Record<string, (...args: unknown[]) => unknown>>;
+        newPage(): Promise<PlaywrightPage>;
         close(): Promise<void>;
       }>;
       close(): Promise<void>;

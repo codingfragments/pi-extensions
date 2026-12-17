@@ -76,11 +76,15 @@ describe("schema validation", () => {
 
   it("rejects duplicate option labels and invalid option counts", () => {
     const dup = sampleSpec();
-    dup.chunks[0].questions?.[0].options = [{ label: "Same" }, { label: "Same" }];
+    if (dup.chunks[0].questions?.[0]) {
+      dup.chunks[0].questions[0].options = [{ label: "Same" }, { label: "Same" }];
+    }
     assert.throws(() => validateBriefingSpec(dup), /Duplicate option label/);
 
     const single = sampleSpec();
-    single.chunks[0].questions?.[0].options = [{ label: "Only one" }];
+    if (single.chunks[0].questions?.[0]) {
+      single.chunks[0].questions[0].options = [{ label: "Only one" }];
+    }
     assert.throws(() => validateBriefingSpec(single), /2-4 options/);
   });
 

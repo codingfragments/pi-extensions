@@ -175,7 +175,7 @@ describe("attachments and config", () => {
           {
             title: "Screenshots",
             mainPoint: "Local image ![local](shot.png?v=1) and remote ![remote](https://example.com/a.png)",
-            details: "```markdown\n![example](shot.png)\n```",
+            details: "```markdown\n![example](shot.png)\n```\n\n   ~~~markdown\n![indented](shot.png)\n~~~~",
           },
         ],
       });
@@ -184,17 +184,20 @@ describe("attachments and config", () => {
       assert.equal(attachments[0].mime, "image/png");
       assert.match(rewritten.chunks[0].mainPoint, /__BRIEFING_MEDIA__\/[a-f0-9]{16}\.png/);
       assert.match(rewritten.chunks[0].mainPoint, /https:\/\/example\.com\/a\.png/);
-      // Fenced code block example must remain untouched
+      // Fenced code block examples (including indented & longer closing fences) must remain untouched
       assert.match(rewritten.chunks[0].details!, /!\[example\]\(shot\.png\)/);
+      assert.match(rewritten.chunks[0].details!, /!\[indented\]\(shot\.png\)/);
 
       // Hub HTTP body budget must accommodate base64-expanded max attachments + spec
       assert.ok(
         MAX_AGENT_CREATE_BYTES >= Math.ceil((MAX_TOTAL_ATTACHMENTS_BYTES * 4) / 3) + MAX_BRIEFING_BYTES,
       );
 
-      // Semver hub compatibility policy: never downgrade a newer minor/patch, replace older
+      // Semver hub compatibility policy: prereleases < releases, never downgrade newer minor/patch
+      assert.equal(compareSemver("1.0.0-beta.1", "1.0.0") < 0, true);
       assert.equal(compareSemver("1.0.0", "1.1.0") < 0, true);
       assert.equal(isCompatibleHubVersion("1.2.0", "1.0.0"), true);
+      assert.equal(isCompatibleHubVersion("1.0.0-beta.1", "1.0.0"), false);
       assert.equal(isCompatibleHubVersion("0.9.0", "1.0.0"), false);
       assert.equal(isCompatibleHubVersion("2.0.0", "1.0.0"), false);
     } finally {
@@ -296,6 +299,15 @@ describe("BriefingStore persistence, draft merge, wait, and sweep", () => {
       const removed = store2.sweep(Date.now() + 2_000);
       assert.equal(removed, 1);
       assert.equal(store2.get(created.id), undefined);
+
+      // Active wait settles immediately when TTL sweep expires an active briefing
+      const expiring = store2.create(sampleSpec(), { sessionId: "sess-exp", harness: "mcp" });
+      const expWait = store2.wait(expiring.id, 10_000);
+      setTimeout(() => {
+        store2.sweep(Date.now() + 10_000);
+      }, 25);
+      const expOutcome = await expWait;
+      assert.equal(expOutcome.status, "cancelled");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

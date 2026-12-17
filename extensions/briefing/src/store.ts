@@ -465,6 +465,13 @@ export class BriefingStore {
         if (ev.type === "completed" || ev.type === "cancelled") {
           const current = this.get(id);
           if (current) finish(this.outcomeFor(current, options.origin));
+        } else if (ev.type === "expired") {
+          finish({
+            briefingId: id,
+            status: "cancelled",
+            feedback: emptyFeedbackFor(rec.spec),
+            ...(options.origin ? { url: `${options.origin}/briefing/${id}` } : {}),
+          });
         }
       });
       const timer = setTimeout(() => {

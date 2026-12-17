@@ -151,6 +151,30 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     let stopSse: (() => void) | undefined;
     let forcedCommandPrompt: string | undefined;
     let reconciling = false;
+    let reconcileQueued = false;
+    let reconcileRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryDelayMs = 1_000;
+    let isShutDown = false;
+
+    function clearReconcileRetry(): void {
+      if (reconcileRetryTimer) {
+        clearTimeout(reconcileRetryTimer);
+        reconcileRetryTimer = undefined;
+      }
+    }
+
+    function scheduleReconcileRetry(): void {
+      if (isShutDown || openBriefings.size === 0 || reconcileRetryTimer) return;
+      const delay = retryDelayMs;
+      retryDelayMs = Math.min(8_000, retryDelayMs * 2);
+      reconcileRetryTimer = setTimeout(() => {
+        reconcileRetryTimer = undefined;
+        if (!isShutDown && openBriefings.size > 0) {
+          void reconcileTrackedBriefings();
+        }
+      }, delay);
+      reconcileRetryTimer.unref?.();
+    }
 
     function refreshChrome(ctx: ExtensionContext | undefined = latestCtx): void {
       if (!ctx || !ctx.hasUI) return;
@@ -190,6 +214,8 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
 
     function stopSseIfIdle(): void {
       if (openBriefings.size > 0) return;
+      clearReconcileRetry();
+      retryDelayMs = 1_000;
       if (stopSse) {
         stopSse();
         stopSse = undefined;
@@ -259,31 +285,50 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     }
 
     async function reconcileTrackedBriefings(): Promise<void> {
-      if (reconciling || openBriefings.size === 0) return;
+      if (isShutDown) return;
+      if (reconciling) {
+        // Coalesce overlapping triggers (e.g. SSE reconnect during slow fetch) into a trailing pass.
+        reconcileQueued = true;
+        return;
+      }
+      if (openBriefings.size === 0) return;
       reconciling = true;
+      clearReconcileRetry();
+      let hadTransientError = false;
       try {
-        const snapshot = Array.from(openBriefings.values());
-        for (const item of snapshot) {
-          if (deliveredIds.has(item.id)) {
-            openBriefings.delete(item.id);
-            continue;
-          }
-          try {
-            const outcome = await hubClient.getOutcome(item.id);
-            if (outcome.status === "completed") {
-              deliverCompleted(item.id, item.title, outcome.feedback);
-            } else if (outcome.status === "cancelled") {
-              deliverCancelled(item.id, item.title);
-            } else if (outcome.url && item.url !== outcome.url) {
-              openBriefings.set(item.id, { ...item, url: outcome.url });
+        do {
+          reconcileQueued = false;
+          hadTransientError = false;
+          const snapshot = Array.from(openBriefings.values());
+          for (const item of snapshot) {
+            if (isShutDown) return;
+            if (deliveredIds.has(item.id)) {
+              openBriefings.delete(item.id);
+              continue;
             }
-          } catch (err) {
-            if (err instanceof HubNotFoundError) {
-              // Confirmed expired/deleted on hub: clean up stale widget & entry.
-              dropExpired(item.id);
+            try {
+              const outcome = await hubClient.getOutcome(item.id);
+              if (outcome.status === "completed") {
+                deliverCompleted(item.id, item.title, outcome.feedback);
+              } else if (outcome.status === "cancelled") {
+                deliverCancelled(item.id, item.title);
+              } else if (outcome.url && item.url !== outcome.url) {
+                openBriefings.set(item.id, { ...item, url: outcome.url });
+              }
+            } catch (err) {
+              if (err instanceof HubNotFoundError) {
+                dropExpired(item.id);
+              } else {
+                hadTransientError = true;
+              }
             }
-            // Transient network/hub error: retain in openBriefings so next SSE onReady retries.
           }
+        } while (reconcileQueued && !isShutDown && openBriefings.size > 0);
+
+        if (!hadTransientError) {
+          retryDelayMs = 1_000;
+        } else if (openBriefings.size > 0) {
+          scheduleReconcileRetry();
         }
         refreshChrome();
         stopSseIfIdle();
@@ -441,6 +486,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     });
 
     pi.on("session_start", async (event, ctx) => {
+      isShutDown = false;
       latestCtx = ctx;
       currentSessionId = ctx.sessionManager.getSessionId();
       openBriefings.clear();
@@ -469,7 +515,9 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
     });
 
     pi.on("session_shutdown", async () => {
+      isShutDown = true;
       forcedCommandPrompt = undefined;
+      clearReconcileRetry();
       if (stopSse) {
         stopSse();
         stopSse = undefined;

@@ -456,4 +456,76 @@ describe("Pi non-blocking briefing extension", () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it("coalesces overlapping SSE onReady reconciliations and retries transient getOutcome failures on a healthy SSE stream", async () => {
+    const config = loadConfig({
+      stateDir: mkdtempSync(join(tmpdir(), "briefing-coalesce-")),
+      hubUrl: "http://127.0.0.1:9",
+      openBrowser: false,
+      env: {},
+    });
+
+    let callNum = 0;
+    let triggerReady: (() => void) | undefined;
+    let resolveFirstOutcome: ((v: any) => void) | undefined;
+
+    const fakeClient = {
+      async create() {
+        return { briefingId: "bid-coalesce-123456", url: "http://127.0.0.1:9/briefing/bid-coalesce-123456", status: "active" as const, openedBrowser: false };
+      },
+      async getOutcome(id: string) {
+        callNum += 1;
+        if (callNum === 1) {
+          // Slow first outcome check that returns pending while a second onReady fires mid-flight
+          return await new Promise((resolve) => {
+            resolveFirstOutcome = resolve;
+          });
+        }
+        if (callNum === 2) {
+          // Transient error on trailing pass -> triggers bounded backoff retry even with healthy SSE
+          throw new Error("temporary 503");
+        }
+        // Third pass succeeds with completed feedback!
+        return {
+          briefingId: id,
+          status: "completed" as const,
+          feedback: {
+            questions: [{ question: "Approve?", section: "Chunk 1", selected: ["Yes"], answer: "Coalesced", status: "answered" as const }],
+            annotations: [],
+            notes: ["Coalesced and retried"],
+          },
+        };
+      },
+      subscribeEvents(_sid: string | undefined, _onEvent: unknown, opts?: { onReady?: () => void }) {
+        triggerReady = opts?.onReady;
+        return () => {};
+      },
+    } as unknown as HubClient;
+
+    const host = createMockPiHost("sess-coalesce");
+    try {
+      createBriefingExtension({ config, hubClient: fakeClient, openBrowser: () => true })(host.pi);
+      await host.emit("session_start", { reason: "new" });
+      const tool = host.tools.get("brief_user") as {
+        execute: (...args: unknown[]) => Promise<{ details: { briefingId: string } }>;
+      };
+      await tool.execute("c-coal", sampleBriefingInput("Coalesce"), undefined, undefined, host.ctx);
+
+      // Fire first onReady (starts callNum 1), then fire overlapping onReady while callNum 1 is still pending
+      assert.ok(triggerReady);
+      triggerReady!();
+      await new Promise((r) => setTimeout(r, 15));
+      triggerReady!();
+      // Resolve first call as pending -> queued trailing pass (callNum 2) runs -> fails transiently -> retry timer runs callNum 3 -> delivers!
+      resolveFirstOutcome!({ briefingId: "bid-coalesce-123456", status: "pending" });
+
+      await waitFor(() => host.sentMessages.length === 1, 3_000);
+      assert.equal(host.sentMessages[0].message.customType, FEEDBACK_MESSAGE_TYPE);
+      assert.match(host.sentMessages[0].message.content, /Coalesced and retried/);
+      assert.equal(callNum, 3);
+      await host.emit("session_shutdown");
+    } finally {
+      rmSync(config.stateDir, { recursive: true, force: true });
+    }
+  });
 });

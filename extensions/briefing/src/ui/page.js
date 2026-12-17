@@ -286,11 +286,42 @@
 
     return {
       revision: Math.max(base.revision || 0, (incoming && incoming.revision) || 0),
-      step: typeof base.step === "number" ? base.step : (incoming && incoming.step) || 0,
+      step:
+        incoming && typeof incoming.step === "number"
+          ? incoming.step
+          : typeof base.step === "number"
+            ? base.step
+            : 0,
       answers,
       annotations: Array.from(annMap.values()),
       notes: Array.from(noteMap.values()),
     };
+  }
+
+  function syncVisibleControlsFromDraft() {
+    if (!state.spec) return;
+    renderSidebar();
+    // If currently on Review screen, re-render the review summary so answers/notes/comments stay authoritative
+    if (state.step >= state.spec.chunks.length) {
+      renderCurrentScreen();
+      return;
+    }
+    // Sync question cards on the active chunk without clobbering a textarea the user is actively typing into
+    card.querySelectorAll(".question-card").forEach((qCard) => {
+      const key = qCard.dataset.questionKey;
+      if (!key) return;
+      const ans = getAnswer(key);
+      qCard.querySelectorAll(".option-card").forEach((optBtn) => {
+        const label = optBtn.dataset.optionLabel;
+        if (label !== undefined) {
+          optBtn.classList.toggle("selected", (ans.selected || []).includes(label));
+        }
+      });
+      const ta = qCard.querySelector("textarea.question-textarea");
+      if (ta && document.activeElement !== ta && ta.value !== (ans.answer || "")) {
+        ta.value = ans.answer || "";
+      }
+    });
   }
 
   function persistLocalCache() {
@@ -337,9 +368,22 @@
       }
       const data = await res.json();
       if (data && data.draft) {
+        const beforeJson = JSON.stringify({
+          answers: state.draft.answers,
+          annotations: state.draft.annotations,
+          notes: state.draft.notes,
+        });
         // Merge server response with any newer local edits made while PUT was in flight
         state.draft = mergeDraftSnapshots(data.draft, state.draft);
         state.draft.revision = data.draft.revision;
+        const afterJson = JSON.stringify({
+          answers: state.draft.answers,
+          annotations: state.draft.annotations,
+          notes: state.draft.notes,
+        });
+        if (beforeJson !== afterJson) {
+          syncVisibleControlsFromDraft();
+        }
       }
       state.syncedVersion = Math.max(state.syncedVersion, flushingVersion);
       persistLocalCache();
@@ -605,7 +649,8 @@
     if (state.status === "active") {
       const editBtn = el("button", "ghost-btn small", "Edit");
       editBtn.type = "button";
-      editBtn.addEventListener("click", () => {
+      editBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
         openCommentComposer({ rect: anchorEl.getBoundingClientRect(), region: ann.region }, ann);
       });
 
@@ -670,9 +715,11 @@
   });
 
   document.addEventListener("click", (ev) => {
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    const insidePopover = commentPopover.contains(ev.target) || path.includes(commentPopover);
     if (
       !commentPopover.classList.contains("hidden") &&
-      !commentPopover.contains(ev.target) &&
+      !insidePopover &&
       ev.target !== selectionBtn &&
       !ev.target.closest("mark.inline-highlight")
     ) {
@@ -702,6 +749,7 @@
       q.options.forEach((opt) => {
         const optBtn = el("button", "option-card");
         optBtn.type = "button";
+        optBtn.dataset.optionLabel = opt.label;
         optBtn.disabled = readOnly;
         const selected = (ans.selected || []).includes(opt.label);
         if (selected) optBtn.classList.add("selected");
@@ -1388,6 +1436,7 @@
       state.draft = data.draft || { revision: 0, step: 0, answers: {}, annotations: [], notes: [] };
 
       // Merge any unsynced localStorage draft even when server revision is equal
+      let restoredDirty = false;
       if (state.status === "active") {
         try {
           const rawCached = JSON.parse(localStorage.getItem(localKey()) || "null");
@@ -1399,6 +1448,7 @@
             (isDirty || (typeof cachedDraft.revision === "number" && cachedDraft.revision > state.draft.revision))
           ) {
             state.draft = mergeDraftSnapshots(state.draft, cachedDraft);
+            restoredDirty = true;
             scheduleDraftSave();
           }
         } catch {}
@@ -1407,7 +1457,9 @@
       state.step = Math.max(0, Math.min(state.spec.chunks.length, state.draft.step || 0));
       document.title = state.spec.title + " — Briefing";
       topbarTitle.textContent = state.spec.title;
-      setSyncText(state.status === "active" ? "Saved" : state.status);
+      if (!restoredDirty) {
+        setSyncText(state.status === "active" ? "Saved" : state.status);
+      }
 
       // Dock sidebar automatically on wide screens
       if (window.innerWidth >= 1200) {

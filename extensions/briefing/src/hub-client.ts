@@ -28,14 +28,37 @@ export class HubNotFoundError extends Error {
 }
 
 export function compareSemver(a: string, b: string): number {
-  const parse = (v: string): [number, number, number] => {
-    const m = v.match(/^(\d+)\.(\d+)\.(\d+)/);
-    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+  const parse = (v: string) => {
+    const m = v.trim().match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+    return m
+      ? {
+          nums: [Number(m[1]), Number(m[2]), Number(m[3])] as [number, number, number],
+          pre: m[4] ? m[4].split(".") : [],
+        }
+      : { nums: [0, 0, 0] as [number, number, number], pre: [] };
   };
   const pa = parse(a);
   const pb = parse(b);
   for (let i = 0; i < 3; i += 1) {
-    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+    if (pa.nums[i] !== pb.nums[i]) return pa.nums[i] - pb.nums[i];
+  }
+  // Per SemVer 2.0.0: a normal release has higher precedence than a prerelease.
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    const ai = pa.pre[i];
+    const bi = pb.pre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return Number(ai) - Number(bi);
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ai < bi ? -1 : 1;
   }
   return 0;
 }
@@ -277,40 +300,83 @@ export class HubClient {
   }
 
   async wait(id: string, timeoutMs: number, signal?: AbortSignal): Promise<BriefingOutcome> {
-    const deadline = Date.now() + timeoutMs;
-    while (true) {
-      if (signal?.aborted) {
-        return { briefingId: id, status: "pending" };
-      }
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) {
-        return { briefingId: id, status: "pending" };
-      }
-      const sliceSecs = Math.max(1, Math.min(55, Math.ceil(remainingMs / 1000)));
-      const origin = await this.ensureHub();
-      try {
-        const res = await fetch(
-          `${origin}/agent/briefings/${encodeURIComponent(id)}/wait?timeout_secs=${sliceSecs}`,
-          { signal },
-        );
-        if (res.status === 502 || res.status === 503 || res.status === 504) {
-          await sleep(500);
-          continue;
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    if (timeoutMs <= 0 || signal?.aborted) {
+      return { briefingId: id, status: "pending" };
+    }
+
+    const deadlineController = new AbortController();
+    const deadlineTimer = setTimeout(() => deadlineController.abort(), timeoutMs);
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, deadlineController.signal])
+      : deadlineController.signal;
+
+    const sleepBounded = async (maxMs: number): Promise<void> => {
+      const left = deadline - Date.now();
+      if (left <= 0 || combinedSignal.aborted) return;
+      const ms = Math.min(maxMs, left);
+      await new Promise<void>((resolve) => {
+        const onAbort = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(() => {
+          combinedSignal.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        combinedSignal.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+
+    try {
+      while (true) {
+        if (combinedSignal.aborted) {
+          return { briefingId: id, status: "pending" };
         }
-        const data = (await res.json()) as BriefingOutcome & { error?: string };
-        if (!res.ok) {
-          throw new Error(data.error ?? `Hub wait failed (${res.status})`);
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          return { briefingId: id, status: "pending" };
         }
-        if (data.status !== "pending") return data;
-      } catch (err) {
-        if (signal?.aborted) return { briefingId: id, status: "pending" };
-        // Hub might have restarted/upgraded: pause briefly and retry until deadline.
-        if (Date.now() >= deadline) return { briefingId: id, status: "pending" };
-        if (err instanceof Error && err.message.startsWith("Hub wait failed (404)")) {
-          throw err;
+        const sliceSecs = Math.max(1, Math.min(55, Math.ceil(remainingMs / 1000)));
+        const origin = await Promise.race([
+          this.ensureHub(),
+          new Promise<never>((_resolve, reject) => {
+            if (combinedSignal.aborted) reject(new Error("aborted"));
+            else combinedSignal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          }),
+        ]).catch(() => undefined);
+        if (!origin || combinedSignal.aborted) {
+          return { briefingId: id, status: "pending" };
         }
-        await sleep(500);
+
+        try {
+          const res = await fetch(
+            `${origin}/agent/briefings/${encodeURIComponent(id)}/wait?timeout_secs=${sliceSecs}`,
+            { signal: combinedSignal },
+          );
+          if (res.status === 404) {
+            const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new HubNotFoundError(errBody.error ?? `Briefing not found: ${id}`);
+          }
+          if (res.status === 502 || res.status === 503 || res.status === 504) {
+            await sleepBounded(500);
+            continue;
+          }
+          const data = (await res.json()) as BriefingOutcome & { error?: string };
+          if (!res.ok) {
+            throw new Error(data.error ?? `Hub wait failed (${res.status})`);
+          }
+          if (data.status !== "pending") return data;
+        } catch (err) {
+          if (err instanceof HubNotFoundError) throw err;
+          if (combinedSignal.aborted || Date.now() >= deadline) {
+            return { briefingId: id, status: "pending" };
+          }
+          await sleepBounded(500);
+        }
       }
+    } finally {
+      clearTimeout(deadlineTimer);
     }
   }
 

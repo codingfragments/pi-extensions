@@ -30,7 +30,6 @@ export type AttachmentPayload = {
 };
 
 const MD_IMAGE_RE = /!\[([^\]]*)\]\((<[^>\n]+>|[^)\s]+)(?:\s+"([^"]*)")?\)/g;
-const FENCED_BLOCK_RE = /(^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\2[ \t]*$)/gm;
 
 function stripQueryAndHash(raw: string): string {
   return raw.split(/[?#]/, 1)[0];
@@ -43,22 +42,55 @@ function isLocalMediaRef(rawUrl: string): boolean {
   return ext in MIME_BY_EXT;
 }
 
+/**
+ * CommonMark-compatible fenced code block splitter: handles 0-3 leading spaces,
+ * backtick or tilde fences of length >= 3, and closing fences of >= opening length.
+ */
 function rewriteNonCodeMarkdown(
   text: string,
   rewriteSegment: (segment: string) => string,
 ): string {
-  // Split around fenced code blocks so examples inside ```markdown ... ``` are untouched.
-  let out = "";
-  let lastIndex = 0;
-  FENCED_BLOCK_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = FENCED_BLOCK_RE.exec(text)) !== null) {
-    out += rewriteSegment(text.slice(lastIndex, match.index));
-    out += match[0];
-    lastIndex = match.index + match[0].length;
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let plainBuf: string[] = [];
+  let openFenceChar: string | null = null;
+  let openFenceLen = 0;
+
+  const flushPlain = () => {
+    if (plainBuf.length > 0) {
+      out.push(rewriteSegment(plainBuf.join("\n")));
+      plainBuf = [];
+    }
+  };
+
+  for (const line of lines) {
+    if (openFenceChar === null) {
+      const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (openMatch) {
+        const marker = openMatch[1];
+        const info = openMatch[2];
+        // Backtick info strings cannot contain backticks per CommonMark.
+        if (marker[0] !== "`" || !info.includes("`")) {
+          flushPlain();
+          openFenceChar = marker[0];
+          openFenceLen = marker.length;
+          out.push(line);
+          continue;
+        }
+      }
+      plainBuf.push(line);
+    } else {
+      out.push(line);
+      const closeRe = openFenceChar === "`" ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/;
+      const closeMatch = line.match(closeRe);
+      if (closeMatch && closeMatch[1].length >= openFenceLen) {
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
+    }
   }
-  out += rewriteSegment(text.slice(lastIndex));
-  return out;
+  flushPlain();
+  return out.join("\n");
 }
 
 function rewriteMarkdownRefs(

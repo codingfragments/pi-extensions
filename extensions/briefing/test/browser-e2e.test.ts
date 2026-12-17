@@ -95,7 +95,7 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       const mmdSvgCount = await page.locator(".diagram-wrap svg").count();
       assert.ok(mmdSvgCount >= 1, "Mermaid SVG should render");
 
-      // 3. Select a passage in Chunk 1, click floating Comment button, and save inline comment
+      // 3. Select a passage in Chunk 1, click floating Comment button, save, then EDIT existing comment!
       await page.evaluate(() => {
         const el = document.querySelector(".main-point");
         if (!el) throw new Error("missing .main-point");
@@ -115,7 +115,16 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       await page.click("#selection-btn");
       // Composer must stay open (no bubbling close!)
       await page.waitForSelector("#comment-popover:not(.hidden) textarea");
-      await page.fill("#comment-popover textarea", "Love the non-blocking SSE design!");
+      await page.fill("#comment-popover textarea", "Initial comment");
+      await page.click("#comment-popover .primary-btn");
+      await page.waitForSelector("mark.inline-highlight");
+
+      // Click the saved highlight, click Edit, update text, and save (regression for detached Edit button bubbling!)
+      await page.click("mark.inline-highlight");
+      await page.waitForSelector("#comment-popover:not(.hidden) button:has-text('Edit')");
+      await page.click("#comment-popover button:has-text('Edit')");
+      await page.waitForSelector("#comment-popover:not(.hidden) textarea");
+      await page.fill("#comment-popover textarea", "Edited inline comment!");
       await page.click("#comment-popover .primary-btn");
       await page.waitForSelector("mark.inline-highlight");
 
@@ -183,14 +192,51 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       }
       await page.waitForSelector("#status-banner:not(.hidden)");
 
-      // 10. Confirm hub store persisted exact structured feedback & zero page errors occurred
+      // 10. Confirm hub store persisted exact structured feedback (including EDITED comment) & zero page errors
       const finalRec = hub.store.get(rec.id);
       assert.equal(finalRec?.status, "completed");
       assert.equal(finalRec?.feedback?.questions[0].status, "answered");
       assert.equal(finalRec?.feedback?.questions[1].status, "unresolved");
       assert.equal(finalRec?.feedback?.annotations.length, 2);
+      assert.ok(
+        finalRec?.feedback?.annotations.some((a) => a.comment === "Edited inline comment!"),
+        "Edited inline comment must survive reload and submit",
+      );
       assert.equal(finalRec?.feedback?.notes[0], "End-to-end Playwright note.");
       assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join("; ")}`);
+
+      // 11. Two-page concurrent draft merge: Tab A's displayed selection must stay synced with merged server state!
+      const rec2 = hub.store.create(demoSpec, { sessionId: "e2e-multi", harness: "pi" });
+      const url2 = `${hub.meta.origin}/briefing/${rec2.id}`;
+      const tabA = await context.newPage();
+      const tabB = await context.newPage();
+      await tabA.goto(url2, { waitUntil: "networkidle" });
+      await tabB.goto(url2, { waitUntil: "networkidle" });
+      await tabA.waitForSelector(".option-card");
+      await tabB.waitForSelector(".option-card");
+
+      // Tab A selects Option 0 and lets it save
+      await tabA.click(".option-card >> nth=0");
+      await tabA.waitForFunction(() => document.getElementById("sync-status")?.textContent === "Saved");
+
+      // Tab B selects Option 1 (newer timestamp) and lets it save
+      await tabB.click(".option-card >> nth=1");
+      await tabB.waitForFunction(() => document.getElementById("sync-status")?.textContent === "Saved");
+
+      // Tab A adds an unrelated note, triggering PUT merge which brings back Tab B's newer Option 1
+      await tabA.click("#btn-sidebar");
+      const hiddenA = await tabA.locator("#sidebar.hidden").count();
+      if (hiddenA > 0) await tabA.click("#btn-sidebar");
+      await tabA.click("#tab-notes");
+      await tabA.fill("#note-input", "Tab A note");
+      await tabA.click("#btn-add-note");
+      await tabA.waitForFunction(() => document.getElementById("sync-status")?.textContent === "Saved");
+
+      // Tab A's visible UI MUST now reflect Option 1 (index 1) selected, NOT stale Option 0!
+      const opt0Selected = await tabA.locator(".option-card >> nth=0").evaluate((n: Element) => n.classList.contains("selected"));
+      const opt1Selected = await tabA.locator(".option-card >> nth=1").evaluate((n: Element) => n.classList.contains("selected"));
+      assert.equal(opt0Selected, false, "Stale Option 0 must be cleared in Tab A UI");
+      assert.equal(opt1Selected, true, "Newer server-merged Option 1 must be visibly selected in Tab A UI");
 
       await context.close();
     } finally {

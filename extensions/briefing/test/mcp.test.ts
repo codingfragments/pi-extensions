@@ -308,4 +308,33 @@ describe("Stdio MCP (bin/briefing-mcp) integration", () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it("enforces strict wait deadline against a stalled HTTP wait endpoint", async () => {
+    const { createServer } = await import("node:http");
+    const { HubClient } = await import("../src/hub-client.ts");
+    const { loadConfig } = await import("../src/config.ts");
+
+    // Deliberately stalled server that never finishes /wait
+    const stalled = createServer((_req, _res) => {
+      // Hold connection open indefinitely
+    });
+    await new Promise<void>((resolve) => stalled.listen(0, "127.0.0.1", () => resolve()));
+    const addr = stalled.address();
+    assert.ok(addr && typeof addr !== "string");
+    const stateDir = mkdtempSync(join(tmpdir(), "briefing-stalled-"));
+    try {
+      const client = new HubClient(
+        loadConfig({ stateDir, hubUrl: `http://127.0.0.1:${addr.port}`, openBrowser: false, env: {} }),
+      );
+      const t0 = Date.now();
+      const outcome = await client.wait("any-id-1234567890", 250);
+      const elapsed = Date.now() - t0;
+      assert.equal(outcome.status, "pending");
+      assert.ok(elapsed < 1_000, `Expected bounded wait (<1000ms), got ${elapsed}ms`);
+    } finally {
+      stalled.closeAllConnections?.();
+      await new Promise<void>((resolve) => stalled.close(() => resolve()));
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });

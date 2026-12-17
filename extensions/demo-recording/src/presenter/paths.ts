@@ -51,7 +51,11 @@ export function resolveCanonicalPresenterDir(
     const next = path.join(cur, seg);
     if (!fs.existsSync(next)) {
       if (!opts.create) return undefined;
-      fs.mkdirSync(next);
+      try {
+        fs.mkdirSync(next);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      }
     }
     cur = assertRealDirMatches(next, `presenter/${seg}`);
   }

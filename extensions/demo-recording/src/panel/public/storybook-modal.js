@@ -27,8 +27,8 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
   const loadCtrlRef = useRef(null);
   const polishCtrlRef = useRef(null);
   const mountedRef = useRef(true);
-  const currentSbRef = useRef(sbV);
-  currentSbRef.current = sbV;
+  const selRef = useRef({ sbV, voV, cueV });
+  selRef.current = { sbV, voV, cueV };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -107,7 +107,9 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
         formats,
       });
       toast(`Manual storybook ${res.export.id} exported`, { kind: "ok" });
-      await load(sbV, voV, cueV);
+      if (!mountedRef.current) return;
+      const live = selRef.current;
+      await load(live.sbV, live.voV, live.cueV);
     } catch (e) {
       errorToast(e, "export storybook");
     } finally {
@@ -118,15 +120,16 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
   const runPolish = async () => {
     if (!deckMatchesSelection || !deck || !data) return;
     const targetSb = deck.storyboardVersion;
-    const ok = await confirmCost("presenter-polish", {
-      storyboardVersion: targetSb,
-    });
-    if (!ok) return;
-    polishCtrlRef.current?.abort();
-    const ctrl = new AbortController();
-    polishCtrlRef.current = ctrl;
-    setPolishing(true);
+    const targetVo = voV;
     try {
+      const ok = await confirmCost("presenter-polish", {
+        storyboardVersion: targetSb,
+      });
+      if (!ok || !mountedRef.current) return;
+      polishCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      polishCtrlRef.current = ctrl;
+      setPolishing(true);
       const res = await post(
         "/api/presenter-polish",
         {
@@ -138,8 +141,8 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
       );
       if (!mountedRef.current || ctrl.signal.aborted) return;
       toast(`Saved polished cue sheet v${res.sheet.version} (${res.sheet.model})`, { kind: "ok" });
-      // Only select the newly saved cue sheet if the user hasn't switched to another storyboard!
-      if (!currentSbRef.current || Number(currentSbRef.current) === targetSb) {
+      const live = selRef.current;
+      if ((!live.sbV || Number(live.sbV) === targetSb) && live.voV === targetVo) {
         setCueV(String(res.sheet.version));
       }
     } catch (e) {
@@ -155,6 +158,14 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
     setSbV(nextSb);
     setVoV("");
     setCueV("");
+  };
+  const onVoChange = (nextVo) => {
+    polishCtrlRef.current?.abort();
+    setVoV(nextVo);
+  };
+  const onCueChange = (nextCue) => {
+    polishCtrlRef.current?.abort();
+    setCueV(nextCue);
   };
 
   return html`<${Modal} title="Manual storybook & cue cards" size="large" onClose=${onClose}>
@@ -187,7 +198,7 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
                   data.voVersions?.length
                     ? html`<label class="ds-stack" style="gap:var(--space-1)">
                         <span class="ds-small ds-muted">Voice-over (optional)</span>
-                        <select class="ds-input" data-vo-select value=${voV !== "" ? voV : String(deck.voVersion ?? 0)} onChange=${(e) => setVoV(e.target.value)}>
+                        <select class="ds-input" data-vo-select value=${voV !== "" ? voV : String(deck.voVersion ?? 0)} onChange=${(e) => onVoChange(e.target.value)}>
                           <option value="0">None (abstract cues only)</option>
                           ${data.voVersions.map((v) => {
                             const compat = (data.compatibleVoVersions ?? []).includes(v);
@@ -199,7 +210,7 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
                 }
                 <label class="ds-stack" style="gap:var(--space-1)">
                   <span class="ds-small ds-muted">Talk-track cues</span>
-                  <select class="ds-input" data-cue-select value=${cueV !== "" ? cueV : String(deck.polishedCueVersion ?? 0)} onChange=${(e) => setCueV(e.target.value)}>
+                  <select class="ds-input" data-cue-select value=${cueV !== "" ? cueV : String(deck.polishedCueVersion ?? 0)} onChange=${(e) => onCueChange(e.target.value)}>
                     <option value="0">Deterministic (from storyboard)</option>
                     ${(data.polishedCueVersions ?? []).map((c) => html`<option key=${c.version} value=${String(c.version)}>Polished v${c.version} (${c.model})</option>`)}
                   </select>

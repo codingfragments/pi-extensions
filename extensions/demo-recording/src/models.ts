@@ -54,16 +54,20 @@ export function improviseModelStatus(
     } catch (err) {
       return { spec, ok: false, reason: (err as Error).message };
     }
-    const model = registry.find(provider, id) as ({ input?: string[] } & object) | undefined;
-    if (!model) return { spec, ok: false, reason: "not in pi's model list" };
-    if (registry.hasConfiguredAuth && !registry.hasConfiguredAuth(model as never)) {
-      return {
-        spec,
-        ok: false,
-        reason: `no credentials for provider "${provider}" in pi (run /login or set its API key)`,
-      };
+    try {
+      const model = registry.find(provider, id) as ({ input?: string[] } & object) | undefined;
+      if (!model) return { spec, ok: false, reason: "not in pi's model list" };
+      if (registry.hasConfiguredAuth && !registry.hasConfiguredAuth(model as never)) {
+        return {
+          spec,
+          ok: false,
+          reason: `no credentials for provider "${provider}" in pi (run /login or set its API key)`,
+        };
+      }
+      return { spec, ok: true, reason: "available" };
+    } catch (err) {
+      return { spec, ok: false, reason: (err as Error).message };
     }
-    return { spec, ok: true, reason: "available" };
   });
 }
 

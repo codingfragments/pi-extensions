@@ -18,8 +18,11 @@ if (urlToken) sessionStorage.setItem(TOKEN_KEY, urlToken);
 export const token = urlToken ?? sessionStorage.getItem(TOKEN_KEY) ?? "";
 if (urlToken) history.replaceState(null, "", location.pathname + location.hash);
 
-export async function api(path) {
-  const res = await fetch(path, { headers: { authorization: `Bearer ${token}` } });
+export async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { authorization: `Bearer ${token}` },
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
   if (res.status === 401)
     throw new Error(
       "This panel link has expired (pi restarted). Open the current link from /demo panel.",

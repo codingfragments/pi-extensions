@@ -5,7 +5,7 @@
  */
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -92,7 +92,7 @@ function makeProductionProject(root: string) {
     "scenes:",
     "  - id: 01-setup",
     '    title: "Configure Device & Grid"',
-    "    time: 3s",
+    "    time: 1000.5ms",
     '    why: "Default templates ignore real e-paper DPI."',
     '    contrast: "Manual InDesign grids take hours."',
     '    takeaway: "One click locks 227 PPI margins."',
@@ -194,8 +194,8 @@ test("Item 36 PR 1 unit: production screenshot/keyframe resolution, action seman
     assert.equal(scene0.cues.length, 3);
     assert.equal(
       scene0.cues.reduce((sum, c) => sum + c.estimatedMs, 0),
-      3000,
-      "cue durations sum exactly to scene timeMs (3s)",
+      scene0.estimatedMs,
+      "cue durations sum exactly to normalized scene.estimatedMs even for fractional 1000.5ms",
     );
     assert.match(scene0.cues[1]?.actions[0]?.label ?? "", /^Clear and type into /);
     assert.equal(scene0.cues[1]?.actions[0]?.clear, true);
@@ -306,7 +306,12 @@ test("Item 36 PR 1 concurrency, numeric sort & canonical symlink containment", a
     assert.equal(listed[0]?.id, "exp-10000");
     assert.equal(listed[1]?.id, "exp-9999");
 
-    // P0-2: Cross-process concurrent cue writers never clobber an immutable version!
+    // P0-2: Genuine parallel cross-process cue writers against a brand-new project (no `presenter/` dir yet!)
+    const freshProj = ensureProject(root, {
+      project: "fresh-conc-cues",
+      appName: "Fresh",
+      appUrl: "http://127.0.0.1:4270/",
+    });
     const helperCode = `
       import { writePolishedCues } from "./extensions/demo-recording/src/presenter/polish.ts";
       const s = writePolishedCues(process.argv[1], {
@@ -316,20 +321,35 @@ test("Item 36 PR 1 concurrency, numeric sort & canonical symlink containment", a
       });
       console.log(s.version);
     `;
-    const rA = spawnSync(process.execPath, ["-e", helperCode, proj.dir, "proc-A"], {
-      encoding: "utf8",
-    });
-    const rB = spawnSync(process.execPath, ["-e", helperCode, proj.dir, "proc-B"], {
-      encoding: "utf8",
-    });
-    assert.equal(rA.status, 0, rA.stderr);
-    assert.equal(rB.status, 0, rB.stderr);
-    const sheets = listPolishedCueVersions(proj.dir, 1);
+    const runChild = (label: string) =>
+      new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+        const ch = spawn(process.execPath, ["-e", helperCode, freshProj.dir, label]);
+        let out = "";
+        let err = "";
+        ch.stdout.on("data", (d) => {
+          out += String(d);
+        });
+        ch.stderr.on("data", (d) => {
+          err += String(d);
+        });
+        ch.on("close", (code) => resolve({ code, out, err }));
+      });
+    const [rA, rB] = await Promise.all([runChild("proc-A"), runChild("proc-B")]);
+    assert.equal(rA.code, 0, rA.err);
+    assert.equal(rB.code, 0, rB.err);
+    const sheets = listPolishedCueVersions(freshProj.dir, 1);
     assert.equal(sheets.length, 2);
-    assert.equal(sheets[0]?.version, 1);
-    assert.equal(sheets[1]?.version, 2);
-    assert.equal(readPolishedCues(proj.dir, 1)?.version, 1);
-    assert.equal(readPolishedCues(proj.dir, 2)?.version, 2);
+    assert.deepEqual(
+      sheets.map((s) => s.version),
+      [1, 2],
+    );
+    assert.deepEqual(
+      sheets.map((s) => s.model).sort(),
+      ["proc-A", "proc-B"],
+      "both concurrent payloads preserved with distinct versions",
+    );
+    assert.equal(readPolishedCues(freshProj.dir, 1)?.version, 1);
+    assert.equal(readPolishedCues(freshProj.dir, 2)?.version, 2);
 
     // P1-3: Symlinked presenter/exports/cues roots rejected BEFORE write!
     const outside = path.join(root, "outside");
@@ -459,10 +479,16 @@ test("Item 36 PR 1 API, Estimate & Chromium E2E: validation, print visibility, c
   cfg.root = root;
   cfg.panelPort = 0;
   const { proj } = makeProductionProject(root);
-  const rt = new Runtime(() => cfg);
+  const rt = new Runtime(() => ({
+    ...cfg,
+    improvise: { ...cfg.improvise, models: ["bad/throws", "good/fast"] },
+  }));
   rt.setActiveProject(proj.slug);
   rt.bindModels({
-    find: (provider: string, id: string) => ({ provider, id, api: "test" }),
+    find: (provider: string, id: string) => {
+      if (provider === "bad") throw new Error("lookup failed");
+      return { provider, id, api: "test" };
+    },
     complete: async () => ({
       content: [
         {
@@ -522,6 +548,25 @@ test("Item 36 PR 1 API, Estimate & Chromium E2E: validation, print visibility, c
       (
         await fetch(`${base}/api/presenter-deck?version=1.5`, {
           headers: { authorization: `Bearer ${panel.token}` },
+        })
+      ).status,
+      400,
+    );
+    // Explicit empty string parameters are rejected (not silently treated as omitted!)
+    assert.equal(
+      (
+        await fetch(`${base}/api/presenter-deck?version=`, {
+          headers: { authorization: `Bearer ${panel.token}` },
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/api/presenter-export`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ storyboardVersion: "", formats: ["html"] }),
         })
       ).status,
       400,

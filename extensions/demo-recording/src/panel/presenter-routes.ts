@@ -29,14 +29,14 @@ function parseStrictInt(
   name: string,
   opts: { allowZero?: boolean } = {},
 ): number | undefined {
-  if (v === undefined || v === null || v === "") return undefined;
+  if (v === undefined || v === null) return undefined;
   let n: number;
   if (typeof v === "number") {
     n = v;
   } else if (typeof v === "string") {
     const s = v.trim();
     const re = opts.allowZero ? NON_NEG_INT_RE : POS_INT_RE;
-    if (!re.test(s)) {
+    if (!s || !re.test(s)) {
       throw new Error(
         `"${name}" must be a ${opts.allowZero ? "non-negative" : "positive"} integer`,
       );

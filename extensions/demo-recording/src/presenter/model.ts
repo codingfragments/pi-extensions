@@ -589,7 +589,7 @@ export function buildPresenterDeck(projectDir: string, opts: BuildDeckOptions = 
     const scene = sb.scenes[si];
     if (!scene) continue;
     const tInfo = timingByScene.get(scene.id);
-    const sceneEstimatedMs = scene.time ?? tInfo?.ms ?? 15_000;
+    const sceneEstimatedMs = Math.max(0, Math.round(scene.time ?? tInfo?.ms ?? 15_000));
     const rawSceneBeats = buildSceneBeats(scene);
     const clusters = groupStepsIntoClusters(scene.steps);
     const cueCount = Math.max(1, clusters.length);

@@ -39,46 +39,80 @@ export interface ElementSafetyMeta {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-const INSPECT_EL_BODY = `
-  const parts = [];
-  const aria = el.getAttribute && el.getAttribute("aria-label");
+/** Self-contained real JS callback invoked inside the browser via `Locator.evaluate(fn)`. */
+function extractBrowserElementMeta(rawEl: unknown): ElementSafetyMeta {
+  const el = rawEl as {
+    tagName?: string;
+    value?: string;
+    innerText?: string;
+    textContent?: string | null;
+    isContentEditable?: boolean;
+    getAttribute?: (k: string) => string | null;
+    closest?: (sel: string) => {
+      getAttribute?: (k: string) => string | null;
+      querySelector?: (sel: string) => unknown;
+    } | null;
+    labels?: Iterable<{ textContent?: string | null }>;
+  };
+  const doc = (
+    globalThis as unknown as {
+      document?: { getElementById?: (id: string) => { textContent?: string | null } | null };
+    }
+  ).document;
+  const parts: string[] = [];
+  const aria = el.getAttribute?.("aria-label");
   if (aria) parts.push(aria);
-  const title = el.getAttribute && el.getAttribute("title");
+  const title = el.getAttribute?.("title");
   if (title) parts.push(title);
-  const lb = el.getAttribute && el.getAttribute("aria-labelledby");
-  if (lb && document.getElementById) {
-    for (const id of lb.split(/\\s+/)) {
-      const t = document.getElementById(id)?.textContent?.trim();
+  const lb = el.getAttribute?.("aria-labelledby");
+  if (lb && doc?.getElementById) {
+    for (const id of lb.split(/\s+/)) {
+      const t = doc.getElementById(id)?.textContent?.trim();
       if (t) parts.push(t);
     }
   }
   if (el.labels) {
     for (const lbl of el.labels) {
-      if (lbl.textContent && lbl.textContent.trim()) parts.push(lbl.textContent.trim());
+      const t = lbl.textContent?.trim();
+      if (t) parts.push(t);
     }
   }
   const tag = (el.tagName || "").toUpperCase();
-  if (tag === "INPUT" && typeof el.value === "string" && el.value.trim()) parts.push(el.value.trim());
+  if (tag === "INPUT" && typeof el.value === "string" && el.value.trim()) {
+    parts.push(el.value.trim());
+  }
   const txt = (el.innerText || el.textContent || "").trim();
   if (txt) parts.push(txt);
-  const form = el.closest ? el.closest("form") : null;
+  const form = el.closest?.("form") ?? null;
   const searchForm = Boolean(
-    (form && (form.getAttribute("role") === "search" || form.querySelector('input[type="search"]'))) ||
-    (el.closest && el.closest('[role="search"]'))
+    (form &&
+      (form.getAttribute?.("role") === "search" ||
+        Boolean(form.querySelector?.('input[type="search"]')))) ||
+      Boolean(el.closest?.('[role="search"]')),
   );
-  const inputType = tag === "INPUT" || tag === "BUTTON" ? (el.getAttribute("type") || "").toLowerCase() : undefined;
+  const inputType =
+    tag === "INPUT" || tag === "BUTTON"
+      ? (el.getAttribute?.("type") || "").toLowerCase() || undefined
+      : undefined;
   const multiline = tag === "TEXTAREA" || Boolean(el.isContentEditable);
-  const role = (el.getAttribute && el.getAttribute("role")) ||
-    (tag === "BUTTON" ? "button" : tag === "A" ? "link" : tag === "TEXTAREA" || tag === "INPUT" ? "textbox" : undefined);
+  const role =
+    el.getAttribute?.("role") ||
+    (tag === "BUTTON"
+      ? "button"
+      : tag === "A"
+        ? "link"
+        : tag === "TEXTAREA" || tag === "INPUT"
+          ? "textbox"
+          : undefined);
   return {
-    name: parts.join(" ").replace(/\\s+/g, " ").trim().slice(0, 300),
-    role,
-    inputType: inputType || undefined,
+    name: parts.join(" ").replace(/\s+/g, " ").trim().slice(0, 300),
+    ...(role ? { role } : {}),
+    ...(inputType ? { inputType } : {}),
     inForm: Boolean(form),
     searchForm,
     multiline,
   };
-`;
+}
 
 async function inspectTarget(page: Page, target: Target): Promise<ElementSafetyMeta> {
   const descName =
@@ -92,9 +126,9 @@ async function inspectTarget(page: Page, target: Target): Promise<ElementSafetyM
   const explicitRole = "role" in target ? target.role : undefined;
   try {
     const loc = locate(page, target);
-    const meta = (await loc
-      .evaluate(`(el) => { ${INSPECT_EL_BODY} }` as never)
-      .catch(() => null)) as ElementSafetyMeta | null;
+    const meta = await loc
+      .evaluate(extractBrowserElementMeta, undefined, { timeout: 2000 })
+      .catch(() => null);
     if (!meta) return { name: descName, ...(explicitRole ? { role: explicitRole } : {}) };
     return {
       ...meta,
@@ -108,14 +142,23 @@ async function inspectTarget(page: Page, target: Target): Promise<ElementSafetyM
 
 async function inspectFocused(page: Page): Promise<ElementSafetyMeta> {
   try {
-    const meta = (await page
-      .evaluate(`(() => {
-        const el = document.activeElement;
-        if (!el || el === document.body || el === document.documentElement) return null;
-        ${INSPECT_EL_BODY}
-      })()`)
-      .catch(() => null)) as ElementSafetyMeta | null;
-    return meta ?? { name: "" };
+    const handle = await page.evaluateHandle(() => {
+      const doc = (
+        globalThis as unknown as {
+          document?: { activeElement?: unknown; body?: unknown; documentElement?: unknown };
+        }
+      ).document;
+      const el = doc?.activeElement;
+      if (!el || el === doc?.body || el === doc?.documentElement) return null;
+      return el;
+    });
+    try {
+      const isNull = await handle.evaluate((v: unknown) => v === null);
+      if (isNull) return { name: "" };
+      return await handle.evaluate(extractBrowserElementMeta);
+    } finally {
+      await handle.dispose().catch(() => {});
+    }
   } catch {
     return { name: "" };
   }
@@ -203,9 +246,28 @@ export async function checkPresenterStepSafety(
   if (step.do === "press") {
     const meta = await inspectFocused(page);
     const v = classify({ action: "press", key: step.key, ...meta }, policy);
-    return v.level === "blocked"
-      ? { ok: false, reason: `Blocked key "${step.key}": ${v.reason}` }
-      : { ok: true };
+    if (v.level === "blocked") {
+      return { ok: false, reason: `Blocked key "${step.key}": ${v.reason}` };
+    }
+    // Keyboard activation (Enter / Space) on an actionable control must ALSO pass the click denylist!
+    const isActivationKey = step.key === "Enter" || step.key === " " || step.key === "Space";
+    const isActionable =
+      meta.role === "button" ||
+      meta.role === "link" ||
+      meta.role === "menuitem" ||
+      meta.inputType === "submit" ||
+      meta.inputType === "button" ||
+      Boolean(meta.inForm && !meta.multiline);
+    if (isActivationKey && isActionable && meta.name) {
+      const clickV = classify({ action: "click", ...meta }, policy);
+      if (clickV.level === "blocked") {
+        return {
+          ok: false,
+          reason: `Blocked keyboard activation ("${step.key}" on "${meta.name}"): ${clickV.reason}`,
+        };
+      }
+    }
+    return { ok: true };
   }
 
   return { ok: true };
@@ -247,6 +309,7 @@ export async function driveCueSteps(
       }
 
       const settleBudget = effectiveStepSettleMs(step, scene.settle, configSettleMaxMs);
+      const explicitStepSettle = typeof step.settle === "number" && step.settle > 0;
       const urlBefore = page.url();
       const navTracker = settleBudget > 0 ? trackMainFrameNav(page) : undefined;
       try {
@@ -256,14 +319,6 @@ export async function driveCueSteps(
               waitUntil: "domcontentloaded",
               timeout: 15_000,
             });
-            if (settleBudget > 0) {
-              await waitForStability(page, {
-                maxMs: settleBudget,
-                urlBefore,
-                forceCheck: true,
-                navTracker,
-              }).catch(() => {});
-            }
             stepsExecuted++;
             break;
           }
@@ -272,13 +327,6 @@ export async function driveCueSteps(
             lastBox = box;
             await page.mouse.move(box.x + box.w / 2, box.y + box.h / 2, { steps: 10 });
             await locator.click({ timeout: 8000 });
-            if (settleBudget > 0) {
-              await waitForStability(page, {
-                maxMs: settleBudget,
-                urlBefore,
-                navTracker,
-              }).catch(() => {});
-            }
             stepsExecuted++;
             break;
           }
@@ -302,13 +350,6 @@ export async function driveCueSteps(
               await page.keyboard.press("Backspace");
             }
             await page.keyboard.type(step.text, { delay: 18 });
-            if (settleBudget > 0) {
-              await waitForStability(page, {
-                maxMs: settleBudget,
-                urlBefore,
-                navTracker,
-              }).catch(() => {});
-            }
             stepsExecuted++;
             break;
           }
@@ -320,25 +361,11 @@ export async function driveCueSteps(
             await locator.click({ timeout: 8000 });
             await page.keyboard.type(text, { delay: 18 });
             if (step.submit) await page.keyboard.press("Enter");
-            if (settleBudget > 0) {
-              await waitForStability(page, {
-                maxMs: settleBudget,
-                urlBefore,
-                navTracker,
-              }).catch(() => {});
-            }
             stepsExecuted++;
             break;
           }
           case "press": {
             await page.keyboard.press(step.key);
-            if (settleBudget > 0) {
-              await waitForStability(page, {
-                maxMs: settleBudget,
-                urlBefore,
-                navTracker,
-              }).catch(() => {});
-            }
             stepsExecuted++;
             break;
           }
@@ -367,6 +394,15 @@ export async function driveCueSteps(
             stepsExecuted++;
             break;
           }
+        }
+        // Unified post-step stability settle honoring both default nav-capable steps AND explicit positive `step.settle`!
+        if (settleBudget > 0) {
+          await waitForStability(page, {
+            maxMs: settleBudget,
+            urlBefore,
+            forceCheck: step.do === "goto" || explicitStepSettle,
+            navTracker,
+          }).catch(() => {});
         }
       } finally {
         navTracker?.dispose();

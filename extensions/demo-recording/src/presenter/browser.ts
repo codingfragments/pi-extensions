@@ -22,7 +22,11 @@ import type { Storyboard } from "../storyboard/types.ts";
 import { appDir } from "../workdir/layout.ts";
 import { type DriveCueResult, driveCueSteps, evaluatePresenterNavSafety } from "./driver.ts";
 import { PresenterFollowObserver } from "./observer.ts";
-import { clearPresenterOverlay, syncPresenterOverlay } from "./overlay.ts";
+import {
+  clearPresenterOverlay,
+  paintPresenterOverlay,
+  resolvePresenterTargetBox,
+} from "./overlay.ts";
 import type { PresenterManager, PresenterSession } from "./session.ts";
 
 export interface LaunchPresenterBrowserOptions {
@@ -168,7 +172,7 @@ export class PresenterBrowserManager {
       const handleUnexpectedClose = () => {
         if (handledClose || this.closing || this.browserGen !== myGen) return;
         handledClose = true;
-        this.browserGen += 1;
+        const closedGen = ++this.browserGen;
         this.overlayGen += 1;
         this.activeDriveOp = 0;
         const obs = this.observer;
@@ -182,9 +186,11 @@ export class PresenterBrowserManager {
         this.boundStoryboard = undefined;
         this.policy = undefined;
         obs?.detach();
-        // Always tear down context + bounded browser so a 2nd tab never orphans Chromium!
+        // Guard `onClosed` with `closedGen` so a same-session relaunch during teardown is NEVER clobbered!
         void teardownHandles(ctxRef, bndRef).finally(() => {
-          opts.onClosed?.();
+          if (this.browserGen === closedGen) {
+            opts.onClosed?.();
+          }
         });
       };
       page.once("close", handleUnexpectedClose);
@@ -227,11 +233,8 @@ export class PresenterBrowserManager {
       await clearPresenterOverlay(page);
     }
 
-    // Always resolve target box without painting yet, then re-verify generation before painting/recording!
-    const box = await syncPresenterOverlay(page, targetCue, {
-      overlaysEnabled: false,
-      accent: this.accentColor,
-    });
+    // Pure read-only geometry lookup (ZERO DOM mutation!), then strictly validate generation before ANY write!
+    const box = await resolvePresenterTargetBox(page, targetCue);
     if (
       this.browserGen !== myBrowserGen ||
       this.overlayGen !== myOverlayGen ||
@@ -251,11 +254,10 @@ export class PresenterBrowserManager {
         // session stopped
       }
     }
+    // Paint directly using the already-resolved box (no second async lookup!) or clear cleanly
     if (fresh.overlays && box) {
-      await syncPresenterOverlay(page, targetCue, {
-        overlaysEnabled: true,
-        accent: this.accentColor,
-      });
+      const label = targetCue.emphasis || (targetCue.mark ? `@${targetCue.mark}` : targetCue.title);
+      await paintPresenterOverlay(page, { box, label, accent: this.accentColor });
     } else {
       await clearPresenterOverlay(page);
     }

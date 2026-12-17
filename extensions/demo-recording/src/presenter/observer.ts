@@ -113,7 +113,10 @@ export class PresenterFollowObserver {
   private readonly cooldownMs: number;
   private readonly pollMs: number;
   private timer: ReturnType<typeof setInterval> | undefined;
-  private gen = 0;
+  /** Bumped ONLY on attach()/detach() so the native `framenavigated` listener stays live across steps! */
+  private attachGen = 0;
+  /** Bumped on noteStep()/attach()/detach()/advance to invalidate stale async visibility polls. */
+  private pollGen = 0;
   private lastAdvanceAt = 0;
   private lastObservedUrl = "";
   private prevNextCueId: string | undefined;
@@ -136,7 +139,7 @@ export class PresenterFollowObserver {
 
   /** Record a manual or assisted step; invalidates any in-flight visibility poll! */
   noteStep(now = Date.now()): void {
-    this.gen += 1;
+    this.pollGen += 1;
     this.lastAdvanceAt = now;
     this.prevNextCueId = undefined;
     this.prevNextTargetVisible = undefined;
@@ -144,17 +147,19 @@ export class PresenterFollowObserver {
 
   attach(page: Page): void {
     this.detach();
-    this.gen += 1;
+    this.attachGen += 1;
+    this.pollGen += 1;
     this.detached = false;
     this.page = page;
     this.lastObservedUrl = page.url();
     this.prevNextCueId = undefined;
     this.prevNextTargetVisible = undefined;
 
-    const myGen = this.gen;
+    const myAttachGen = this.attachGen;
     this.navListener = (frame: Frame) => {
-      if (this.detached || this.gen !== myGen || frame !== page.mainFrame()) return;
-      this.consumeUrl(frame.url(), myGen);
+      if (this.detached || this.attachGen !== myAttachGen || this.page !== page) return;
+      if (frame !== page.mainFrame()) return;
+      this.consumeUrl(frame.url(), myAttachGen);
     };
     page.on("framenavigated", this.navListener);
 
@@ -164,7 +169,8 @@ export class PresenterFollowObserver {
   }
 
   detach(): void {
-    this.gen += 1;
+    this.attachGen += 1;
+    this.pollGen += 1;
     this.detached = true;
     if (this.timer) {
       clearInterval(this.timer);
@@ -178,8 +184,8 @@ export class PresenterFollowObserver {
   }
 
   /** Unified URL consumption shared by both `framenavigated` and `tick()`. */
-  private consumeUrl(url: string, expectedGen: number): boolean {
-    if (this.detached || this.gen !== expectedGen || !url) return false;
+  private consumeUrl(url: string, expectedAttachGen: number): boolean {
+    if (this.detached || this.attachGen !== expectedAttachGen || !url) return false;
     if (url === this.lastObservedUrl) return false;
     this.lastObservedUrl = url;
 
@@ -200,7 +206,7 @@ export class PresenterFollowObserver {
     }
     const hit = findForwardUrlMatch(st.flatCues, st.globalCueIdx, url, st.baseUrl);
     if (!hit) return false;
-    this.gen += 1;
+    this.pollGen += 1;
     this.lastAdvanceAt = now;
     this.prevNextCueId = undefined;
     this.prevNextTargetVisible = undefined;
@@ -211,7 +217,8 @@ export class PresenterFollowObserver {
   private async tick(): Promise<void> {
     if (this.detached || this.ticking || !this.page || this.page.isClosed()) return;
     this.ticking = true;
-    const myGen = this.gen;
+    const myAttachGen = this.attachGen;
+    const myPollGen = this.pollGen;
     const page = this.page;
     try {
       const st = this.getState();
@@ -219,13 +226,13 @@ export class PresenterFollowObserver {
 
       // 1. Check live URL (catches SPA pushState/replaceState/hashchange transitions cleanly)
       const liveUrl = page.url();
-      if (this.consumeUrl(liveUrl, myGen)) return;
+      if (this.consumeUrl(liveUrl, myAttachGen)) return;
 
       // 2. Edge-triggered ARIA milestone for single-URL SPAs (only when immediate next cue has NO URL change!)
       const nextIdx = st.globalCueIdx + 1;
       const nextCue = st.flatCues[nextIdx]?.cue;
       if (!nextCue || nextCue.expectedUrl || !nextCue.target) {
-        if (this.gen === myGen) {
+        if (this.pollGen === myPollGen) {
           this.prevNextCueId = undefined;
           this.prevNextTargetVisible = undefined;
         }
@@ -236,7 +243,14 @@ export class PresenterFollowObserver {
         .catch(() => false);
 
       // Re-validate generation & live state AFTER await so stale polls never touch state!
-      if (this.detached || this.gen !== myGen || this.page !== page) return;
+      if (
+        this.detached ||
+        this.attachGen !== myAttachGen ||
+        this.pollGen !== myPollGen ||
+        this.page !== page
+      ) {
+        return;
+      }
       const fresh = this.getState();
       if (!fresh || fresh.globalCueIdx !== st.globalCueIdx) return;
 
@@ -262,7 +276,7 @@ export class PresenterFollowObserver {
       ) {
         return;
       }
-      this.gen += 1;
+      this.pollGen += 1;
       this.lastAdvanceAt = now;
       this.prevNextCueId = undefined;
       this.prevNextTargetVisible = undefined;

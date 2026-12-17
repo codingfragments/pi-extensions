@@ -85,10 +85,36 @@ export async function paintPresenterOverlay(
 }
 
 /**
+ * Pure read-only target geometry lookup (ZERO DOM mutation!) so callers can validate
+ * generation counters before painting or clearing overlays.
+ */
+export async function resolvePresenterTargetBox(
+  page: Page,
+  cue: PresenterCue,
+): Promise<Box | undefined> {
+  if (page.isClosed() || !cue.target) return undefined;
+  try {
+    const loc = locate(page, cue.target);
+    if (await loc.isVisible({ timeout: 300 }).catch(() => false)) {
+      const bb = await loc.boundingBox({ timeout: 500 }).catch(() => null);
+      if (bb && bb.width > 0 && bb.height > 0) {
+        return {
+          x: Math.round(bb.x),
+          y: Math.round(bb.y),
+          w: Math.round(bb.width),
+          h: Math.round(bb.height),
+        };
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
  * Resolve the active cue's target box without mutating page state, and either paint the
- * overlay (when `overlaysEnabled` is true) or clear it (when false). Returns the resolved
- * bounding box (if visible) so the session can always log exact timing/geometry regardless
- * of whether overlays are visible!
+ * overlay (when `overlaysEnabled` is true) or clear it (when false).
  */
 export async function syncPresenterOverlay(
   page: Page,
@@ -96,26 +122,7 @@ export async function syncPresenterOverlay(
   opts: { overlaysEnabled: boolean; accent?: string },
 ): Promise<Box | undefined> {
   if (page.isClosed()) return undefined;
-  let box: Box | undefined;
-  if (cue.target) {
-    try {
-      const loc = locate(page, cue.target);
-      if (await loc.isVisible({ timeout: 300 }).catch(() => false)) {
-        const bb = await loc.boundingBox({ timeout: 500 }).catch(() => null);
-        if (bb && bb.width > 0 && bb.height > 0) {
-          box = {
-            x: Math.round(bb.x),
-            y: Math.round(bb.y),
-            w: Math.round(bb.width),
-            h: Math.round(bb.height),
-          };
-        }
-      }
-    } catch {
-      box = undefined;
-    }
-  }
-
+  const box = await resolvePresenterTargetBox(page, cue);
   if (!opts.overlaysEnabled || !box) {
     await clearPresenterOverlay(page);
   } else {

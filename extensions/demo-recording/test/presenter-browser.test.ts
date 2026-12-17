@@ -60,6 +60,7 @@ const FIXTURE_SPA_HTML = `<!DOCTYPE html>
     <a id="link-export" href="?tab=details#export">Go Export</a>
     <button id="btn-policy-deny" type="button">Custom Secret Action</button>
     <button id="btn-delete" type="button">Delete account</button>
+    <button id="btn-opaque" type="button" aria-label="Delete workspace permanently">Action</button>
   </nav>
   <label for="subtitle">Planner subtitle</label>
   <input id="subtitle" type="text" value="Old draft" />
@@ -74,6 +75,7 @@ const FIXTURE_SPA_HTML = `<!DOCTYPE html>
     window.__presetClicks = 0;
     window.__deleted = false;
     window.__policyDenied = false;
+    window.__opaqueDeleted = false;
     document.getElementById("btn-preset").addEventListener("click", () => {
       window.__presetClicks += 1;
       document.getElementById("status").textContent = "preset-" + window.__presetClicks;
@@ -87,6 +89,9 @@ const FIXTURE_SPA_HTML = `<!DOCTYPE html>
     document.getElementById("btn-delete").addEventListener("click", () => {
       window.__deleted = true;
       document.getElementById("status").textContent = "DELETED";
+    });
+    document.getElementById("btn-opaque").addEventListener("click", () => {
+      window.__opaqueDeleted = true;
     });
     const sync = () => {
       document.getElementById("export-panel").style.display =
@@ -241,6 +246,51 @@ test("Item 36 PR 3 unit (CI-always): query-only routes, subpath nav safety & pol
   }
 });
 
+test("Item 36 PR 3 API (CI-always): presenter-drive refuses without browser / in Follow mode", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-pres-bapi-"));
+  const cfg = defaultConfig(root);
+  cfg.root = root;
+  cfg.panelPort = 0;
+  const proj = ensureProject(root, {
+    project: "bapi",
+    appName: "App",
+    appUrl: "http://127.0.0.1:4270/",
+  });
+  writeStoryboard(
+    proj.dir,
+    [
+      "version: 1",
+      "start_url: http://127.0.0.1:4270/",
+      "scenes:",
+      "  - id: s1",
+      '    title: "S1"',
+      "    steps:",
+      '      - { do: click, target: { role: button, name: "Go" }, mark: go }',
+    ].join("\n"),
+  );
+  const rt = new Runtime(() => cfg);
+  rt.setActiveProject(proj.slug);
+  try {
+    const panel = await rt.ensurePanel();
+    const base = `http://127.0.0.1:${panel.port}`;
+    const auth = { authorization: `Bearer ${panel.token}`, "content-type": "application/json" };
+    await fetch(`${base}/api/presenter-start`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ project: proj.slug, mode: "follow" }),
+    });
+    const drvRes = await fetch(`${base}/api/presenter-drive`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ project: proj.slug }),
+    });
+    assert.equal(drvRes.status, 400);
+  } finally {
+    await rt.shutdown().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test(
   "Item 36 PR 3 Chromium E2E: Follow-only clean geometry + Undo, Drive serialization + policy/safety + closed shadow + multi-tab browser teardown",
   { skip: !browserType && "needs Playwright Chromium", timeout: 120_000 },
@@ -252,56 +302,72 @@ test(
     cfg.root = root;
     cfg.panelPort = 0;
 
-    const proj = ensureProject(root, {
-      project: "spa-pres",
-      appName: "PaperGrid",
-      appUrl: spa.url,
-    });
-    // Per-app policy.json blocking "Custom Secret Action" (verifies P0-1 policy enforcement!)
-    fs.writeFileSync(
-      path.join(appDir(root, proj.app.slug), "policy.json"),
-      JSON.stringify({ allow: [], deny: ["custom secret action"], allowOrigins: [] }),
-    );
-    writeStoryboard(
-      proj.dir,
-      [
-        "version: 1",
-        'title: "PaperGrid Follow & Drive Demo"',
-        `start_url: ${spa.url}`,
-        "scenes:",
-        "  - id: 01-setup",
-        '    title: "Select Preset & Title"',
-        "    time: 20s",
-        "    steps:",
-        '      - { do: click, target: { role: button, name: "Device preset" }, mark: preset }',
-        '      - { do: type, target: { label: "Planner subtitle" }, text: "Q3 Engineering Focus", clear: true, mark: titled }',
-        "  - id: 02-grid",
-        '    title: "Verify 227 PPI Grid"',
-        "    time: 15s",
-        "    steps:",
-        '      - { do: wait, for: { text: "227 PPI Grid Ready" }, timeout: 5s, mark: grid }',
-        "  - id: 03-query",
-        '    title: "Query Route Details"',
-        "    time: 15s",
-        `    deep_link: ${spa.url}?tab=details`,
-        "    steps:",
-        '      - { do: hover, target: { role: link, name: "Go Export" }, mark: details }',
-        "  - id: 04-policy",
-        '    title: "Per-App Policy Check"',
-        "    time: 10s",
-        "    steps:",
-        '      - { do: click, target: { role: button, name: "Custom Secret Action" }, mark: custom }',
-        "  - id: 05-danger",
-        '    title: "Built-In Safety Gate Check"',
-        "    time: 10s",
-        "    steps:",
-        '      - { do: click, target: { role: button, name: "Delete account" }, mark: danger }',
-      ].join("\n"),
-    );
-
-    const rt = new Runtime(() => cfg);
-    rt.setActiveProject(proj.slug);
+    let rt: Runtime | undefined;
     try {
+      const proj = ensureProject(root, {
+        project: "spa-pres",
+        appName: "PaperGrid",
+        appUrl: spa.url,
+      });
+      // Per-app policy.json blocking "Custom Secret Action" (verifies P0-1 policy enforcement!)
+      fs.writeFileSync(
+        path.join(appDir(root, proj.app.slug), "policy.json"),
+        JSON.stringify({ allow: [], deny: ["custom secret action"], allowOrigins: [] }),
+      );
+      writeStoryboard(
+        proj.dir,
+        [
+          "version: 1",
+          'title: "PaperGrid Follow & Drive Demo"',
+          `start_url: ${spa.url}`,
+          "scenes:",
+          "  - id: 01-setup",
+          '    title: "Select Preset & Title"',
+          "    time: 20s",
+          "    steps:",
+          '      - { do: click, target: { role: button, name: "Device preset" }, mark: preset }',
+          '      - { do: type, target: { label: "Planner subtitle" }, text: "Q3 Engineering Focus", clear: true, mark: titled }',
+          "  - id: 02-grid",
+          '    title: "Verify 227 PPI Grid"',
+          "    time: 15s",
+          "    steps:",
+          '      - { do: wait, for: { text: "227 PPI Grid Ready" }, timeout: 5s, mark: grid }',
+          "  - id: 03-query",
+          '    title: "Query Route Details"',
+          "    time: 15s",
+          `    deep_link: ${spa.url}?tab=details`,
+          "    steps:",
+          '      - { do: hover, target: { role: link, name: "Go Export" }, mark: details }',
+          "  - id: 04-policy",
+          '    title: "Per-App Policy Check"',
+          "    time: 10s",
+          "    steps:",
+          '      - { do: click, target: { role: button, name: "Custom Secret Action" }, mark: custom }',
+          "  - id: 05-danger",
+          '    title: "Built-In Safety Gate Check"',
+          "    time: 10s",
+          "    steps:",
+          '      - { do: click, target: { role: button, name: "Delete account" }, mark: danger }',
+          "  - id: 06-opaque-live-label",
+          '    title: "Opaque CSS Target Live Inspection"',
+          "    time: 10s",
+          "    steps:",
+          '      - { do: click, target: { css: "#btn-opaque" }, mark: opaque }',
+          "  - id: 07-press-danger",
+          '    title: "Keyboard Enter Activation Safety"',
+          "    time: 10s",
+          "    steps:",
+          '      - { do: press, key: "Enter", mark: press-danger }',
+          "  - id: 08-targetless-clear",
+          '    title: "Targetless Clear & Type"',
+          "    time: 10s",
+          "    steps:",
+          '      - { do: type, text: "Targetless Replaced", clear: true, mark: tclear }',
+        ].join("\n"),
+      );
+
+      rt = new Runtime(() => cfg);
+      rt.setActiveProject(proj.slug);
       const panel = await rt.ensurePanel();
       const base = `http://127.0.0.1:${panel.port}`;
       const auth = { authorization: `Bearer ${panel.token}`, "content-type": "application/json" };
@@ -474,6 +540,59 @@ test(
       assert.equal(dangerRes.driveResult?.status, "blocked");
       assert.equal(await followPage.evaluate("window.__deleted"), false);
 
+      // P0-1 LIVE DOM INSPECTION: storyboard has ONLY `css: "#btn-opaque"` (zero denied words!),
+      // yet live `aria-label="Delete workspace permanently"` MUST be inspected & blocked BEFORE click!
+      const opaqueRes = (await (
+        await fetch(`${base}/api/presenter-nav`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ project: proj.slug, action: "goto_scene", sceneIndex: 5 }),
+        })
+      ).json()) as { driveResult?: { status: string; blockedReason?: string } };
+      assert.equal(
+        opaqueRes.driveResult?.status,
+        "blocked",
+        "live DOM aria-label caught on opaque CSS selector",
+      );
+      assert.equal(await followPage.evaluate("window.__opaqueDeleted"), false);
+
+      // P0-1 KEYBOARD ACTIVATION: focus `#btn-delete` then drive `press: "Enter"` -> blocked!
+      await followPage.locator("#btn-delete").focus();
+      const pressRes = (await (
+        await fetch(`${base}/api/presenter-nav`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ project: proj.slug, action: "goto_scene", sceneIndex: 6 }),
+        })
+      ).json()) as { driveResult?: { status: string; blockedReason?: string } };
+      assert.equal(pressRes.driveResult?.status, "blocked");
+      assert.match(pressRes.driveResult?.blockedReason ?? "", /keyboard activation/i);
+      assert.equal(await followPage.evaluate("window.__deleted"), false);
+
+      // P1-10 TARGETLESS CLEAR+TYPE: focus `#subtitle`, drive targetless `type` with `clear: true` -> replaces cleanly!
+      await followPage.locator("#subtitle").focus();
+      const tclearRes = (await (
+        await fetch(`${base}/api/presenter-nav`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ project: proj.slug, action: "goto_scene", sceneIndex: 7 }),
+        })
+      ).json()) as { driveResult?: { status: string } };
+      assert.equal(tclearRes.driveResult?.status, "ok");
+      assert.equal(await followPage.locator("#subtitle").inputValue(), "Targetless Replaced");
+
+      // Re-trigger blocked status and assert it survives `GET /api/presenter-state`!
+      await fetch(`${base}/api/presenter-nav`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ project: proj.slug, action: "goto_scene", sceneIndex: 4 }),
+      });
+      await fetch(`${base}/api/presenter-drive`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ project: proj.slug }),
+      });
+
       const stateAfterBlock = (await (
         await fetch(`${base}/api/presenter-state`, {
           headers: { authorization: `Bearer ${panel.token}` },
@@ -483,6 +602,26 @@ test(
         stateAfterBlock.browserStatus ?? "",
         /safety blocked/,
         "P1-6: blocked browserStatus survives GET /api/presenter-state",
+      );
+
+      // P1-5: Out-of-order overlay sync (ON immediately followed by OFF) leaves ZERO overlay host!
+      await fetch(`${base}/api/presenter-nav`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ project: proj.slug, action: "goto_scene", sceneIndex: 0 }),
+      });
+      const onSync = rt.presenter.navigate("set_overlays", { overlays: true });
+      assert.equal(onSync.overlays, true);
+      const p1 = rt.presenterBrowser.syncOverlay();
+      rt.presenter.navigate("set_overlays", { overlays: false });
+      const p2 = rt.presenterBrowser.syncOverlay();
+      await Promise.all([p1, p2]);
+      assert.equal(
+        await followPage.evaluate(
+          "Boolean(document.getElementById('__demo_rec_presenter_overlay__'))",
+        ),
+        false,
+        "P1-5: concurrent ON->OFF overlay sync leaves zero stale overlay host",
       );
 
       // P1-3: Open a 2nd tab, then close the managed page -> whole managed Chromium MUST disconnect (zero orphans)!
@@ -502,7 +641,7 @@ test(
       );
       assert.equal(rt.presenterBrowser.isOpen(), false);
     } finally {
-      await rt.shutdown().catch(() => {});
+      await rt?.shutdown().catch(() => {});
       await spa.close().catch(() => {});
       fs.rmSync(root, { recursive: true, force: true });
     }

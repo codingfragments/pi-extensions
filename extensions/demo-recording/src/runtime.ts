@@ -61,6 +61,8 @@ import { stageRoutes } from "./panel/stage-routes.ts";
 import { versionRoutes } from "./panel/version-routes.ts";
 import { voiceListRoutes } from "./panel/voice-list-routes.ts";
 import { voiceRoutes } from "./panel/voice-routes.ts";
+import { MacOsHotkeyDaemon } from "./presenter/hotkey-macos.ts";
+import { PresenterManager } from "./presenter/session.ts";
 import { resolvePresenterExportDir } from "./presenter/store.ts";
 import { appendProfile, profileEntryFromEvent } from "./profile/store.ts";
 import { ACTIVE_ENTRY } from "./projects/manage.ts";
@@ -268,6 +270,9 @@ export class Runtime {
   readonly jobs = new Jobs();
   /** What the user has allowed the Director to spend (P1a). */
   readonly grants = new GrantStore();
+  /** Server-owned live presenter companion session & macOS Carbon hotkey daemon (Item 36). */
+  readonly presenter: PresenterManager;
+  readonly presenterHotkeys = new MacOsHotkeyDaemon();
   /** What the Director is doing right now, from pi's events (P1a A2). */
   readonly director = new DirectorTracker((type, data, slug = this.activeSlug) =>
     this.bus.publish(type, data, slug),
@@ -282,6 +287,10 @@ export class Runtime {
   ) {
     this.resolve = resolve;
     this.agent = agent;
+    this.presenter = new PresenterManager(this.bus);
+    this.presenter.registerCleanup(async () => {
+      await this.presenterHotkeys.stop().catch(() => {});
+    });
     // The Director wrote a draft while a fix set waited for one: link them (P1c Q4), so the panel says "fixes from render vN"
     this.bus.subscribe((e) => {
       const stage = FIX_DRAFT_EVENTS[e.type];
@@ -368,8 +377,21 @@ export class Runtime {
       : undefined;
   }
 
+  /** Panel loopback nav URL & token for the local macOS Carbon hotkey helper (never logged or returned in API responses). */
+  presenterHotkeyTarget(): { navUrl: string; token: string } | undefined {
+    if (!this.panel) return undefined;
+    return {
+      navUrl: `http://127.0.0.1:${this.panel.port}/api/presenter-nav`,
+      token: this.panel.token,
+    };
+  }
+
   setActiveProject(slug: string | undefined): void {
+    const prev = this.activeSlug;
     this.activeSlug = slug;
+    if (prev && prev !== slug && this.presenter.active()?.deck.project === prev) {
+      void this.presenter.stop("system", { forceClearOnFlushError: true }).catch(() => {});
+    }
     if (slug)
       this.bus.publish(
         "project.active",
@@ -380,7 +402,7 @@ export class Runtime {
 
   /**
    * Make another project the active one (the Projects page; `/demo open` does the same from the chat). Refused while something of the active project is
-   * running (a job or a discovery session): switching under it would send its results to the wrong project.
+   * running (a job, a discovery session, or a live presenter session): switching under it would send its results to the wrong project.
    */
   switchProject(slug: string): ProjectHandle {
     const handle = openProject(this.getConfig().root, slug);
@@ -392,6 +414,9 @@ export class Runtime {
       );
     if (this.discovery && !this.discovery.isClosed)
       throw new Error(`a discovery session of "${this.activeSlug}" is open: close it first`);
+    const activePres = this.presenter.active();
+    if (this.activeSlug && activePres && activePres.deck.project === this.activeSlug)
+      throw new Error(`a live presenter session of "${this.activeSlug}" is active: stop it first`);
     this.setActiveProject(handle.slug);
     this.agent?.appendEntry?.(ACTIVE_ENTRY, { project: handle.slug });
     this.primeContext();
@@ -403,7 +428,11 @@ export class Runtime {
 
   /** The active project was deleted: there is none until one is opened. */
   clearActiveProject(): void {
+    const prev = this.activeSlug;
     this.activeSlug = undefined;
+    if (prev && this.presenter.active()?.deck.project === prev) {
+      void this.presenter.stop("system", { forceClearOnFlushError: true }).catch(() => {});
+    }
     this.agent?.appendEntry?.(ACTIVE_ENTRY, { project: null });
   }
 
@@ -866,6 +895,8 @@ export class Runtime {
 
   async shutdown(): Promise<void> {
     this.abortAutopilot();
+    await this.presenter.stop("system").catch(() => {});
+    await this.presenterHotkeys.stop().catch(() => {});
     await this.jobs.cancelAll().catch(() => {});
     this.setStatus(undefined, true);
     await this.closeDiscovery().catch(() => {});

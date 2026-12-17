@@ -173,6 +173,30 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
     setCueV(nextCue);
   };
 
+  // Clean same-origin pop-out URL (NEVER puts `?token=` in URL — same-origin `window.open` inherits `sessionStorage`!)
+  const openPresenter = (layout) => {
+    if (!deckMatchesSelection || !deck || !data) return;
+    const baseParams = {
+      layout,
+      project: data.project,
+      sb: String(deck.storyboardVersion),
+      vo: String(deck.voVersion ?? 0),
+      cues: String(deck.polishedCueVersion ?? 0),
+    };
+    const popQs = new URLSearchParams({ popout: "1", ...baseParams });
+    const url = `${location.pathname}#/presenter?${popQs.toString()}`;
+    const features =
+      layout === "strip"
+        ? "popup=yes,width=1400,height=175,resizable=yes"
+        : "popup=yes,width=440,height=820,resizable=yes";
+    const win = window.open(url, `demo-rec-presenter-${layout}`, features);
+    if (!win) {
+      const tabQs = new URLSearchParams(baseParams);
+      location.hash = `#/presenter?${tabQs.toString()}`;
+      onClose?.();
+    }
+  };
+
   return html`<${Modal} title="Manual storybook & cue cards" size="large" onClose=${onClose}>
     <div class="ds-stack" data-storybook-modal>
       ${state.loading && !data ? html`<p class="ds-small ds-muted">Compiling presenter deck…</p>` : null}
@@ -241,6 +265,8 @@ export function StorybookExportModal({ storyboardVersion, onClose }) {
                 <label class="ds-row-flex ds-small"><input type="checkbox" checked=${wantHtml} onChange=${(e) => setWantHtml(e.target.checked)} /> Self-contained HTML (printable + inline screenshots)</label>
                 <label class="ds-row-flex ds-small"><input type="checkbox" checked=${wantMd} onChange=${(e) => setWantMd(e.target.checked)} /> Markdown + assets zip (Notion / Obsidian / Git)</label>
                 <span class="ds-grow"></span>
+                <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="open-presenter-strip" disabled=${!deckMatchesSelection} title="Pop out a ~15%-height wide teleprompter bar beside your recording window" onClick=${() => openPresenter("strip")}>Live presenter · Strip ↗</button>
+                <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="open-presenter-sidebar" disabled=${!deckMatchesSelection} title="Pop out a narrow vertical presenter sidebar" onClick=${() => openPresenter("sidebar")}>Sidebar ↗</button>
                 <button class="ds-btn ds-btn--primary" type="button" data-act="run-storybook-export" disabled=${busy || !deckMatchesSelection} onClick=${runExport}>
                   ${busy ? "Exporting…" : "Export storybook"}
                 </button>

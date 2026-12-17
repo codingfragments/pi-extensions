@@ -28,6 +28,10 @@ export function projectManageRoutes(rt: Runtime): {
       throw new Error(
         `a ${busy.kind} job of "${slug}" is running (${busy.id}): wait for it or cancel it before you ${what}`,
       );
+    if (rt.presenter.active()?.deck.project === slug)
+      throw new Error(
+        `a live presenter session of "${slug}" is active: stop it before you ${what}`,
+      );
   };
   const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
   return {
@@ -44,45 +48,49 @@ export function projectManageRoutes(rt: Runtime): {
         const h = rt.switchProject(slugOf(body));
         return { active: h.slug, phase: h.state.phase };
       },
-      "project-archive": async (body) => {
+      "project-archive": (body) => {
         const slug = slugOf(body);
-        notBusy(slug, "archive it");
-        const r = await archiveProject(root(), slug, {
-          withoutDrafts: body.withoutDrafts === true,
+        return rt.presenter.withLock(async () => {
+          notBusy(slug, "archive it");
+          const r = await archiveProject(root(), slug, {
+            withoutDrafts: body.withoutDrafts === true,
+          });
+          rt.bus.publish(
+            "project.archived",
+            {
+              project: slug,
+              file: r.file,
+              bytes: r.bytes,
+              files: r.files,
+              message: `archived ${slug}: ${r.files} files, ${mb(r.bytes)}`,
+            },
+            slug,
+          );
+          return r;
         });
-        rt.bus.publish(
-          "project.archived",
-          {
-            project: slug,
-            file: r.file,
-            bytes: r.bytes,
-            files: r.files,
-            message: `archived ${slug}: ${r.files} files, ${mb(r.bytes)}`,
-          },
-          slug,
-        );
-        return r;
       },
-      "project-delete": async (body) => {
+      "project-delete": (body) => {
         const slug = slugOf(body);
-        notBusy(slug, "delete it");
-        const wasActive = rt.activeProjectSlug === slug;
-        const r = await deleteProject(root(), slug, String(body.confirmName ?? ""), {
-          withoutDrafts: body.withoutDrafts === true,
+        return rt.presenter.withLock(async () => {
+          notBusy(slug, "delete it");
+          const wasActive = rt.activeProjectSlug === slug;
+          const r = await deleteProject(root(), slug, String(body.confirmName ?? ""), {
+            withoutDrafts: body.withoutDrafts === true,
+          });
+          if (wasActive) rt.clearActiveProject();
+          rt.bus.publish(
+            "project.deleted",
+            {
+              project: slug,
+              file: r.file,
+              bytes: r.bytes,
+              wasActive,
+              message: `deleted ${slug}; its zip: ${r.file}`,
+            },
+            wasActive ? undefined : rt.activeProjectSlug,
+          );
+          return { ...r, wasActive };
         });
-        if (wasActive) rt.clearActiveProject();
-        rt.bus.publish(
-          "project.deleted",
-          {
-            project: slug,
-            file: r.file,
-            bytes: r.bytes,
-            wasActive,
-            message: `deleted ${slug}; its zip: ${r.file}`,
-          },
-          wasActive ? undefined : rt.activeProjectSlug,
-        );
-        return { ...r, wasActive };
       },
     },
   };

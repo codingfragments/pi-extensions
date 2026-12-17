@@ -7,8 +7,10 @@
  */
 
 import { resolveBrand } from "../brand/brand.ts";
+import { hotkeySupportInfo } from "../presenter/hotkey-macos.ts";
 import { buildPresenterDeck, compatibleVoVersions } from "../presenter/model.ts";
 import { listPolishedCueVersions, polishPresenterDeck } from "../presenter/polish.ts";
+import type { PresenterMode, PresenterNavAction } from "../presenter/session.ts";
 import {
   type StorybookExportMeta,
   type StorybookFormat,
@@ -80,6 +82,25 @@ function exportWithUrls(
   };
 }
 
+const VALID_NAV_ACTIONS = new Set<PresenterNavAction>([
+  "next",
+  "prev",
+  "next_scene",
+  "prev_scene",
+  "goto_scene",
+  "goto_cue",
+  "toggle_pause",
+  "reset_timer",
+  "mark_cut",
+  "undo",
+  "set_mode",
+  "set_overlays",
+  "toggle_overlays",
+  "set_auto_proceed",
+]);
+
+const VALID_NAV_SOURCES = new Set(["ui", "hotkey", "webhook", "observer", "driver", "system"]);
+
 export function presenterRoutes(rt: Runtime): {
   get: Record<string, GetRoute>;
   post: Record<string, PostRoute>;
@@ -145,8 +166,174 @@ export function presenterRoutes(rt: Runtime): {
           canPolish: Boolean(rt.modelAccess),
         };
       },
+      "presenter-state": () => {
+        const p = rt.activeProject();
+        const support = hotkeySupportInfo();
+        const session = rt.presenter.active();
+        const port = rt.panelUrl ? new URL(rt.panelUrl).port : String(rt.getConfig().panelPort);
+        const webhookEndpoint = `http://127.0.0.1:${port}/api/presenter-nav`;
+        if (!p || !session || session.deck.project !== p.slug) {
+          return {
+            active: false,
+            project: p?.slug ?? null,
+            hotkeySupport: support,
+            webhookEndpoint,
+          };
+        }
+        session.setHotkeysActive(rt.presenterHotkeys.isRunning());
+        return {
+          ...session.snapshot(),
+          hotkeySupport: support,
+          webhookEndpoint,
+        };
+      },
     },
     post: {
+      "presenter-start": (body) => {
+        const sbV = parseStrictInt(body.storyboardVersion, "storyboardVersion");
+        const voV = parseStrictInt(body.voVersion, "voVersion", { allowZero: true });
+        const cueV = parseStrictInt(body.polishedCueVersion, "polishedCueVersion", {
+          allowZero: true,
+        });
+        let mode: PresenterMode = "follow";
+        if (body.mode !== undefined) {
+          if (body.mode !== "follow" && body.mode !== "drive") {
+            throw new Error('"mode" must be "follow" or "drive"');
+          }
+          mode = body.mode;
+        }
+        if (body.overlays !== undefined && typeof body.overlays !== "boolean") {
+          throw new Error('"overlays" must be a boolean');
+        }
+        if (body.autoProceed !== undefined && typeof body.autoProceed !== "boolean") {
+          throw new Error('"autoProceed" must be a boolean');
+        }
+        // Coordinated under `presenter.withLock` with project archive/delete so a presenter never starts mid-delete!
+        return rt.presenter.withLock(async () => {
+          const p = requireProject(body.project);
+          const cfg = rt.getConfig();
+          const aDir = appDir(cfg.root, p.app.slug);
+          const deck = buildPresenterDeck(p.dir, {
+            appDir: aDir,
+            storyboardVersion: sbV,
+            voVersion: voV,
+            polishedCueVersion: cueV,
+            projectSlug: p.slug,
+          });
+          const snap = await rt.presenter.startUnlocked({
+            projectDir: p.dir,
+            deck,
+            mode,
+            overlays: body.overlays === true,
+            autoProceed: body.autoProceed !== false,
+          });
+          return { ok: true, state: snap };
+        });
+      },
+      "presenter-stop": async (body) => {
+        requireProject(body.project);
+        const res = await rt.presenter.stop("ui");
+        return { ok: true, ...res };
+      },
+      "presenter-nav": (body) => {
+        const p = requireProject(body.project);
+        const session = rt.presenter.active();
+        if (!session || session.deck.project !== p.slug) {
+          throw new Error("no active presenter session for this project");
+        }
+        const action = body.action;
+        if (typeof action !== "string" || !VALID_NAV_ACTIONS.has(action as PresenterNavAction)) {
+          throw new Error(`unknown presenter action "${String(action)}"`);
+        }
+        const rawSource = typeof body.source === "string" ? body.source : "webhook";
+        const source = (VALID_NAV_SOURCES.has(rawSource) ? rawSource : "webhook") as
+          | "ui"
+          | "hotkey"
+          | "webhook"
+          | "observer"
+          | "driver"
+          | "system";
+        const sceneIndex =
+          body.sceneIndex !== undefined
+            ? parseStrictInt(body.sceneIndex, "sceneIndex", { allowZero: true })
+            : undefined;
+        const globalCueIndex =
+          body.globalCueIndex !== undefined
+            ? parseStrictInt(body.globalCueIndex, "globalCueIndex", { allowZero: true })
+            : undefined;
+        const snap = rt.presenter.navigate(action as PresenterNavAction, {
+          source,
+          ...(sceneIndex !== undefined ? { sceneIndex } : {}),
+          ...(globalCueIndex !== undefined ? { globalCueIndex } : {}),
+          ...(body.mode !== undefined ? { mode: body.mode as PresenterMode } : {}),
+          ...(body.overlays !== undefined ? { overlays: body.overlays as boolean } : {}),
+          ...(body.autoProceed !== undefined ? { autoProceed: body.autoProceed as boolean } : {}),
+          ...(typeof body.note === "string" ? { note: body.note } : {}),
+        });
+        return { ok: true, state: snap };
+      },
+      "presenter-hotkeys": async (body) => {
+        if (typeof body.enabled !== "boolean") {
+          throw new Error('"enabled" must be a boolean');
+        }
+        const wantEnabled = body.enabled;
+        return rt.presenter.withLock(async () => {
+          const p = requireProject(body.project);
+          const session = rt.presenter.active();
+          if (!session || session.deck.project !== p.slug) {
+            throw new Error("start a live presenter session before toggling global hotkeys");
+          }
+          if (!wantEnabled) {
+            await rt.presenterHotkeys.stop();
+            session.setHotkeysActive(false);
+            rt.bus.publish(
+              "presenter.hotkeys",
+              { enabled: false, by: "panel", message: "stopped presenter global hotkeys" },
+              p.slug,
+            );
+            rt.presenter.publishCurrent("presenter global hotkeys disabled");
+            return { ok: true, enabled: false };
+          }
+          const support = hotkeySupportInfo();
+          if (!support.available) {
+            throw new Error(support.reason ?? "global hotkeys are unavailable on this platform");
+          }
+          const target = rt.presenterHotkeyTarget();
+          if (!target) throw new Error("panel server is not running");
+          await rt.presenterHotkeys.start({
+            ...target,
+            onUnexpectedExit: (code, sig) => {
+              if (rt.presenter.active() !== session) return;
+              session.setHotkeysActive(false);
+              rt.bus.publish(
+                "presenter.hotkeys",
+                {
+                  enabled: false,
+                  unexpected: true,
+                  code,
+                  signal: sig,
+                  message: `presenter global hotkey helper exited unexpectedly (${code ?? sig ?? "exit"})`,
+                },
+                p.slug,
+              );
+              rt.presenter.publishCurrent("presenter global hotkeys exited unexpectedly");
+            },
+          });
+          // Re-verify session remained current across await
+          if (rt.presenter.active() !== session) {
+            await rt.presenterHotkeys.stop();
+            throw new Error("presenter session changed while enabling hotkeys");
+          }
+          session.setHotkeysActive(true);
+          rt.bus.publish(
+            "presenter.hotkeys",
+            { enabled: true, by: "panel", message: "started macOS presenter global hotkeys" },
+            p.slug,
+          );
+          rt.presenter.publishCurrent("presenter global hotkeys enabled");
+          return { ok: true, enabled: true, chords: support.chords };
+        });
+      },
       "presenter-polish": async (body, ctx) => {
         const p = requireProject(body.project);
         if (!rt.modelAccess) {

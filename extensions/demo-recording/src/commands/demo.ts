@@ -597,37 +597,46 @@ export async function cmdArchive(rt: Runtime, rest: string[], ctx: ExtensionComm
   if (!slug) return report(ctx, "no project: /demo archive <project>", "warning");
   const root = rt.getConfig().root;
   const busy = rt.activeProjectSlug === slug ? rt.jobs.running() : undefined;
-  if (busy)
-    return report(
-      ctx,
-      `a ${busy.kind} job of "${slug}" is running (${busy.id}): wait for it or cancel it first`,
-      "warning",
+  return rt.presenter.withLock(async () => {
+    const busy = rt.activeProjectSlug === slug ? rt.jobs.running() : undefined;
+    if (busy)
+      return report(
+        ctx,
+        `a ${busy.kind} job of "${slug}" is running (${busy.id}): wait for it or cancel it first`,
+        "warning",
+      );
+    if (rt.presenter.active()?.deck.project === slug)
+      return report(
+        ctx,
+        `a live presenter session of "${slug}" is active: stop it before archiving or deleting`,
+        "warning",
+      );
+    const opts = { withoutDrafts: flags.includes("--no-drafts") };
+    const wasActive = rt.activeProjectSlug === slug;
+    const r = del
+      ? await deleteProject(root, slug, slug, opts)
+      : await archiveProject(root, slug, opts);
+    if (del && wasActive) rt.clearActiveProject();
+    rt.bus.publish(
+      del ? "project.deleted" : "project.archived",
+      {
+        project: slug,
+        file: r.file,
+        bytes: r.bytes,
+        message: `${del ? "deleted" : "archived"} ${slug}: ${r.file}`,
+      },
+      del ? undefined : slug,
     );
-  const opts = { withoutDrafts: flags.includes("--no-drafts") };
-  const wasActive = rt.activeProjectSlug === slug;
-  const r = del
-    ? await deleteProject(root, slug, slug, opts)
-    : await archiveProject(root, slug, opts);
-  if (del && wasActive) rt.clearActiveProject();
-  rt.bus.publish(
-    del ? "project.deleted" : "project.archived",
-    {
-      project: slug,
-      file: r.file,
-      bytes: r.bytes,
-      message: `${del ? "deleted" : "archived"} ${slug}: ${r.file}`,
-    },
-    del ? undefined : slug,
-  );
-  const left = [
-    r.left.caches ? `${r.left.caches} cache item(s)` : "",
-    r.left.auth ? "the saved login of the app" : "",
-    r.left.drafts ? `${r.left.drafts} draft render folder(s)` : "",
-  ].filter(Boolean);
-  report(
-    ctx,
-    `${del ? "deleted" : "archived"} ${slug}: ${r.files} files, ${(r.bytes / 1024 / 1024).toFixed(1)} MB, read back and verified\n${r.file}${left.length ? `\nleft out: ${left.join(", ")}` : ""}${del ? `\nthe project folder is gone${wasActive ? "; there is no active project now (/demo open)" : ""}` : ""}`,
-  );
+    const left = [
+      r.left.caches ? `${r.left.caches} cache item(s)` : "",
+      r.left.auth ? "the saved login of the app" : "",
+      r.left.drafts ? `${r.left.drafts} draft render folder(s)` : "",
+    ].filter(Boolean);
+    report(
+      ctx,
+      `${del ? "deleted" : "archived"} ${slug}: ${r.files} files, ${(r.bytes / 1024 / 1024).toFixed(1)} MB, read back and verified\n${r.file}${left.length ? `\nleft out: ${left.join(", ")}` : ""}${del ? `\nthe project folder is gone${wasActive ? "; there is no active project now (/demo open)" : ""}` : ""}`,
+    );
+  });
 }
 
 /**

@@ -5,6 +5,13 @@ import type { BriefingSpec } from "./schema.ts";
 
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MiB per local image/video
 export const MAX_TOTAL_ATTACHMENTS_BYTES = 64 * 1024 * 1024; // 64 MiB total
+export const MAX_SNAPSHOT_BYTES = 12 * 1024 * 1024; // 12 MiB per baked annotated PNG snapshot
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+export function isPngBuffer(buf: Buffer): boolean {
+  return buf.length >= PNG_MAGIC.length && buf.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC);
+}
 
 const MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
@@ -231,7 +238,14 @@ export function bindAttachmentUrls(spec: BriefingSpec, briefingId: string): Brie
 }
 
 export function isValidAttachmentName(name: string): boolean {
-  return /^[a-f0-9]{16}\.(png|jpe?g|gif|webp|mp4|mov|webm)$/.test(name);
+  return (
+    /^[a-f0-9]{16}\.(png|jpe?g|gif|webp|mp4|mov|webm)$/.test(name) ||
+    /^annotated-[a-f0-9]{16}\.png$/.test(name)
+  );
+}
+
+export function isValidSnapshotName(name: string): boolean {
+  return /^annotated-[a-f0-9]{16}\.png$/.test(name);
 }
 
 export function mimeForAttachmentName(name: string): string | undefined {

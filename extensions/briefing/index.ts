@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -111,11 +111,41 @@ export function formatFeedbackForModel(
   }
 
   if (feedback.annotations.length > 0) {
-    lines.push("## Inline Comments");
+    lines.push("## Inline & Context-Rooted Comments");
     for (const ann of feedback.annotations) {
-      lines.push(`- **${ann.location}**`);
+      const ctxParts: string[] = [];
+      if (ann.context?.targetMode) ctxParts.push(ann.context.targetMode);
+      if (ann.context?.elementKind) ctxParts.push(ann.context.elementKind);
+      if (ann.context?.headingPath && ann.context.headingPath.length > 0) {
+        ctxParts.push(ann.context.headingPath.join(" > "));
+      }
+      const ctxLabel = ctxParts.length > 0 ? ` (${ctxParts.join(" · ")})` : "";
+      lines.push(`- **${ann.location}**${ctxLabel}`);
       lines.push(`  - Quote: "${ann.quote}"`);
+      if (ann.context?.surroundingText) {
+        lines.push(`  - Surrounding context: "${ann.context.surroundingText}"`);
+      }
       lines.push(`  - Comment: ${ann.comment}`);
+    }
+    lines.push("");
+  }
+
+  if (feedback.visualMarkups && feedback.visualMarkups.length > 0) {
+    lines.push("## Visual Markups (Images & Mermaid Diagrams)");
+    for (const vm of feedback.visualMarkups) {
+      const subject = vm.sourceAlt ? ` — ${vm.sourceAlt}` : "";
+      lines.push(`- **${vm.location}** [${vm.mediaKind}]${subject}`);
+      if (vm.annotatedImagePath) {
+        lines.push(`  - Annotated snapshot PNG: ${vm.annotatedImagePath}`);
+      }
+      for (const item of vm.items) {
+        const nodeMeta =
+          item.nodeLabel || item.nodeId
+            ? ` [node: ${item.nodeLabel ?? item.nodeId}${item.nodeId && item.nodeLabel ? ` (${item.nodeId})` : ""}]`
+            : "";
+        const commentText = item.comment || "(visual highlight without text)";
+        lines.push(`  - #${item.number} (${item.kind}, ${item.color})${nodeMeta}: ${commentText}`);
+      }
     }
     lines.push("");
   }
@@ -133,6 +163,37 @@ export function formatFeedbackForModel(
   lines.push(JSON.stringify({ status: "completed", briefingId, title, feedback }));
   lines.push("```");
   return lines.join("\n");
+}
+
+const MAX_INLINE_FEEDBACK_IMAGES = 6;
+const MAX_INLINE_IMAGE_BYTES = 6 * 1024 * 1024;
+
+export function buildFeedbackMessageContent(
+  briefingId: string,
+  title: string,
+  feedback: BriefingFeedback,
+):
+  | string
+  | Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> {
+  const text = formatFeedbackForModel(briefingId, title, feedback);
+  const markups = feedback.visualMarkups ?? [];
+  const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+
+  for (const vm of markups) {
+    if (images.length >= MAX_INLINE_FEEDBACK_IMAGES) break;
+    if (!vm.annotatedImagePath || !existsSync(vm.annotatedImagePath)) continue;
+    try {
+      const stat = statSync(vm.annotatedImagePath);
+      if (stat.size === 0 || stat.size > MAX_INLINE_IMAGE_BYTES) continue;
+      const data = readFileSync(vm.annotatedImagePath).toString("base64");
+      images.push({ type: "image", data, mimeType: "image/png" });
+    } catch {
+      // Best-effort inline image; path remains in text feedback.
+    }
+  }
+
+  if (images.length === 0) return text;
+  return [{ type: "text", text }, ...images];
 }
 
 export type BriefingExtensionDeps = {
@@ -238,7 +299,7 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       pi.sendMessage(
         {
           customType: FEEDBACK_MESSAGE_TYPE,
-          content: formatFeedbackForModel(id, title, feedback),
+          content: buildFeedbackMessageContent(id, title, feedback),
           display: true,
           details: { briefingId: id, title, status: "completed", feedback },
         },
@@ -399,6 +460,9 @@ export function createBriefingExtension(deps: BriefingExtensionDeps = {}) {
       }
       for (const a of feedback.annotations) {
         lines.push(`  ✎ [${a.location}] "${a.quote.slice(0, 60)}": ${a.comment}`);
+      }
+      for (const vm of feedback.visualMarkups ?? []) {
+        lines.push(`  🎨 [${vm.location}] ${vm.mediaKind} (${vm.items.length} markups)`);
       }
       for (const n of feedback.notes) {
         lines.push(`  § Note: ${n}`);

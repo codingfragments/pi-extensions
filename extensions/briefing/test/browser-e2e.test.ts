@@ -14,6 +14,7 @@ type PlaywrightLocator = {
   count(): Promise<number>;
   textContent(): Promise<string | null>;
   isVisible(): Promise<boolean>;
+  boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
   evaluate<T = unknown>(fn: (el: never) => T): Promise<T>;
 };
 
@@ -28,6 +29,12 @@ type PlaywrightPage = {
   textContent(selector: string): Promise<string | null>;
   evaluate<T = unknown>(fn: () => T): Promise<T>;
   locator(selector: string): PlaywrightLocator;
+  mouse: {
+    move(x: number, y: number): Promise<void>;
+    down(): Promise<void>;
+    up(): Promise<void>;
+    click(x: number, y: number): Promise<void>;
+  };
 };
 
 type PlaywrightModule = {
@@ -278,6 +285,113 @@ describe("Browser SPA end-to-end (Playwright)", () => {
         true,
         "Newer server-merged Option 1 must be visibly selected in Tab A UI",
       );
+
+      // 12. Visual Markup Editor (Image + Mermaid) & Context-Rooted Element Commenting E2E!
+      const tinyPngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAQklEQVR42u3PQQ0AAAwCoNm/9HI83BLk2gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwN4GD4AAAQ+kK6kAAAAASUVORK5CYII=";
+      const visualSpec = {
+        title: "Visual Markup & Element Comments",
+        goal: "Verify image markup, Mermaid node snap, baked PNG export, and element gutter comments.",
+        chunks: [
+          {
+            title: "Design Review",
+            mainPoint: "Inspect both the diagram and the mock screenshot below.",
+            keyPoints: ["First bullet item to comment on"],
+            details:
+              "### Architecture\n\n![Mockup screenshot](__BRIEFING_MEDIA__/abcdef0123456789.png)\n\n```mermaid\nflowchart LR\n  Client[Browser SPA] --> Hub[Local Hub]\n```",
+          },
+        ],
+      };
+      const rec3 = hub.store.create(visualSpec, {
+        sessionId: "e2e-visual",
+        harness: "pi",
+        attachments: [{ name: "abcdef0123456789.png", mime: "image/png", base64: tinyPngBase64 }],
+      });
+      const vPage = await context.newPage();
+      const vErrors: string[] = [];
+      vPage.on("pageerror", (err: Error) => vErrors.push(err.message));
+      await vPage.goto(`${hub.meta.origin}/briefing/${rec3.id}`, { waitUntil: "networkidle" });
+      await vPage.waitForSelector(".diagram-wrap svg", { timeout: 10_000 });
+      await vPage.waitForSelector(".image-markup-wrap img");
+
+      // 12a. Mark up the local image with a Box + comment and save baked PNG
+      await vPage.click(".image-markup-wrap .markup-open-btn");
+      await vPage.waitForSelector("#markup-modal:not(.hidden)");
+      await vPage.click("#markup-toolbar button[data-tool='box']");
+      const imgStage = await vPage.locator(".markup-stage-inner").boundingBox();
+      assert.ok(imgStage, "Image markup stage must have bounding box");
+      await vPage.mouse.move(imgStage.x + imgStage.width * 0.2, imgStage.y + imgStage.height * 0.2);
+      await vPage.mouse.down();
+      await vPage.mouse.move(imgStage.x + imgStage.width * 0.7, imgStage.y + imgStage.height * 0.7);
+      await vPage.mouse.up();
+      await vPage.waitForSelector(".markup-rail-textarea");
+      await vPage.fill(".markup-rail-textarea", "Tighten spacing inside this card");
+      await vPage.click("#btn-markup-save");
+      await vPage.waitForSelector("#markup-modal", { state: "hidden" });
+      const imgBadge = await vPage.textContent(".image-markup-wrap .markup-count-badge");
+      assert.equal(imgBadge, "1 markup");
+
+      // 12b. Mark up the Mermaid diagram using semantic Node snap and save baked PNG
+      await vPage.click(".diagram-wrap .markup-open-btn");
+      await vPage.waitForSelector("#markup-modal:not(.hidden)");
+      await vPage.waitForSelector(".markup-base-svg-host svg g.node");
+      const nodeBox = await vPage
+        .locator(".markup-base-svg-host svg g.node >> nth=0")
+        .boundingBox();
+      assert.ok(nodeBox, "Mermaid node must have bounding box");
+      await vPage.mouse.click(nodeBox.x + nodeBox.width / 2, nodeBox.y + nodeBox.height / 2);
+      await vPage.waitForSelector(".markup-rail-textarea");
+      await vPage.fill(".markup-rail-textarea", "Add SSE reconnect indicator here");
+      await vPage.click("#btn-markup-save");
+      await vPage.waitForSelector("#markup-modal", { state: "hidden" });
+      const mmdBadge = await vPage.textContent(".diagram-wrap .markup-count-badge");
+      assert.equal(mmdBadge, "1 markup");
+
+      // 12c. Leave a context-rooted whole-element comment via the gutter '+' button on a bullet item
+      await vPage.click(".key-points li .block-comment-btn");
+      await vPage.waitForSelector("#comment-popover:not(.hidden) textarea");
+      await vPage.fill("#comment-popover textarea", "Split this bullet into two criteria");
+      await vPage.click("#comment-popover .primary-btn");
+      await vPage.waitForSelector(".key-points li.has-block-comment");
+
+      // 12d. Wait for draft save, reload page, confirm markups & element comment persist!
+      await vPage.waitForFunction(
+        () => document.getElementById("sync-status")?.textContent === "Saved",
+      );
+      await vPage.reload({ waitUntil: "networkidle" });
+      await vPage.waitForSelector(".key-points li.has-block-comment");
+      assert.equal(await vPage.textContent(".image-markup-wrap .markup-count-badge"), "1 markup");
+      assert.equal(await vPage.textContent(".diagram-wrap .markup-count-badge"), "1 markup");
+
+      // 12e. Go to Review (verify annotated PNG thumbnails render!) and Submit
+      await vPage.click("#btn-next");
+      await vPage.waitForSelector(".review-markup-thumb");
+      const thumbCount = await vPage.locator(".review-markup-thumb").count();
+      assert.equal(
+        thumbCount,
+        2,
+        "Both image and Mermaid annotated PNG thumbnails must render on Review",
+      );
+      await vPage.click(".review-actions .primary-btn");
+      await vPage.waitForSelector("#status-banner:not(.hidden)");
+
+      const finalVisual = hub.store.get(rec3.id);
+      assert.equal(finalVisual?.status, "completed");
+      const visualFeedback = finalVisual?.feedback;
+      assert.ok(visualFeedback, "Visual feedback must exist");
+      assert.equal(visualFeedback.visualMarkups?.length, 2);
+      const imgMarkup = visualFeedback.visualMarkups?.find((m) => m.mediaKind === "image");
+      const mmdMarkup = visualFeedback.visualMarkups?.find((m) => m.mediaKind === "mermaid");
+      assert.ok(imgMarkup?.annotatedImagePath, "Image markup must have verified on-disk PNG");
+      assert.ok(mmdMarkup?.annotatedImagePath, "Mermaid markup must have verified on-disk PNG");
+      assert.equal(imgMarkup.items[0].kind, "box");
+      assert.equal(imgMarkup.items[0].comment, "Tighten spacing inside this card");
+      assert.equal(mmdMarkup.items[0].kind, "mermaid-node");
+      assert.ok(mmdMarkup.items[0].nodeLabel, "Mermaid node snap must capture nodeLabel");
+      assert.equal(visualFeedback.annotations.length, 1);
+      assert.equal(visualFeedback.annotations[0].context?.targetMode, "element");
+      assert.equal(visualFeedback.annotations[0].context?.elementKind, "list-item");
+      assert.deepEqual(vErrors, [], `Unexpected visual page errors: ${vErrors.join("; ")}`);
 
       await context.close();
     } finally {

@@ -5,7 +5,7 @@
     status: "active",
     feedback: null,
     step: 0, // 0..chunks.length-1 are chunks, chunks.length is review
-    draft: { revision: 0, step: 0, answers: {}, annotations: [], notes: [] },
+    draft: { revision: 0, step: 0, answers: {}, annotations: [], notes: [], markups: {} },
     localVersion: 0,
     syncedVersion: 0,
     renderGen: 0,
@@ -55,6 +55,9 @@
   const btnTheme = $("btn-theme");
   const hljsLight = $("hljs-theme-light");
   const hljsDark = $("hljs-theme-dark");
+  const markupEditor = window.BriefingMarkupEditor
+    ? window.BriefingMarkupEditor.create({ briefingId })
+    : null;
 
   // Theme
   const savedTheme =
@@ -71,6 +74,8 @@
       window.mermaid.initialize({
         startOnLoad: false,
         securityLevel: "strict",
+        htmlLabels: false,
+        flowchart: { htmlLabels: false },
         theme: theme === "dark" ? "dark" : "neutral",
       });
     }
@@ -96,6 +101,44 @@
 
   function localKey() {
     return `briefing-draft:${briefingId}`;
+  }
+
+  function activeMarkups() {
+    const map = state.draft.markups || {};
+    return Object.values(map).filter(
+      (m) => m && !m.deleted && Array.isArray(m.items) && m.items.length > 0,
+    );
+  }
+
+  function getMarkupForKey(mediaKey) {
+    const map = state.draft.markups || {};
+    const m = map[mediaKey];
+    return m && !m.deleted ? m : null;
+  }
+
+  function saveVisualMarkup(result) {
+    if (!state.draft.markups) state.draft.markups = {};
+    state.draft.markups[result.mediaKey] = result;
+    scheduleDraftSave();
+    renderSidebar();
+    if (state.step === state.spec.chunks.length) {
+      renderCurrentScreen();
+    } else {
+      updateMediaMarkupBadges();
+    }
+  }
+
+  function updateMediaMarkupBadges() {
+    for (const host of document.querySelectorAll("[data-media-key]")) {
+      const key = host.dataset.mediaKey;
+      const existing = getMarkupForKey(key);
+      const badge = host.querySelector(".markup-count-badge");
+      if (badge) {
+        const count = existing ? existing.items.length : 0;
+        badge.textContent = count === 1 ? "1 markup" : `${count} markups`;
+        badge.classList.toggle("hidden", count === 0);
+      }
+    }
   }
 
   function setSyncText(text, isError) {
@@ -194,6 +237,13 @@
     }
 
     // 3. Mermaid, Vega-Lite, and Highlight.js code blocks
+    const sectionIdx =
+      container.dataset.sectionIndex !== undefined
+        ? Number(container.dataset.sectionIndex)
+        : undefined;
+    const regionLocation = container.dataset.location || "Briefing";
+    let mermaidIdx = 0;
+
     const codeBlocks = Array.from(container.querySelectorAll("pre > code"));
     for (let i = 0; i < codeBlocks.length; i++) {
       const codeEl = codeBlocks[i];
@@ -202,11 +252,23 @@
       const source = codeEl.textContent || "";
 
       if (cls.includes("language-mermaid") && window.mermaid) {
+        const mKey = `mermaid:${sectionIdx ?? "ctx"}:${mermaidIdx}`;
+        mermaidIdx += 1;
         const wrap = el("div", "diagram-wrap");
+        wrap.dataset.mediaKey = mKey;
         const target = el("div", "mermaid-host");
-        const expandBtn = el("button", "ghost-btn diagram-expand-btn", "Expand");
+        const bar = el("div", "media-action-bar");
+        const countBadge = el("span", "markup-count-badge hidden", "");
+        const markupBtn = el("button", "ghost-btn markup-open-btn", "Markup");
+        markupBtn.type = "button";
+        const expandBtn = el("button", "ghost-btn", "Expand");
         expandBtn.type = "button";
-        wrap.appendChild(expandBtn);
+        bar.appendChild(countBadge);
+        if (state.status === "active" && markupEditor) {
+          bar.appendChild(markupBtn);
+        }
+        bar.appendChild(expandBtn);
+        wrap.appendChild(bar);
         wrap.appendChild(target);
         pre.replaceWith(wrap);
         try {
@@ -216,6 +278,19 @@
           expandBtn.addEventListener("click", () => {
             diagramModalBody.innerHTML = rendered.svg;
             diagramModal.classList.remove("hidden");
+          });
+          markupBtn.addEventListener("click", () => {
+            const existing = getMarkupForKey(mKey);
+            markupEditor.open({
+              mediaKey: mKey,
+              mediaKind: "mermaid",
+              location: `${regionLocation} — Mermaid diagram`,
+              sectionIndex: sectionIdx,
+              mermaidSource: source,
+              svgMarkup: rendered.svg,
+              initialItems: existing ? existing.items : [],
+              onSave: saveVisualMarkup,
+            });
           });
         } catch (err) {
           target.appendChild(el("p", "error-text", `Mermaid render error: ${String(err)}`));
@@ -254,6 +329,53 @@
         }
       }
     }
+
+    // 4. Wrap inline images with Markup popup trigger & badge
+    const imgs = Array.from(container.querySelectorAll("img"));
+    imgs.forEach((img, imgIdx) => {
+      if (img.closest(".image-markup-wrap")) return;
+      const src = img.getAttribute("src") || "";
+      const alt = img.getAttribute("alt") || "";
+      const iKey = `image:${sectionIdx ?? "ctx"}:${imgIdx}:${src.slice(-24)}`;
+      const wrap = el("div", "image-markup-wrap");
+      wrap.dataset.mediaKey = iKey;
+      const bar = el("div", "media-action-bar");
+      const countBadge = el("span", "markup-count-badge hidden", "");
+      bar.appendChild(countBadge);
+
+      const openImageEditor = () => {
+        if (state.status !== "active" || !markupEditor) return;
+        const existing = getMarkupForKey(iKey);
+        markupEditor.open({
+          mediaKey: iKey,
+          mediaKind: "image",
+          location: `${regionLocation} — Image${alt ? `: ${alt}` : ""}`,
+          sectionIndex: sectionIdx,
+          sourceAlt: alt || undefined,
+          sourceSrc: src,
+          initialItems: existing ? existing.items : [],
+          onSave: saveVisualMarkup,
+        });
+      };
+
+      if (state.status === "active" && markupEditor) {
+        const markupBtn = el("button", "ghost-btn markup-open-btn", "Markup");
+        markupBtn.type = "button";
+        markupBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          openImageEditor();
+        });
+        bar.appendChild(markupBtn);
+        img.title = "Click to mark up this image";
+        img.addEventListener("click", openImageEditor);
+      }
+
+      img.parentNode.insertBefore(wrap, img);
+      wrap.appendChild(img);
+      wrap.appendChild(bar);
+    });
+
+    updateMediaMarkupBadges();
   }
 
   // Draft persistence (localStorage + debounced server PUT with timestamp merge)
@@ -294,6 +416,17 @@
       }
     }
 
+    const markups = { ...(base.markups || {}) };
+    if (incoming?.markups && typeof incoming.markups === "object") {
+      for (const [k, val] of Object.entries(incoming.markups)) {
+        if (!val || typeof val !== "object") continue;
+        const prev = markups[k];
+        if (!prev || (val.updatedAt || 0) >= (prev.updatedAt || 0)) {
+          markups[k] = { ...val, mediaKey: k };
+        }
+      }
+    }
+
     return {
       revision: Math.max(base.revision || 0, incoming?.revision || 0),
       step:
@@ -305,6 +438,7 @@
       answers,
       annotations: Array.from(annMap.values()),
       notes: Array.from(noteMap.values()),
+      markups,
     };
   }
 
@@ -332,6 +466,7 @@
     if (reviewSummaryHost) {
       populateReviewSummaryBlocks(reviewSummaryHost);
     }
+    updateMediaMarkupBadges();
   }
 
   function populateReviewSummaryBlocks(host) {
@@ -364,19 +499,59 @@
 
     // Inline comments summary
     const cBlock = el("div", "review-block");
-    cBlock.appendChild(el("h3", "", `Inline comments (${payload.annotations.length})`));
+    cBlock.appendChild(el("h3", "", `Inline & element comments (${payload.annotations.length})`));
     if (payload.annotations.length === 0) {
       cBlock.appendChild(el("p", "muted", "No inline comments."));
     } else {
       for (const a of payload.annotations) {
         const item = el("div", "review-item");
-        item.appendChild(el("strong", "", a.location));
+        const head = el("div");
+        head.appendChild(el("strong", "", a.location));
+        if (a.context?.elementKind) {
+          head.appendChild(
+            el("span", "context-tag-chip", `${a.context.targetMode}: ${a.context.elementKind}`),
+          );
+        }
+        item.appendChild(head);
         item.appendChild(el("div", "comment-quote-mini", `“${a.quote}”`));
         item.appendChild(el("div", "", a.comment));
         cBlock.appendChild(item);
       }
     }
     host.appendChild(cBlock);
+
+    // Visual markups summary
+    const vms = payload.visualMarkups || [];
+    if (vms.length > 0) {
+      const mBlock = el("div", "review-block");
+      mBlock.appendChild(el("h3", "", `Visual markups (${vms.length})`));
+      for (const vm of vms) {
+        const item = el("div", "review-item");
+        item.appendChild(
+          el("strong", "", `${vm.location} [${vm.mediaKind}] (${vm.items.length} markups)`),
+        );
+        const previewUrl =
+          vm.annotatedImageUrl ||
+          (vm.annotatedImageName
+            ? `/briefing/${encodeURIComponent(briefingId)}/media/${encodeURIComponent(vm.annotatedImageName)}`
+            : null);
+        if (previewUrl) {
+          const thumb = document.createElement("img");
+          thumb.className = "review-markup-thumb";
+          thumb.alt = `Annotated ${vm.mediaKind}`;
+          thumb.src = previewUrl;
+          item.appendChild(thumb);
+        }
+        for (const it of vm.items) {
+          const label = it.nodeLabel ? ` [${it.nodeLabel}]` : "";
+          item.appendChild(
+            el("div", "", `#${it.number} (${it.kind})${label}: ${it.comment || "(highlight)"}`),
+          );
+        }
+        mBlock.appendChild(item);
+      }
+      host.appendChild(mBlock);
+    }
 
     // Free-standing notes summary + quick add
     const nBlock = el("div", "review-block");
@@ -449,6 +624,7 @@
           answers: state.draft.answers,
           annotations: state.draft.annotations,
           notes: state.draft.notes,
+          markups: state.draft.markups || {},
         });
         // Merge server response with any newer local edits made while PUT was in flight
         state.draft = mergeDraftSnapshots(data.draft, state.draft);
@@ -457,6 +633,7 @@
           answers: state.draft.answers,
           annotations: state.draft.annotations,
           notes: state.draft.notes,
+          markups: state.draft.markups || {},
         });
         if (beforeJson !== afterJson) {
           syncVisibleControlsFromDraft();
@@ -571,21 +748,167 @@
     }
   }
 
+  // Context-rooted element helpers & gutter commenting
+  function classifyElementKind(node) {
+    if (!node || !node.tagName) return "text";
+    if (node.classList.contains("main-point")) return "callout";
+    if (node.classList.contains("remember-box")) return "remember";
+    const tag = node.tagName.toLowerCase();
+    if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4") return "heading";
+    if (tag === "li") return "list-item";
+    if (tag === "tr") return "table-row";
+    if (tag === "pre") return "code-block";
+    if (tag === "p") return "paragraph";
+    return tag;
+  }
+
+  function collectHeadingPath(regionEl, targetEl) {
+    const path = [];
+    const loc = regionEl.dataset.location;
+    if (loc) path.push(loc);
+    const headings = Array.from(regionEl.querySelectorAll("h2, h3, h4"));
+    let latestH2 = null;
+    let latestH3 = null;
+    for (const h of headings) {
+      if (h === targetEl) break;
+      const pos = h.compareDocumentPosition(targetEl);
+      // h precedes targetEl
+      if (!(pos & Node.DOCUMENT_POSITION_FOLLOWING)) break;
+      const txt = (h.textContent || "").replace(/^\+\s*/, "").trim();
+      if (!txt) continue;
+      const lvl = h.tagName.toLowerCase();
+      if (lvl === "h2") {
+        latestH2 = txt;
+        latestH3 = null;
+      } else if (lvl === "h3") {
+        latestH3 = txt;
+      }
+    }
+    if (latestH2 && !path.includes(latestH2)) path.push(latestH2);
+    if (latestH3 && !path.includes(latestH3)) path.push(latestH3);
+    return path.slice(0, 6);
+  }
+
+  function cleanBlockText(node) {
+    const clone = node.cloneNode(true);
+    for (const b of clone.querySelectorAll(".block-comment-btn, .media-action-bar")) {
+      b.remove();
+    }
+    return (clone.textContent || "").replace(/\s+/g, " ").trim();
+  }
+
+  function buildSurroundingContext(blockEl, targetMode, quote) {
+    if (targetMode === "selection" && blockEl) {
+      const text = cleanBlockText(blockEl);
+      if (text && text !== quote) return text.slice(0, 400);
+    }
+    if (!blockEl) return undefined;
+    const parts = [];
+    if (blockEl.previousElementSibling) {
+      const prev = cleanBlockText(blockEl.previousElementSibling).slice(0, 180);
+      if (prev) parts.push(`Before: ${prev}`);
+    }
+    if (blockEl.nextElementSibling) {
+      const next = cleanBlockText(blockEl.nextElementSibling).slice(0, 180);
+      if (next) parts.push(`After: ${next}`);
+    }
+    return parts.length > 0 ? parts.join(" | ").slice(0, 500) : undefined;
+  }
+
+  function decorateCommentableBlocks(container, regionId, sectionIndex) {
+    const selector = ".main-point, .remember-box, h2, h3, h4, p, li, tr, pre";
+    const candidates = Array.from(container.querySelectorAll(selector));
+    let blockIdx = 0;
+
+    for (const node of candidates) {
+      // Skip elements nested inside an already-decorated callout/remember/pre/diagram/chart
+      if (node.closest(".diagram-wrap, .chart-wrap, .question-card")) continue;
+      if (node.parentElement?.closest(".main-point, .remember-box, pre, li, tr")) {
+        continue;
+      }
+      if (node.tagName.toLowerCase() === "tr" && node.closest("thead")) continue;
+      const text = cleanBlockText(node);
+      if (!text) continue;
+
+      const elementId = `${regionId}:${sectionIndex ?? "ctx"}:${blockIdx}`;
+      blockIdx += 1;
+      node.classList.add("commentable-block");
+      node.dataset.blockId = elementId;
+      node.dataset.elementKind = classifyElementKind(node);
+
+      const blockComments = activeAnnotations().filter((a) => a.elementId === elementId);
+      if (blockComments.length > 0) {
+        node.classList.add("has-block-comment");
+      }
+
+      if (state.status !== "active" && blockComments.length === 0) continue;
+
+      const btn = el("button", `block-comment-btn${blockComments.length > 0 ? " has-count" : ""}`);
+      btn.type = "button";
+      // Render label via CSS ::before so zero text nodes are injected into region textContent!
+      btn.dataset.label = blockComments.length > 0 ? String(blockComments.length) : "+";
+      btn.title =
+        blockComments.length > 0
+          ? `${blockComments.length} comment(s) on this ${node.dataset.elementKind}`
+          : `Comment on this ${node.dataset.elementKind}`;
+      btn.setAttribute("aria-label", btn.title);
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const existing = activeAnnotations().filter((a) => a.elementId === elementId);
+        const openNew = () => {
+          const quote = text.slice(0, 1800);
+          const headingPath = collectHeadingPath(container, node);
+          const surroundingText = buildSurroundingContext(node, "element", quote);
+          openCommentComposer(
+            {
+              quote,
+              region: regionId,
+              location: container.dataset.location || "Briefing",
+              sectionIndex,
+              elementId,
+              rect: btn.getBoundingClientRect(),
+              context: {
+                targetMode: "element",
+                elementKind: node.dataset.elementKind,
+                ...(headingPath.length > 0 ? { headingPath } : {}),
+                ...(surroundingText ? { surroundingText } : {}),
+              },
+            },
+            null,
+          );
+        };
+        if (existing.length > 0) {
+          openAnnotationViewer(
+            existing[existing.length - 1],
+            btn,
+            state.status === "active" ? openNew : undefined,
+          );
+          return;
+        }
+        openNew();
+      });
+      node.prepend(btn);
+    }
+  }
+
   function applyHighlightsToRegion(container, regionId, sectionIndex) {
     const anns = activeAnnotations().filter((a) => {
       if (a.region !== regionId) return false;
+      if (a.elementId) return false; // Element-level comments use block markers instead of text range wrapping
       if (sectionIndex !== undefined && a.sectionIndex !== sectionIndex) return false;
       return true;
     });
-    if (anns.length === 0) return;
-    const fullText = container.textContent || "";
-    const positioned = anns
-      .map((ann) => ({ ann, start: findQuoteOffset(fullText, ann) }))
-      .filter((item) => item.start >= 0)
-      .sort((a, b) => b.start - a.start);
-    for (const { ann, start } of positioned) {
-      wrapTextRange(container, start, start + ann.quote.length, ann);
+    if (anns.length > 0) {
+      const fullText = container.textContent || "";
+      const positioned = anns
+        .map((ann) => ({ ann, start: findQuoteOffset(fullText, ann) }))
+        .filter((item) => item.start >= 0)
+        .sort((a, b) => b.start - a.start);
+      for (const { ann, start } of positioned) {
+        wrapTextRange(container, start, start + ann.quote.length, ann);
+      }
     }
+    decorateCommentableBlocks(container, regionId, sectionIndex);
   }
 
   // Selection comment UI
@@ -641,6 +964,13 @@
     const endOffset = resolvedStart + quote.length;
     const rect = range.getBoundingClientRect();
 
+    const anchorBlock =
+      startEl?.closest(".commentable-block") ||
+      startEl?.closest("p, li, tr, pre, h2, h3, h4, .main-point, .remember-box");
+    const elementKind = anchorBlock ? classifyElementKind(anchorBlock) : "text";
+    const headingPath = anchorBlock ? collectHeadingPath(regionStart, anchorBlock) : [];
+    const surroundingText = buildSurroundingContext(anchorBlock, "selection", quote);
+
     return {
       quote,
       region: regionStart.dataset.region || "chunk",
@@ -654,6 +984,12 @@
       prefix: fullText.slice(Math.max(0, resolvedStart - 32), resolvedStart),
       suffix: fullText.slice(endOffset, endOffset + 32),
       rect,
+      context: {
+        targetMode: "selection",
+        elementKind,
+        ...(headingPath.length > 0 ? { headingPath } : {}),
+        ...(surroundingText ? { surroundingText } : {}),
+      },
     };
   }
 
@@ -691,12 +1027,14 @@
           location: selInfo.location,
           sectionIndex: selInfo.sectionIndex,
           region: selInfo.region,
-          startOffset: selInfo.startOffset,
-          endOffset: selInfo.endOffset,
-          prefix: selInfo.prefix,
-          suffix: selInfo.suffix,
+          ...(selInfo.elementId ? { elementId: selInfo.elementId } : {}),
+          ...(selInfo.startOffset !== undefined ? { startOffset: selInfo.startOffset } : {}),
+          ...(selInfo.endOffset !== undefined ? { endOffset: selInfo.endOffset } : {}),
+          ...(selInfo.prefix !== undefined ? { prefix: selInfo.prefix } : {}),
+          ...(selInfo.suffix !== undefined ? { suffix: selInfo.suffix } : {}),
           quote: selInfo.quote,
           comment,
+          ...(selInfo.context ? { context: selInfo.context } : {}),
           updatedAt: Date.now(),
         });
       }
@@ -731,7 +1069,7 @@
     textarea.focus();
   }
 
-  function openAnnotationViewer(ann, anchorEl) {
+  function openAnnotationViewer(ann, anchorEl, onAddAnother) {
     closePopover();
     const quoteEl = el("p", "popover-quote", `“${ann.quote}”`);
     const commentEl = el("p", "", ann.comment);
@@ -739,6 +1077,15 @@
     commentEl.style.fontSize = "0.9rem";
 
     const actions = el("div", "popover-actions");
+    if (onAddAnother) {
+      const addBtn = el("button", "ghost-btn small", "+ Add");
+      addBtn.type = "button";
+      addBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onAddAnother();
+      });
+      actions.appendChild(addBtn);
+    }
     if (state.status === "active") {
       const editBtn = el("button", "ghost-btn small", "Edit");
       editBtn.type = "button";
@@ -984,7 +1331,8 @@
     // Notes list
     const notes = activeNotes();
     const anns = activeAnnotations();
-    const totalCount = notes.length + anns.length;
+    const markups = activeMarkups();
+    const totalCount = notes.length + anns.length + markups.length;
     sidebarBadge.textContent = String(totalCount);
     sidebarBadge.classList.toggle("hidden", totalCount === 0);
     notesCountBadge.textContent = String(notes.length);
@@ -1164,12 +1512,29 @@
       quote: a.quote,
       comment: a.comment,
       ...(a.target ? { target: a.target } : {}),
+      ...(a.context ? { context: a.context } : {}),
     }));
     const notes = activeNotes()
       .map((n) => n.text.trim())
       .filter(Boolean);
+    const visualMarkups = activeMarkups().map((m) => ({
+      location: m.location,
+      ...(m.sectionIndex !== undefined ? { sectionIndex: m.sectionIndex } : {}),
+      mediaKind: m.mediaKind,
+      mediaKey: m.mediaKey,
+      ...(m.sourceAlt ? { sourceAlt: m.sourceAlt } : {}),
+      ...(m.sourceSrc ? { sourceSrc: m.sourceSrc } : {}),
+      ...(m.mermaidSource ? { mermaidSource: m.mermaidSource } : {}),
+      ...(m.annotatedImageName ? { annotatedImageName: m.annotatedImageName } : {}),
+      items: m.items,
+    }));
 
-    return { questions, annotations, notes };
+    return {
+      questions,
+      annotations,
+      notes,
+      ...(visualMarkups.length > 0 ? { visualMarkups } : {}),
+    };
   }
 
   async function submitBriefing(submitBtn, errorTarget) {
@@ -1430,6 +1795,10 @@
     const inField = tag === "INPUT" || tag === "TEXTAREA" || ev.target?.isContentEditable;
 
     if (ev.key === "Escape") {
+      if (markupEditor?.isOpen()) {
+        markupEditor.close();
+        return;
+      }
       if (!commentPopover.classList.contains("hidden")) {
         closePopover();
         return;
@@ -1477,7 +1846,15 @@
       state.spec = data.spec;
       state.status = data.status;
       state.feedback = data.feedback || null;
-      state.draft = data.draft || { revision: 0, step: 0, answers: {}, annotations: [], notes: [] };
+      state.draft = data.draft || {
+        revision: 0,
+        step: 0,
+        answers: {},
+        annotations: [],
+        notes: [],
+        markups: {},
+      };
+      if (!state.draft.markups) state.draft.markups = {};
 
       // Merge any unsynced localStorage draft even when server revision is equal
       let restoredDirty = false;

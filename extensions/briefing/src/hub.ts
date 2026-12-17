@@ -21,6 +21,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import {
   type AttachmentPayload,
+  MAX_SNAPSHOT_BYTES,
   MAX_TOTAL_ATTACHMENTS_BYTES,
   mimeForAttachmentName,
 } from "./attachments.ts";
@@ -81,6 +82,11 @@ function buildAssetMap(): Map<string, AssetEntry> {
     map.set(name, { path: filePath, contentType });
   };
   register("page.css", join(UI_DIR, "page.css"), "text/css; charset=utf-8");
+  register(
+    "markup-editor.js",
+    join(UI_DIR, "markup-editor.js"),
+    "application/javascript; charset=utf-8",
+  );
   register("page.js", join(UI_DIR, "page.js"), "application/javascript; charset=utf-8");
   register(
     "marked.min.js",
@@ -578,6 +584,45 @@ export class BriefingHub {
             return;
           }
 
+          const snapshotMatch = pathname.match(/^\/api\/briefings\/([^/]+)\/markups\/snapshot$/);
+          if (snapshotMatch && method === "POST") {
+            const id = decodeURIComponent(snapshotMatch[1]);
+            const rec = store.get(id);
+            if (!rec) {
+              sendJson(res, 404, { error: "Briefing not found" });
+              return;
+            }
+            if (rec.status !== "active") {
+              sendJson(res, 409, {
+                error: `Briefing is already ${rec.status}`,
+                status: rec.status,
+              });
+              return;
+            }
+            const maxJsonBytes = Math.ceil((MAX_SNAPSHOT_BYTES * 4) / 3) + 64 * 1024;
+            const body = (await readJsonBody(req, maxJsonBytes)) as {
+              base64?: unknown;
+              dataUrl?: unknown;
+            };
+            const rawStr =
+              typeof body.base64 === "string"
+                ? body.base64
+                : typeof body.dataUrl === "string"
+                  ? body.dataUrl
+                  : "";
+            const cleaned = rawStr.replace(/^data:image\/png;base64,/i, "").trim();
+            if (!cleaned) {
+              throw new ValidationError("Snapshot base64 PNG data is required");
+            }
+            const buf = Buffer.from(cleaned, "base64");
+            const saved = store.saveSnapshot(id, buf);
+            sendJson(res, 201, {
+              name: saved.name,
+              url: `/briefing/${encodeURIComponent(id)}/media/${encodeURIComponent(saved.name)}`,
+            });
+            return;
+          }
+
           const apiBriefingMatch = pathname.match(
             /^\/api\/briefings\/([^/]+)(?:\/(draft|complete|cancel))?$/,
           );
@@ -630,7 +675,7 @@ export class BriefingHub {
                 return;
               }
               const body = await readJsonBody(req, MAX_SUBMISSION_BYTES);
-              const updated = store.complete(id, body);
+              const updated = store.complete(id, body, origin);
               sendJson(res, 200, {
                 briefingId: updated.id,
                 status: "completed",

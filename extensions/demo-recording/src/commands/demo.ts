@@ -39,6 +39,8 @@ import { formatDoctor, runDoctor } from "../doctor.ts";
 import { envNotice } from "../env-overrides.ts";
 import { runFeedbackCommand } from "../feedback/cli.ts";
 import { allowedMessage, deniedMessage } from "../grants.ts";
+import { buildPresenterDeck } from "../presenter/model.ts";
+import { type StorybookFormat, exportStorybook } from "../presenter/store.ts";
 import { formatProfile, profileProject } from "../profile/report.ts";
 import { ACTIVE_ENTRY, archiveProject, deleteProject } from "../projects/manage.ts";
 import { settleGrantQuestion } from "../question-flow.ts";
@@ -68,6 +70,7 @@ export const SUBCOMMANDS = [
   "discover",
   "voiceover",
   "render",
+  "presenter",
   "voices",
   "brand",
   "config",
@@ -94,6 +97,7 @@ const USAGE = [
   "/demo render                                    check the voice, synthesize, and render the edit (a draft)",
   "/demo render final|draft [brand …]              render a final (needs accepted annotations) or a draft — Render tab",
   "/demo render interactive [vN] [bundle|standalone|both]  build interactive HTML walkthrough for an existing final render",
+  "/demo presenter export [html|md|both] [vN]      export manual storybook (self-contained HTML and/or Markdown zip)",
   "/demo voices                                    list your ElevenLabs voices and pick one",
   "/demo brand [list | use <name> [--project] | new [zip/folder] | rerender [name]]  brand packages",
   "/demo config [show [prefix] | set <key> <value> [--project] | unset <key> [--project]]",
@@ -792,6 +796,114 @@ export function registerDemoCommand(pi: ExtensionAPI, rt: Runtime): void {
           case "allow":
           case "deny":
             return cmdAnswer(rt, sub, rest, ctx);
+          case "presenter": {
+            const p = rt.activeProject();
+            if (!p) return report(ctx, "no active project — run /demo open <project>", "warning");
+            const action = (rest[0] ?? "export").toLowerCase();
+            if (action !== "export") {
+              return report(ctx, "usage: /demo presenter export [html|md|both] [vN]", "warning");
+            }
+            if (rest.length > 3) {
+              return report(
+                ctx,
+                "too many arguments — usage: /demo presenter export [html|md|both] [vN]",
+                "warning",
+              );
+            }
+            const arg1 = rest[1]?.toLowerCase();
+            const arg2 = rest[2];
+            let formats: StorybookFormat[] = ["html", "md"];
+            let verRaw: string | undefined;
+            if (!arg1) {
+              formats = ["html", "md"];
+            } else if (arg1 === "html") {
+              formats = ["html"];
+              verRaw = arg2;
+            } else if (arg1 === "md" || arg1 === "markdown") {
+              formats = ["md"];
+              verRaw = arg2;
+            } else if (arg1 === "both") {
+              formats = ["html", "md"];
+              verRaw = arg2;
+            } else if (/^v?[1-9]\d*$/i.test(arg1)) {
+              if (arg2 !== undefined) {
+                return report(
+                  ctx,
+                  `unexpected argument "${arg2}" after version "${arg1}" — usage: /demo presenter export [html|md|both] [vN]`,
+                  "warning",
+                );
+              }
+              verRaw = arg1;
+            } else {
+              return report(
+                ctx,
+                `unknown format "${arg1}" — use html, md, or both (or a version like v2)`,
+                "warning",
+              );
+            }
+            let sbV: number | undefined;
+            if (verRaw !== undefined) {
+              const m = /^v?([1-9]\d*)$/i.exec(verRaw);
+              const parsed = m ? Number(m[1]) : Number.NaN;
+              if (!Number.isSafeInteger(parsed) || parsed < 1) {
+                return report(
+                  ctx,
+                  `invalid storyboard version "${verRaw}" — expected positive integer like v1`,
+                  "warning",
+                );
+              }
+              sbV = parsed;
+            }
+            const cfg = rt.getConfig();
+            const aDir = appDir(cfg.root, p.app.slug);
+            const deck = buildPresenterDeck(p.dir, {
+              appDir: aDir,
+              storyboardVersion: sbV,
+              projectSlug: p.slug,
+            });
+            let accentColor: string | undefined;
+            try {
+              accentColor = resolveBrand(cfg.root, cfg.brand).brand.colors.accent;
+            } catch {
+              // fallback accent
+            }
+            const meta = await exportStorybook(p.dir, deck, {
+              formats,
+              appDir: aDir,
+              accentColor,
+            });
+            rt.bus.publish(
+              "presenter.exported",
+              {
+                id: meta.id,
+                formats: meta.formats,
+                storyboardVersion: meta.storyboardVersion,
+                piiCount: meta.piiWarnings.length,
+                by: "cli",
+                message: `exported manual storybook ${meta.id} (${meta.formats.join(" + ")})`,
+              },
+              p.slug,
+            );
+            const lines = [
+              `Exported manual storybook ${meta.id} (storyboard v${meta.storyboardVersion}):`,
+              ...(meta.files.html
+                ? [
+                    `- HTML: ${path.join(p.dir, "presenter", "exports", meta.id, meta.files.html.name)}`,
+                  ]
+                : []),
+              ...(meta.files.mdZip
+                ? [
+                    `- Markdown zip: ${path.join(p.dir, "presenter", "exports", meta.id, meta.files.mdZip.name)}`,
+                  ]
+                : []),
+              ...(meta.piiWarnings.length
+                ? [
+                    `- ⚠ Privacy check: ${meta.piiWarnings.length} item(s) look like emails/tokens/IDs`,
+                  ]
+                : []),
+            ];
+            return report(ctx, lines.join("\n"), "info");
+          }
           case "profile": {
             const cfg = rt.getConfig();
             const slug = rest[0] ?? rt.activeProject()?.slug;

@@ -35,6 +35,7 @@ const MIME: Record<string, string> = {
   ".mp4": "video/mp4",
   ".vtt": "text/vtt; charset=utf-8",
   ".zip": "application/zip",
+  ".md": "text/markdown; charset=utf-8",
   ".srt": "application/x-subrip; charset=utf-8",
   ".wav": "audio/wav",
   ".json": "application/json; charset=utf-8",
@@ -71,6 +72,13 @@ export interface InteractiveTarget {
   slug: string;
 }
 
+export interface PresenterExportTarget {
+  /** Absolute canonical path to `<project>/presenter/exports/<exportId>`. */
+  dir: string;
+  /** Project slug (used for safe attachment filenames). */
+  slug: string;
+}
+
 export interface PanelOptions {
   bus: EventBus;
   /** Preferred port; 0 = ephemeral. Falls back to the next free ports. */
@@ -91,6 +99,8 @@ export interface PanelOptions {
     version: number,
     variantKey: string,
   ) => InteractiveTarget | undefined;
+  /** Resolver for sandboxed presenter storybook exports: GET /presenter-export/<cap>/<slug>/<exportId>/<file>. */
+  presenterExport?: (slug: string, exportId: string) => PresenterExportTarget | undefined;
   /** Override the token (tests). Defaults to 32 random bytes, hex. */
   token?: string;
 }
@@ -104,6 +114,15 @@ export function interactivePreviewCap(panelToken: string, projectSlug: string): 
   return crypto
     .createHmac("sha256", panelToken)
     .update(`interactive-preview-v1:${projectSlug}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/** Scoped 128-bit capability token for `/presenter-export/<cap>/<slug>/<exportId>/<file>`. */
+export function presenterExportCap(panelToken: string, projectSlug: string): string {
+  return crypto
+    .createHmac("sha256", panelToken)
+    .update(`presenter-export-v1:${projectSlug}`)
     .digest("hex")
     .slice(0, 32);
 }
@@ -466,6 +485,104 @@ function serveInteractive(
   }
 }
 
+function servePresenterExport(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  token: string,
+  resolver: PanelOptions["presenterExport"],
+): void {
+  try {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      sendJson(res, 405, { error: "method not allowed" });
+      return;
+    }
+    if (!resolver) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    // Exact 5-segment path: /presenter-export/<cap>/<slug>/<exportId>/<file>
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.length !== 5 || parts[0] !== "presenter-export") {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    const [, rawCap = "", rawSlug = "", rawExportId = "", rawFileName = ""] = parts;
+    let cap: string;
+    let slug: string;
+    let exportId: string;
+    let fileName: string;
+    try {
+      cap = decodeURIComponent(rawCap);
+      slug = decodeURIComponent(rawSlug);
+      exportId = decodeURIComponent(rawExportId);
+      fileName = decodeURIComponent(rawFileName);
+    } catch {
+      sendJson(res, 400, { error: "invalid path encoding" });
+      return;
+    }
+    if (!slug || !safeEqual(cap, presenterExportCap(token, slug))) {
+      sendJson(res, 401, { error: "unauthorized" });
+      return;
+    }
+    if (
+      fileName !== "storybook.html" &&
+      fileName !== "storybook.md" &&
+      fileName !== "storybook-md.zip"
+    ) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    const target = resolver(slug, exportId);
+    if (!target || !fs.existsSync(target.dir)) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    const realRoot = fs.realpathSync(target.dir);
+    const candidate = path.resolve(realRoot, fileName);
+    if (!candidate.startsWith(realRoot + path.sep) || !fs.existsSync(candidate)) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    const realFile = fs.realpathSync(candidate);
+    if (!realFile.startsWith(realRoot + path.sep) || !fs.statSync(realFile).isFile()) {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+    const ext = path.extname(realFile).toLowerCase();
+    const safeSlug = target.slug.replace(/[^a-zA-Z0-9._-]+/g, "-") || "demo";
+    const headers: Record<string, string> = {
+      "content-type": MIME[ext] ?? "application/octet-stream",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "content-length": String(fs.statSync(realFile).size),
+    };
+    if (ext === ".html") {
+      headers["content-security-policy"] =
+        "sandbox allow-scripts allow-downloads allow-modals; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'";
+      if (url.searchParams.get("download") === "1") {
+        headers["content-disposition"] =
+          `attachment; filename="${safeSlug}-${exportId}-storybook.html"`;
+      }
+    } else {
+      headers["content-disposition"] = `attachment; filename="${safeSlug}-${exportId}-${fileName}"`;
+    }
+    res.writeHead(200, headers);
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    pipeFileSafely(res, realFile);
+  } catch {
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: "failed to serve presenter export" });
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  }
+}
+
 function listen(server: http.Server, port: number): Promise<number> {
   return new Promise((resolve, reject) => {
     const onError = (err: Error) => {
@@ -496,6 +613,9 @@ export async function startPanel(opts: PanelOptions): Promise<PanelHandle> {
     if (url.pathname === "/api/health") return sendJson(res, 200, { ok: true });
     if (url.pathname.startsWith("/interactive/")) {
       return serveInteractive(req, res, url, token, () => boundPort, opts.interactive);
+    }
+    if (url.pathname.startsWith("/presenter-export/")) {
+      return servePresenterExport(req, res, url, token, opts.presenterExport);
     }
     if (url.pathname.startsWith("/media/")) {
       if (!safeEqual(tokenFrom(req, url), token))

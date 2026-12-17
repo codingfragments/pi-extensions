@@ -12,6 +12,7 @@ import { logoBugNote } from "./logo-bug-core.js";
 import { latestInteractiveEvent } from "./logview.js";
 import { quickRenderPlan, runOptionLabel } from "./render-core.js";
 import { formatRoute } from "./route.js";
+import { StorybookExportModal } from "./storybook-modal.js";
 import { StageSummary, VersionActions, runVersionAction, useHistory } from "./version-ui.js";
 
 const TYPES = ["zoom", "highlight", "spotlight", "callout", "chapter", "redact"];
@@ -845,6 +846,7 @@ export function Render({ events }) {
   const [kind, setKind] = useState("all");
   const [showGone, setShowGone] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
+  const [storybookOpen, setStorybookOpen] = useState(false);
   const [draftsOpen, setDraftsOpen] = useState(false);
   const [quickBusy, setQuickBusy] = useState(false);
   if (error) return html`<section class="card error">${error}</section>`;
@@ -919,6 +921,7 @@ export function Render({ events }) {
           title=${quick.blockedFinalWhy ? `${quick.summary} (final blocked: ${quick.blockedFinalWhy})` : `${quick.summary} — background engine job from Config (no LLM, no TTS)`}
           onClick=${startQuick}>${running ? "Rendering…" : quick.label}</button>
         <button class="ds-btn" type="button" data-act="new-render" aria-haspopup="dialog" aria-expanded=${newOpen} onClick=${() => setNewOpen(true)}>Custom render…</button>
+        <button class="ds-btn ds-btn--ghost" type="button" data-act="open-storybook" aria-haspopup="dialog" onClick=${() => setStorybookOpen(true)}>Storybook…</button>
       </span>
     </${StageSummary}>
     ${
@@ -937,6 +940,11 @@ export function Render({ events }) {
         ? html`<${Modal} title="Custom render" size="large" onClose=${() => setNewOpen(false)}>
             <div id="new-render"><${NewRender} data=${data} events=${events} onStarted=${reload} /></div>
           </${Modal}>`
+        : null
+    }
+    ${
+      storybookOpen
+        ? html`<${StorybookExportModal} onClose=${() => setStorybookOpen(false)} />`
         : null
     }
     ${data.renders.length ? null : html`<section class="card ds-stack"><p class="muted">No renders yet. Every sync edit makes a draft; use <strong>${quick.label}</strong> above for the configured defaults, or <strong>Custom render…</strong> to pick Draft/Final, brands, subtitles, or annotation types.</p>${quick.blockedFinalWhy ? html`<p class="ds-small ds-muted">Final render: ${quick.blockedFinalWhy}</p>` : null}</section>`}

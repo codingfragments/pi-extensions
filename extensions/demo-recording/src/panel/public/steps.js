@@ -94,6 +94,8 @@ export const STEPS = {
   "onboarding.finished": { class: "run-and-tell", tab: "project" },
   "onboarding.progress": { class: "progress" },
   "onboarding.requested": { class: "quiet" },
+  "presenter.exported": { class: "quiet" },
+  "presenter.polished": { class: "quiet" },
   "project.archived": { class: "quiet" },
   "project.created": { class: "quiet" },
   "project.deleted": { class: "quiet" },

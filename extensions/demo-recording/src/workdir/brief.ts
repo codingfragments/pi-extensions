@@ -211,7 +211,14 @@ export function setBriefFacts(brief: string, patch: BriefFacts): string {
       throw new Error(
         `unknown brief field "${key}" (known: ${BRIEF_FIELDS.map((x) => x.key).join(", ")})`,
       );
-    const value = (raw ?? "").replace(/\s*\n\s*/g, " ").trim();
+    const value =
+      key === "mustShow" || key === "mustAvoid"
+        ? (raw ?? "")
+            .split(/\r?\n/)
+            .map((line) => line.replace(/^\s*[-*•]\s*/, "").trim())
+            .filter(Boolean)
+            .join("; ")
+        : (raw ?? "").replace(/\s*\n\s*/g, " ").trim();
     const labels = [f.label, ...(f.aliases ?? [])];
     const hit = labels.map((l) => ({ l, m: lineRe(l).exec(text) })).find((x) => x.m);
     if (hit?.m) {
@@ -321,26 +328,46 @@ export interface BriefProseSection {
 }
 
 /**
+ * True ONLY when an entire prose section body is empty or a bare placeholder stub
+ * (never matches real prose that merely contains the word "todo" or italic emphasis).
+ */
+function isProsePlaceholder(body: string): boolean {
+  const t = body.trim();
+  if (!t) return true;
+  if (/^(?:_?TODO_?|TBD|N\/A|<[^>]+>)$/i.test(t)) return true;
+  if (/^_Anything the agent should know[^_]*_$/i.test(t)) return true;
+  return false;
+}
+
+/**
  * Extract all level-2 (`## Heading`) prose sections from `brief.md` (e.g. `## Background`,
- * `## Notes for discovery`) while ignoring placeholder-only sections.
+ * `## Notes for discovery`), tracking exact opening fence character & length (backticks or tildes)
+ * so fenced headings never split sections.
  */
 export function extractBriefProse(brief: string): BriefProseSection[] {
   const sections: BriefProseSection[] = [];
   const lines = brief.replace(/\r\n/g, "\n").split("\n");
   let current: { heading: string; lines: string[] } | undefined;
-  let inFence = false;
+  let fence: { ch: string; len: number } | undefined;
   for (const line of lines) {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
+    const fm = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fm) {
+      const ch = (fm[1] as string)[0] as string;
+      const len = (fm[1] as string).length;
+      if (!fence) {
+        fence = { ch, len };
+      } else if (fence.ch === ch && len >= fence.len && !(fm[2] as string).trim()) {
+        fence = undefined;
+      }
       if (current) current.lines.push(line);
       continue;
     }
-    if (!inFence) {
+    if (!fence) {
       const m = /^##[ \t]+(.+?)[ \t]*$/.exec(line);
       if (m) {
         if (current) {
           const body = current.lines.join("\n").trim();
-          if (body && !isPlaceholder(body)) {
+          if (!isProsePlaceholder(body)) {
             sections.push({ heading: current.heading, body });
           }
         }
@@ -352,7 +379,7 @@ export function extractBriefProse(brief: string): BriefProseSection[] {
   }
   if (current) {
     const body = current.lines.join("\n").trim();
-    if (body && !isPlaceholder(body)) {
+    if (!isProsePlaceholder(body)) {
       sections.push({ heading: current.heading, body });
     }
   }
@@ -364,10 +391,22 @@ export interface BriefResourceRef {
   ref: string;
 }
 
+/** Trim trailing punctuation from a URL while preserving balanced parentheses (e.g. Wikipedia links). */
+function cleanExtractedUrl(raw: string): string {
+  let u = raw.replace(/[.,;:!?'"`]+$/, "");
+  while (u.endsWith(")")) {
+    const opens = (u.match(/\(/g) ?? []).length;
+    const closes = (u.match(/\)/g) ?? []).length;
+    if (closes > opens) u = u.slice(0, -1).replace(/[.,;:!?'"`]+$/, "");
+    else break;
+  }
+  return u;
+}
+
 /**
  * Extract linked resources mentioned anywhere in `brief.md`:
- * - relative `context/...` paths (in backticks or markdown links), and
- * - `http://` / `https://` URLs (stripping trailing punctuation).
+ * - relative `context/...` paths (both backtick-delimited paths with spaces and bare tokens), and
+ * - `http://` / `https://` URLs (preserving balanced parentheses).
  */
 export function extractBriefResources(brief: string): BriefResourceRef[] {
   const out: BriefResourceRef[] = [];
@@ -381,17 +420,28 @@ export function extractBriefResources(brief: string): BriefResourceRef[] {
     out.push({ kind, ref: cleaned });
   };
 
-  // Relative `context/...` paths inside backticks, markdown links, or bare tokens
-  for (const m of brief.matchAll(
-    /(?:^|[\s(`"'[])(context\/[A-Za-z0-9._/@+-]+)(?=$|[\s)`"'\],;:!?])/g,
-  )) {
-    const p = (m[1] as string).replace(/[.,;:!?]+$/, "");
-    if (!p.includes("..")) add("file", p);
+  // 1. Explicitly backtick-delimited or markdown-link `context/...` paths (supports spaces in filenames!)
+  for (const m of brief.matchAll(/`(context\/[^`\r\n]+)`/g)) {
+    const p = (m[1] as string).trim().replace(/\\/g, "/");
+    if (p && !p.includes("..")) add("file", p);
+  }
+  for (const m of brief.matchAll(/\]\((context\/[^)\r\n]+)\)/g)) {
+    const p = (m[1] as string).trim().replace(/\\/g, "/");
+    if (p && !p.includes("..")) add("file", p);
   }
 
-  // `http(s)://...` URLs (never javascript:/data:/file:)
-  for (const m of brief.matchAll(/https?:\/\/[^\s<>()[\]"'`]+/g)) {
-    const u = (m[0] as string).replace(/[.,;:!?]+$/, "");
+  // 2. Bare `context/...` tokens outside backticks
+  const withoutBackticks = brief.replace(/`[^`\r\n]+`/g, " ");
+  for (const m of withoutBackticks.matchAll(
+    /(?:^|[\s("'[])(context\/[A-Za-z0-9._/@+-]+)(?=$|[\s)"'\],;:!?])/g,
+  )) {
+    const p = (m[1] as string).replace(/[.,;:!?]+$/, "");
+    if (p && !p.includes("..")) add("file", p);
+  }
+
+  // 3. `http(s)://...` URLs (never javascript:/data:/file:; preserves balanced parentheses)
+  for (const m of brief.matchAll(/https?:\/\/[^\s<>"'`[\]]+/g)) {
+    const u = cleanExtractedUrl(m[0] as string);
     try {
       const parsed = new URL(u);
       if (parsed.protocol === "http:" || parsed.protocol === "https:") add("url", u);

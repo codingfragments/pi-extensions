@@ -7,6 +7,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { lineDiff } from "../config-edit.ts";
 import type { DemoRecConfig } from "../config.ts";
 import { profileProject } from "../profile/report.ts";
@@ -81,21 +82,23 @@ const TEXT_RESOURCE_EXTS = new Set([
   ".ini",
   ".cfg",
 ]);
-const IMAGE_RESOURCE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+// Matches server.ts MEDIA_EXT image allowlist exactly (gif is NOT served by /media/ -> classified as binary).
+const IMAGE_RESOURCE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 const MAX_RESOURCE_PREVIEW_BYTES = 256 * 1024;
 
 export interface ProjectResourceItem {
   id: string;
   kind: "file" | "url";
-  /** Project-relative path (`context/...` or `brief.md`) for files, or full `http(s)://` URL. */
+  /** Project-relative path (`context/...`, `brief.md`, or other project-relative ref) or full `http(s)://` URL. */
   ref: string;
   label: string;
-  previewable: "text" | "image" | "binary" | "url";
+  previewable: "text" | "image" | "binary" | "url" | "external-file";
   bytes?: number;
   missing?: boolean;
   /** Where this resource was discovered: `context` folder, `brief` text, or active `input` ref. */
   sources: ("context" | "brief" | "input")[];
-  note?: string;
+  /** Every active input note citing this resource (preserves input ID + full text). */
+  notes?: { input: string; text: string }[];
 }
 
 function previewKindForExt(ext: string): "text" | "image" | "binary" {
@@ -105,9 +108,45 @@ function previewKindForExt(ext: string): "text" | "image" | "binary" {
   return "binary";
 }
 
+/** Canonical `<project>/context` directory ONLY when it exists and resolves strictly inside the canonical project dir. */
+function canonicalContextDir(
+  projectDir: string,
+): { projectReal: string; ctxReal: string } | undefined {
+  const projectReal = fs.realpathSync(projectDir);
+  const ctxDir = path.join(projectReal, "context");
+  if (!fs.existsSync(ctxDir)) return undefined;
+  const ctxReal = fs.realpathSync(ctxDir);
+  if (!ctxReal.startsWith(projectReal + path.sep) || !fs.statSync(ctxReal).isDirectory()) {
+    return undefined;
+  }
+  return { projectReal, ctxReal };
+}
+
+/** Single canonical enumerator of all regular files safely inside `<project>/context/`. */
+function listCanonicalContextFiles(projectDir: string): { path: string; bytes: number }[] {
+  const dirs = canonicalContextDir(projectDir);
+  if (!dirs) return [];
+  const { projectReal, ctxReal } = dirs;
+  const out: { path: string; bytes: number }[] = [];
+  for (const d of fs.readdirSync(ctxReal, { recursive: true, withFileTypes: true })) {
+    if (!d.isFile() && !d.isSymbolicLink()) continue;
+    const abs = path.join(d.parentPath ?? ctxReal, d.name);
+    try {
+      const real = fs.realpathSync(abs);
+      if (!real.startsWith(ctxReal + path.sep)) continue;
+      const st = fs.statSync(real);
+      if (!st.isFile()) continue;
+      out.push({ path: rel(projectReal, real), bytes: st.size });
+    } catch {
+      // skip broken or escaping symlinks
+    }
+  }
+  return out.sort((a, b) => a.path.localeCompare(b.path));
+}
+
 /**
  * Resolve a requested project-relative resource path safely: allows ONLY `brief.md` or a regular
- * file strictly inside `<project>/context/` (resolving realpath to block symlink escapes & `..`).
+ * file strictly inside the canonical `<project>/context/` directory.
  */
 export function resolveSafeResourceFile(
   projectDir: string,
@@ -122,7 +161,7 @@ export function resolveSafeResourceFile(
     const abs = path.join(projectReal, "brief.md");
     if (!fs.existsSync(abs)) throw new Error("brief.md does not exist");
     const real = fs.realpathSync(abs);
-    if (path.dirname(real) !== projectReal || !fs.statSync(real).isFile()) {
+    if (real !== abs || !fs.statSync(real).isFile()) {
       throw new Error("brief.md is not a valid file");
     }
     return { abs: real, relPath: "brief.md", bytes: fs.statSync(real).size, previewable: "text" };
@@ -130,9 +169,9 @@ export function resolveSafeResourceFile(
   if (!normalized.startsWith("context/")) {
     throw new Error('only "brief.md" and files under "context/" can be previewed');
   }
-  const ctxDir = path.join(projectReal, "context");
-  if (!fs.existsSync(ctxDir)) throw new Error(`resource "${normalized}" does not exist`);
-  const ctxReal = fs.realpathSync(ctxDir);
+  const dirs = canonicalContextDir(projectDir);
+  if (!dirs) throw new Error(`resource "${normalized}" does not exist`);
+  const { ctxReal } = dirs;
   const candidate = path.resolve(projectReal, normalized);
   if (!candidate.startsWith(ctxReal + path.sep) || !fs.existsSync(candidate)) {
     throw new Error(`resource "${normalized}" does not exist`);
@@ -150,7 +189,7 @@ export function resolveSafeResourceFile(
   };
 }
 
-/** Collect every linked resource of a project (`context/` files, `brief.md` refs/URLs, active input refs). */
+/** Collect every linked resource of a project (`context/` files, `brief.md` refs/URLs, ALL active source/asset input refs). */
 export function listProjectResources(
   projectDir: string,
   brief: string,
@@ -161,32 +200,18 @@ export function listProjectResources(
     if (!item.sources.includes(src)) item.sources.push(src);
   };
 
-  // 1. All regular files safely inside `<project>/context/`
-  const ctxDir = path.join(projectDir, "context");
-  if (fs.existsSync(ctxDir)) {
-    const projectReal = fs.realpathSync(projectDir);
-    const ctxReal = fs.realpathSync(ctxDir);
-    for (const d of fs.readdirSync(ctxReal, { recursive: true, withFileTypes: true })) {
-      if (!d.isFile() && !d.isSymbolicLink()) continue;
-      const abs = path.join(d.parentPath ?? ctxReal, d.name);
-      try {
-        const real = fs.realpathSync(abs);
-        if (!real.startsWith(ctxReal + path.sep) || !fs.statSync(real).isFile()) continue;
-        const relPath = rel(projectReal, real);
-        const key = `file:${relPath}`;
-        byKey.set(key, {
-          id: key,
-          kind: "file",
-          ref: relPath,
-          label: path.basename(relPath),
-          previewable: previewKindForExt(path.extname(relPath)),
-          bytes: fs.statSync(real).size,
-          sources: ["context"],
-        });
-      } catch {
-        // skip broken/escaping symlinks
-      }
-    }
+  // 1. All regular files safely inside `<project>/context/` (canonical enumerator)
+  for (const f of listCanonicalContextFiles(projectDir)) {
+    const key = `file:${f.path}`;
+    byKey.set(key, {
+      id: key,
+      kind: "file",
+      ref: f.path,
+      label: path.basename(f.path),
+      previewable: previewKindForExt(path.extname(f.path)),
+      bytes: f.bytes,
+      sources: ["context"],
+    });
   }
 
   // 2. Resources cited inside `brief.md`
@@ -219,24 +244,32 @@ export function listProjectResources(
     }
   }
 
-  // 3. Active source/asset input references
-  for (const inp of inputs) {
+  // 3. ALL active source/asset input references (newest-first deterministic order; preserves input IDs & full notes!)
+  const orderedInputs = [...inputs].reverse();
+  for (const inp of orderedInputs) {
     if (inp.outdated || (inp.kind !== "source" && inp.kind !== "asset")) continue;
     for (const rawRef of inp.refs ?? []) {
       const ref = rawRef.trim();
       if (!ref) continue;
       const isUrl = /^https?:\/\//i.test(ref);
-      const isCtxFile =
-        !isUrl && ref.replace(/\\/g, "/").startsWith("context/") && !ref.includes("..");
-      if (!isUrl && !isCtxFile) continue;
-      const kind: "file" | "url" = isUrl ? "url" : "file";
       const cleanRef = isUrl ? ref : ref.replace(/\\/g, "/");
+      const kind: "file" | "url" = isUrl ? "url" : "file";
       const key = `${kind}:${cleanRef}`;
       const existing = byKey.get(key);
+      const noteEntry = { input: inp.id, text: inp.text };
       if (existing) {
         addSource(existing, "input");
-        if (!existing.note && inp.text) existing.note = inp.text.slice(0, 140);
+        existing.notes = [...(existing.notes ?? []), noteEntry];
       } else {
+        const isCtx = cleanRef.startsWith("context/") && !cleanRef.includes("..");
+        const isBrief = cleanRef === "brief.md";
+        const previewable: ProjectResourceItem["previewable"] = isUrl
+          ? "url"
+          : isBrief
+            ? "text"
+            : isCtx
+              ? previewKindForExt(path.extname(cleanRef))
+              : "external-file";
         byKey.set(key, {
           id: key,
           kind,
@@ -244,16 +277,16 @@ export function listProjectResources(
           label: isUrl
             ? cleanRef.replace(/^https?:\/\//, "").slice(0, 72)
             : path.basename(cleanRef),
-          previewable: isUrl ? "url" : previewKindForExt(path.extname(cleanRef)),
-          ...(kind === "file" ? { missing: true } : {}),
+          previewable,
+          ...(isCtx ? { missing: true } : {}),
           sources: ["input"],
-          ...(inp.text ? { note: inp.text.slice(0, 140) } : {}),
+          notes: [noteEntry],
         });
       }
     }
   }
 
-  // Sort: files first (present before missing), then URLs, alphabetically within each group.
+  // Sort: previewable files first (present before missing), then non-previewable file refs, then URLs.
   return [...byKey.values()].sort((a, b) => {
     if (a.kind !== b.kind) return a.kind === "file" ? -1 : 1;
     if (Boolean(a.missing) !== Boolean(b.missing)) return a.missing ? 1 : -1;
@@ -394,14 +427,19 @@ export function projectRoutes(deps: ProjectRouteDeps): {
       /** Preview a single project resource (`brief.md` or a regular file under `context/`) in a modal popup. */
       resource: (q) => {
         const p = requireProject();
+        const wantProject = q.get("project")?.trim();
+        if (wantProject && wantProject !== p.slug) {
+          throw new Error(`active project changed to "${p.slug}" — refresh and reopen resource`);
+        }
         const reqPath = String(q.get("path") ?? "").trim();
         if (!reqPath) throw new Error('"path" is required');
         const resolved = resolveSafeResourceFile(p.dir, reqPath);
+        const ext = path.extname(resolved.relPath).toLowerCase();
         if (resolved.previewable === "image") {
           return {
             path: resolved.relPath,
             kind: "image",
-            ext: path.extname(resolved.relPath).toLowerCase(),
+            ext,
             bytes: resolved.bytes,
             mediaPath: resolved.relPath,
           };
@@ -410,23 +448,36 @@ export function projectRoutes(deps: ProjectRouteDeps): {
           return {
             path: resolved.relPath,
             kind: "binary",
-            ext: path.extname(resolved.relPath).toLowerCase(),
+            ext,
             bytes: resolved.bytes,
           };
         }
-        // Stream only up to MAX_RESOURCE_PREVIEW_BYTES so huge text logs never stall the server.
+        // Read bounded slice, sniff for binary NUL bytes / invalid UTF-8, and decode without splitting trailing multibyte chars!
         const fd = fs.openSync(resolved.abs, "r");
         try {
           const toRead = Math.min(resolved.bytes, MAX_RESOURCE_PREVIEW_BYTES);
           const buf = Buffer.alloc(toRead);
           const n = toRead > 0 ? fs.readSync(fd, buf, 0, toRead, 0) : 0;
+          const slice = buf.subarray(0, n);
+          if (slice.includes(0)) {
+            return { path: resolved.relPath, kind: "binary", ext, bytes: resolved.bytes };
+          }
+          const truncated = resolved.bytes > MAX_RESOURCE_PREVIEW_BYTES;
+          const decoder = new StringDecoder("utf8");
+          const content = truncated ? decoder.write(slice) : slice.toString("utf8");
+          const safeLen = truncated ? Buffer.byteLength(content, "utf8") : slice.length;
+          try {
+            new TextDecoder("utf-8", { fatal: true }).decode(slice.subarray(0, safeLen));
+          } catch {
+            return { path: resolved.relPath, kind: "binary", ext, bytes: resolved.bytes };
+          }
           return {
             path: resolved.relPath,
             kind: "text",
-            ext: path.extname(resolved.relPath).toLowerCase(),
+            ext,
             bytes: resolved.bytes,
-            truncated: resolved.bytes > MAX_RESOURCE_PREVIEW_BYTES,
-            content: buf.subarray(0, n).toString("utf8"),
+            truncated,
+            content,
           };
         } finally {
           fs.closeSync(fd);
@@ -455,18 +506,10 @@ export function projectRoutes(deps: ProjectRouteDeps): {
         const p = deps.activeProject();
         if (!p) return { project: null };
         const state = readState(p.dir) ?? p.state;
-        const ctxDir = path.join(p.dir, "context");
-        const files = fs.existsSync(ctxDir)
-          ? fs
-              .readdirSync(ctxDir, { recursive: true, withFileTypes: true })
-              .filter((d) => d.isFile())
-              .map((d) => {
-                const abs = path.join(d.parentPath ?? ctxDir, d.name);
-                return { path: rel(p.dir, abs), bytes: fs.statSync(abs).size };
-              })
-          : [];
-        const inputs = readInputs(p.dir, { includeOutdated: true }).reverse();
-        const resources = listProjectResources(p.dir, briefOf(p), inputs);
+        const files = listCanonicalContextFiles(p.dir);
+        const rawInputs = readInputs(p.dir, { includeOutdated: true });
+        const inputs = [...rawInputs].reverse();
+        const resources = listProjectResources(p.dir, briefOf(p), rawInputs);
         return {
           project: p.slug,
           inputs,

@@ -35,7 +35,7 @@ import {
   DraftConflictError,
 } from "./store.ts";
 
-export const HUB_PROTOCOL_VERSION = "1.0.0";
+export const HUB_PROTOCOL_VERSION = "1.1.0";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const EXT_ROOT = dirname(SRC_DIR);

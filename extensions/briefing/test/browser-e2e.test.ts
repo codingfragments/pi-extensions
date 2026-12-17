@@ -354,6 +354,17 @@ describe("Browser SPA end-to-end (Playwright)", () => {
       assert.ok(nodeBox, "Mermaid node must have bounding box");
       await vPage.mouse.click(nodeBox.x + nodeBox.width / 2, nodeBox.y + nodeBox.height / 2);
       await vPage.waitForSelector(".markup-rail-textarea");
+      // Verify pin badge aligns tightly with the clicked Mermaid node center (same coordinate system!)
+      const pinBox = await vPage.locator(".markup-pin-badge >> nth=0").boundingBox();
+      assert.ok(pinBox, "Rendered pin badge must have bounding box");
+      const nodeCx = nodeBox.x + nodeBox.width / 2;
+      const nodeCy = nodeBox.y + nodeBox.height / 2;
+      const pinCx = pinBox.x + pinBox.width / 2;
+      const pinCy = pinBox.y + pinBox.height / 2;
+      assert.ok(
+        Math.abs(pinCx - nodeCx) <= 5 && Math.abs(pinCy - nodeCy) <= 5,
+        `Pin center (${pinCx},${pinCy}) diverged from Mermaid node center (${nodeCx},${nodeCy})`,
+      );
       await vPage.fill(".markup-rail-textarea", "Add SSE reconnect indicator here");
 
       // Also click the Mermaid edge label/path to test semantic mermaid-edge snap!

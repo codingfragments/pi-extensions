@@ -84,11 +84,61 @@ export function pendingBriefingsFromEntries(
   return Array.from(open.values());
 }
 
+const MAX_INLINE_FEEDBACK_IMAGES = 6;
+const MAX_INLINE_IMAGE_BYTES = 6 * 1024 * 1024;
+
+type InlineImageAttachmentPlan = {
+  images: Array<{ type: "image"; data: string; mimeType: string }>;
+  inlineIndexByMarkup: Map<number, number>;
+  omissionReasonByMarkup: Map<number, string>;
+};
+
+function collectInlineImages(feedback: BriefingFeedback): InlineImageAttachmentPlan {
+  const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+  const inlineIndexByMarkup = new Map<number, number>();
+  const omissionReasonByMarkup = new Map<number, string>();
+  const markups = feedback.visualMarkups ?? [];
+
+  markups.forEach((vm, idx) => {
+    if (!vm.annotatedImagePath) return;
+    if (images.length >= MAX_INLINE_FEEDBACK_IMAGES) {
+      omissionReasonByMarkup.set(
+        idx,
+        `omitted from inline images due to ${MAX_INLINE_FEEDBACK_IMAGES}-image limit; read from disk path above`,
+      );
+      return;
+    }
+    if (!existsSync(vm.annotatedImagePath)) {
+      omissionReasonByMarkup.set(idx, "snapshot file not found on disk");
+      return;
+    }
+    try {
+      const stat = statSync(vm.annotatedImagePath);
+      if (stat.size === 0 || stat.size > MAX_INLINE_IMAGE_BYTES) {
+        omissionReasonByMarkup.set(
+          idx,
+          "snapshot exceeds inline image size limit; read from disk path above",
+        );
+        return;
+      }
+      const data = readFileSync(vm.annotatedImagePath).toString("base64");
+      images.push({ type: "image", data, mimeType: "image/png" });
+      inlineIndexByMarkup.set(idx, images.length);
+    } catch {
+      omissionReasonByMarkup.set(idx, "snapshot unreadable; read from disk path above");
+    }
+  });
+
+  return { images, inlineIndexByMarkup, omissionReasonByMarkup };
+}
+
 export function formatFeedbackForModel(
   briefingId: string,
   title: string,
   feedback: BriefingFeedback,
+  attachmentPlan?: InlineImageAttachmentPlan,
 ): string {
+  const plan = attachmentPlan ?? collectInlineImages(feedback);
   const lines: string[] = [
     `[briefing-feedback] The user submitted feedback for briefing "${title}" (${briefingId}).`,
     "Respond ONLY to this feedback (do not repeat the briefing). Treat every `unresolved` question as still open, never as approval.",
@@ -132,16 +182,17 @@ export function formatFeedbackForModel(
 
   if (feedback.visualMarkups && feedback.visualMarkups.length > 0) {
     lines.push("## Visual Markups (Images & Mermaid Diagrams)");
-    let inlineIndex = 0;
-    for (const vm of feedback.visualMarkups) {
+    feedback.visualMarkups.forEach((vm, idx) => {
       const subject = vm.sourceAlt ? ` — ${vm.sourceAlt}` : "";
       lines.push(`- **${vm.location}** [${vm.mediaKind}]${subject}`);
       if (vm.annotatedImagePath) {
-        const inlineNote =
-          inlineIndex < MAX_INLINE_FEEDBACK_IMAGES
-            ? ` (attached inline as image #${inlineIndex + 1})`
-            : " (omitted from inline images due to 6-image limit; read from disk path above)";
-        inlineIndex += 1;
+        const attachedIdx = plan.inlineIndexByMarkup.get(idx);
+        const omissionReason = plan.omissionReasonByMarkup.get(idx);
+        const inlineNote = attachedIdx
+          ? ` (attached inline as image #${attachedIdx})`
+          : omissionReason
+            ? ` (${omissionReason})`
+            : "";
         lines.push(`  - Annotated snapshot PNG: ${vm.annotatedImagePath}${inlineNote}`);
       }
       for (const item of vm.items) {
@@ -153,7 +204,7 @@ export function formatFeedbackForModel(
         const commentText = item.comment || "(visual highlight without text)";
         lines.push(`  - #${item.number} (${item.kind}, ${item.color})${nodeMeta}: ${commentText}`);
       }
-    }
+    });
     lines.push("");
   }
 
@@ -172,9 +223,6 @@ export function formatFeedbackForModel(
   return lines.join("\n");
 }
 
-const MAX_INLINE_FEEDBACK_IMAGES = 6;
-const MAX_INLINE_IMAGE_BYTES = 6 * 1024 * 1024;
-
 export function buildFeedbackMessageContent(
   briefingId: string,
   title: string,
@@ -182,25 +230,10 @@ export function buildFeedbackMessageContent(
 ):
   | string
   | Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> {
-  const text = formatFeedbackForModel(briefingId, title, feedback);
-  const markups = feedback.visualMarkups ?? [];
-  const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
-
-  for (const vm of markups) {
-    if (images.length >= MAX_INLINE_FEEDBACK_IMAGES) break;
-    if (!vm.annotatedImagePath || !existsSync(vm.annotatedImagePath)) continue;
-    try {
-      const stat = statSync(vm.annotatedImagePath);
-      if (stat.size === 0 || stat.size > MAX_INLINE_IMAGE_BYTES) continue;
-      const data = readFileSync(vm.annotatedImagePath).toString("base64");
-      images.push({ type: "image", data, mimeType: "image/png" });
-    } catch {
-      // Best-effort inline image; path remains in text feedback.
-    }
-  }
-
-  if (images.length === 0) return text;
-  return [{ type: "text", text }, ...images];
+  const plan = collectInlineImages(feedback);
+  const text = formatFeedbackForModel(briefingId, title, feedback, plan);
+  if (plan.images.length === 0) return text;
+  return [{ type: "text", text }, ...plan.images];
 }
 
 export type BriefingExtensionDeps = {

@@ -222,6 +222,15 @@ export function mergeDrafts(
   };
 }
 
+export class DraftConflictError extends Error {
+  readonly draft: BriefingDraft;
+  constructor(draft: BriefingDraft) {
+    super(`Draft revision conflict (current revision ${draft.revision})`);
+    this.name = "DraftConflictError";
+    this.draft = draft;
+  }
+}
+
 export class BriefingStore {
   readonly stateDir: string;
   readonly briefingsDir: string;
@@ -441,11 +450,19 @@ export class BriefingStore {
     return { name, diskPath };
   }
 
-  complete(id: string, rawSubmission: unknown, origin?: string): StoredBriefing {
+  complete(
+    id: string,
+    rawSubmission: unknown,
+    origin?: string,
+    expectedRevision?: number,
+  ): StoredBriefing {
     const rec = this.get(id);
     if (!rec) throw new Error(`Briefing not found: ${id}`);
     if (rec.status !== "active") {
       throw new Error(`Briefing ${id} is already ${rec.status}`);
+    }
+    if (expectedRevision !== undefined && rec.draft.revision !== expectedRevision) {
+      throw new DraftConflictError(rec.draft);
     }
     const feedback = validateFeedbackSubmission(rec.spec, rawSubmission, {
       resolveSnapshot: (name) => {

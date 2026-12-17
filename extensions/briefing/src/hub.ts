@@ -28,7 +28,12 @@ import {
 import { DEFAULT_HUB_BIND, DEFAULT_HUB_PORT, DEFAULT_IDLE_EXIT_MS } from "./config.ts";
 import { type HoldMode, type McpBackend, createBriefingMcpServer } from "./mcp-server.ts";
 import { MAX_BRIEFING_BYTES, MAX_SUBMISSION_BYTES, ValidationError } from "./schema.ts";
-import { type BriefingDraft, type BriefingEvent, BriefingStore } from "./store.ts";
+import {
+  type BriefingDraft,
+  type BriefingEvent,
+  BriefingStore,
+  DraftConflictError,
+} from "./store.ts";
 
 export const HUB_PROTOCOL_VERSION = "1.0.0";
 
@@ -674,13 +679,34 @@ export class BriefingHub {
                 });
                 return;
               }
+              const revHeader = req.headers["x-briefing-draft-revision"];
+              let expectedRevision: number | undefined;
+              if (typeof revHeader === "string" && revHeader.trim() !== "") {
+                const parsedRev = Number(revHeader.trim());
+                if (!Number.isInteger(parsedRev) || parsedRev < 0) {
+                  throw new ValidationError("Invalid X-Briefing-Draft-Revision header");
+                }
+                expectedRevision = parsedRev;
+              }
               const body = await readJsonBody(req, MAX_SUBMISSION_BYTES);
-              const updated = store.complete(id, body, origin);
-              sendJson(res, 200, {
-                briefingId: updated.id,
-                status: "completed",
-                feedback: updated.feedback,
-              });
+              try {
+                const updated = store.complete(id, body, origin, expectedRevision);
+                sendJson(res, 200, {
+                  briefingId: updated.id,
+                  status: "completed",
+                  feedback: updated.feedback,
+                });
+              } catch (err) {
+                if (err instanceof DraftConflictError) {
+                  sendJson(res, 409, {
+                    error: err.message,
+                    code: "draft_conflict",
+                    draft: err.draft,
+                  });
+                  return;
+                }
+                throw err;
+              }
               return;
             }
 

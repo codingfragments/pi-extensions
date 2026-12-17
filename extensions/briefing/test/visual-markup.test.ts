@@ -355,6 +355,73 @@ describe("Snapshot upload security and multimodal Pi/MCP delivery", () => {
       };
       assert.equal(mcp7Json.inlineImagesAttached, 6);
       assert.equal(mcp7Json.omittedSnapshotPaths?.length, 1);
+
+      // 9. Draft revision precondition: stale X-Briefing-Draft-Revision rejected with 409 draft_conflict!
+      const recConflict = hub.store.create(sampleSpec(), {
+        sessionId: "vm-conflict",
+        harness: "pi",
+      });
+      const dPut = await fetch(`${origin}/api/briefings/${recConflict.id}/draft`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Origin: origin },
+        body: JSON.stringify({ notes: [{ id: "n1", text: "from tab A", updatedAt: Date.now() }] }),
+      });
+      assert.equal(dPut.status, 200);
+      const staleComplete = await fetch(`${origin}/api/briefings/${recConflict.id}/complete`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: origin,
+          "X-Briefing-Draft-Revision": "0",
+        },
+        body: JSON.stringify({ questions: [], annotations: [], notes: [] }),
+      });
+      assert.equal(staleComplete.status, 409);
+      const conflictBody = (await staleComplete.json()) as {
+        code?: string;
+        draft?: { revision?: number };
+      };
+      assert.equal(conflictBody.code, "draft_conflict");
+      assert.equal(conflictBody.draft?.revision, 1);
+
+      // Retry with matching revision 1 succeeds
+      const okComplete = await fetch(`${origin}/api/briefings/${recConflict.id}/complete`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: origin,
+          "X-Briefing-Draft-Revision": "1",
+        },
+        body: JSON.stringify({ questions: [], annotations: [], notes: ["from tab A"] }),
+      });
+      assert.equal(okComplete.status, 200);
+
+      // 10. Pi inline image numbering matches actual attached images even when an earlier snapshot is missing on disk!
+      const mixedContent = buildFeedbackMessageContent("mixed-id", "Mixed", {
+        questions: [],
+        annotations: [],
+        notes: [],
+        visualMarkups: [
+          {
+            location: "Missing 1",
+            mediaKind: "image",
+            annotatedImagePath: "/tmp/nonexistent-briefing-snap.png",
+            items: [{ number: 1, kind: "pin", color: "red", comment: "missing", x: 0.5, y: 0.5 }],
+          },
+          {
+            location: "Valid 2",
+            mediaKind: "image",
+            annotatedImagePath: snap7.diskPath,
+            items: [{ number: 1, kind: "pin", color: "red", comment: "present", x: 0.5, y: 0.5 }],
+          },
+        ],
+      });
+      assert.ok(Array.isArray(mixedContent));
+      assert.equal(mixedContent.length, 2); // 1 text + 1 valid image
+      if (mixedContent[0].type === "text") {
+        assert.match(mixedContent[0].text, /snapshot file not found on disk/);
+        assert.match(mixedContent[0].text, /attached inline as image #1/);
+      }
     } finally {
       await mcpClient.close();
       await hub.close();

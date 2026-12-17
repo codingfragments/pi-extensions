@@ -125,6 +125,7 @@
       setFallbackVisible(false);
       btnSave.disabled = false;
       btnSave.textContent = "Save markups";
+      if (btnSaveNoPng) btnSaveNoPng.disabled = false;
       if (focusBack && typeof focusBack.focus === "function" && focusBack.isConnected) {
         focusBack.focus();
       }
@@ -1027,6 +1028,7 @@
       setFallbackVisible(false);
       btnSave.disabled = false;
       btnSave.textContent = "Save markups";
+      if (btnSaveNoPng) btnSaveNoPng.disabled = false;
 
       stageWrap.replaceChildren();
       const stageInner = el("div", "markup-stage-inner");

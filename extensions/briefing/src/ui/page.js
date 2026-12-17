@@ -9,12 +9,14 @@
     localVersion: 0,
     syncedVersion: 0,
     renderGen: 0,
+    contextRenderGen: 0,
     seenQuestionKeys: new Set(),
     pendingSelection: null,
     cancelArmed: false,
     deleteArmedId: null,
     saveTimer: null,
     saving: false,
+    savingPromise: null,
   };
 
   // DOM refs
@@ -359,7 +361,7 @@
           location: `${regionLocation} — Image${alt ? `: ${alt}` : ""}`.slice(0, 300),
           sectionIndex: sectionIdx,
           sourceAlt: alt ? alt.slice(0, 300) : undefined,
-          sourceSrc: src.slice(0, 2000),
+          sourceSrc: src,
           initialItems: existing ? existing.items : [],
           onSave: saveVisualMarkup,
         });
@@ -609,59 +611,69 @@
   }
 
   async function flushDraftSave() {
-    if (state.status !== "active" || state.saving) return;
+    if (state.status !== "active") return;
+    if (state.savingPromise) {
+      await state.savingPromise;
+      if (state.localVersion <= state.syncedVersion) return;
+    }
+    if (state.saving) return;
     const flushingVersion = state.localVersion;
     const snapshot = JSON.parse(JSON.stringify(state.draft));
     state.saving = true;
-    try {
-      const res = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}/draft`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(snapshot),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        if (res.status === 409 && body.status) {
-          await reloadFromServer();
-          return;
-        }
-        throw new Error(body.error || `Save failed (${res.status})`);
-      }
-      const data = await res.json();
-      if (data?.draft) {
-        const beforeJson = JSON.stringify({
-          answers: state.draft.answers,
-          annotations: state.draft.annotations,
-          notes: state.draft.notes,
-          markups: state.draft.markups || {},
+    const run = (async () => {
+      try {
+        const res = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}/draft`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(snapshot),
         });
-        // Merge server response with any newer local edits made while PUT was in flight
-        state.draft = mergeDraftSnapshots(data.draft, state.draft);
-        state.draft.revision = data.draft.revision;
-        const afterJson = JSON.stringify({
-          answers: state.draft.answers,
-          annotations: state.draft.annotations,
-          notes: state.draft.notes,
-          markups: state.draft.markups || {},
-        });
-        if (beforeJson !== afterJson) {
-          syncVisibleControlsFromDraft();
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          if (res.status === 409 && body.status) {
+            await reloadFromServer();
+            return;
+          }
+          throw new Error(body.error || `Save failed (${res.status})`);
         }
+        const data = await res.json();
+        if (data?.draft) {
+          const beforeJson = JSON.stringify({
+            answers: state.draft.answers,
+            annotations: state.draft.annotations,
+            notes: state.draft.notes,
+            markups: state.draft.markups || {},
+          });
+          // Merge server response with any newer local edits made while PUT was in flight
+          state.draft = mergeDraftSnapshots(data.draft, state.draft);
+          state.draft.revision = data.draft.revision;
+          const afterJson = JSON.stringify({
+            answers: state.draft.answers,
+            annotations: state.draft.annotations,
+            notes: state.draft.notes,
+            markups: state.draft.markups || {},
+          });
+          if (beforeJson !== afterJson) {
+            syncVisibleControlsFromDraft();
+          }
+        }
+        state.syncedVersion = Math.max(state.syncedVersion, flushingVersion);
+        persistLocalCache();
+        if (state.localVersion > state.syncedVersion) {
+          setSyncText("Saving...");
+          if (state.saveTimer) clearTimeout(state.saveTimer);
+          state.saveTimer = setTimeout(flushDraftSave, 200);
+        } else {
+          setSyncText("Saved");
+        }
+      } catch {
+        setSyncText("Unsaved — offline", true);
+      } finally {
+        state.saving = false;
+        state.savingPromise = null;
       }
-      state.syncedVersion = Math.max(state.syncedVersion, flushingVersion);
-      persistLocalCache();
-      if (state.localVersion > state.syncedVersion) {
-        setSyncText("Saving...");
-        if (state.saveTimer) clearTimeout(state.saveTimer);
-        state.saveTimer = setTimeout(flushDraftSave, 200);
-      } else {
-        setSyncText("Saved");
-      }
-    } catch {
-      setSyncText("Unsaved — offline", true);
-    } finally {
-      state.saving = false;
-    }
+    })();
+    state.savingPromise = run;
+    await run;
   }
 
   // Inline text-offset anchoring & highlighting
@@ -762,8 +774,9 @@
     if (!node || !node.tagName) return "text";
     if (node.classList.contains("main-point")) return "callout";
     if (node.classList.contains("remember-box")) return "remember";
+    if (node.classList.contains("code-block-wrap")) return "code-block";
     const tag = node.tagName.toLowerCase();
-    if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4") return "heading";
+    if (/^h[1-6]$/.test(tag)) return "heading";
     if (tag === "li") return "list-item";
     if (tag === "tr") return "table-row";
     if (tag === "pre") return "code-block";
@@ -938,9 +951,7 @@
       blockIdx += 1;
       node.classList.add("commentable-block");
       node.dataset.blockId = elementId;
-      node.dataset.elementKind = node.classList.contains("code-block-wrap")
-        ? "code-block"
-        : classifyElementKind(node);
+      node.dataset.elementKind = classifyElementKind(node);
 
       const blockComments = activeAnnotations().filter((a) => a.elementId === elementId);
       if (blockComments.length > 0) {
@@ -1508,8 +1519,9 @@
   });
 
   // Context panel
-  function renderContextPanel() {
+  async function renderContextPanel() {
     if (!state.spec) return;
+    const gen = ++state.contextRenderGen;
     contextBody.replaceChildren();
     const goalHeading = el("h3", "", "Goal");
     const goalP = el("div");
@@ -1544,8 +1556,10 @@
       }
       contextBody.appendChild(ul);
     }
+    // Enhance rich blocks (hljs, Mermaid, images) BEFORE applying inline highlights so marks survive!
+    await enhanceRichBlocks(contextBody);
+    if (gen !== state.contextRenderGen) return;
     applyHighlightsToRegion(contextBody, "context", undefined);
-    void enhanceRichBlocks(contextBody);
   }
 
   btnContext.addEventListener("click", () => {
@@ -1645,39 +1659,61 @@
     submitBtn.textContent = "Submitting...";
     errorTarget.textContent = "";
     try {
-      // Flush pending local draft edits and reconcile the latest server draft before completing
-      // so markups/answers saved in another tab are never silently discarded.
+      // 1. Flush any pending or in-flight local draft edits before reconciling.
       if (state.saveTimer) {
         clearTimeout(state.saveTimer);
         state.saveTimer = null;
       }
+      if (state.savingPromise) {
+        await state.savingPromise;
+      }
       if (state.localVersion > state.syncedVersion) {
         await flushDraftSave();
       }
+
+      // 2. Fetch authoritative latest server draft (abort if reconciliation fails).
       const latestRes = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}`);
-      if (latestRes.ok) {
-        const latestData = await latestRes.json().catch(() => null);
-        if (latestData?.status && latestData.status !== "active") {
-          await reloadFromServer();
-          return;
-        }
-        if (latestData?.draft) {
-          state.draft = mergeDraftSnapshots(latestData.draft, state.draft);
-        }
+      if (!latestRes.ok) {
+        throw new Error(`Could not reconcile latest draft before submit (${latestRes.status})`);
+      }
+      const latestData = await latestRes.json();
+      if (latestData?.status && latestData.status !== "active") {
+        await reloadFromServer();
+        return;
+      }
+      if (latestData?.draft) {
+        state.draft = mergeDraftSnapshots(latestData.draft, state.draft);
+        state.draft.revision = latestData.draft.revision;
       }
 
-      const payload = buildSubmissionPayload();
-      const res = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}/complete`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || `Submit failed (${res.status})`);
+      // 3. Submit with draft revision precondition; if another tab saved concurrently, merge & retry once.
+      let data = null;
+      let payload = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        payload = buildSubmissionPayload();
+        const res = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}/complete`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Briefing-Draft-Revision": String(state.draft.revision || 0),
+          },
+          body: JSON.stringify(payload),
+        });
+        data = await res.json().catch(() => ({}));
+        if (res.status === 409 && data?.code === "draft_conflict" && data.draft && attempt === 0) {
+          state.draft = mergeDraftSnapshots(data.draft, state.draft);
+          state.draft.revision = data.draft.revision;
+          syncVisibleControlsFromDraft();
+          continue;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || `Submit failed (${res.status})`);
+        }
+        break;
       }
+
       state.status = "completed";
-      state.feedback = data.feedback || payload;
+      state.feedback = data?.feedback || payload;
       try {
         localStorage.removeItem(localKey());
       } catch {}

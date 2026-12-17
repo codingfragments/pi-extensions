@@ -119,8 +119,10 @@ export class PresenterFollowObserver {
   private pollGen = 0;
   private lastAdvanceAt = 0;
   private lastObservedUrl = "";
+  private lastViewportKey: string | undefined;
   private prevNextCueId: string | undefined;
   private prevNextTargetVisible: boolean | undefined;
+  private readonly onResize: (() => void) | undefined;
   private ticking = false;
   private detached = false;
   private navListener: ((frame: Frame) => void) | undefined;
@@ -129,12 +131,13 @@ export class PresenterFollowObserver {
   constructor(
     getState: () => ObserverStateView | undefined,
     onAdvance: (targetIdx: number, reason: string) => void,
-    opts: { cooldownMs?: number; pollMs?: number } = {},
+    opts: { cooldownMs?: number; pollMs?: number; onResize?: () => void } = {},
   ) {
     this.getState = getState;
     this.onAdvance = onAdvance;
     this.cooldownMs = opts.cooldownMs ?? 1500;
     this.pollMs = opts.pollMs ?? 350;
+    this.onResize = opts.onResize;
   }
 
   /** Record a manual or assisted step; invalidates any in-flight visibility poll! */
@@ -152,6 +155,7 @@ export class PresenterFollowObserver {
     this.detached = false;
     this.page = page;
     this.lastObservedUrl = page.url();
+    this.lastViewportKey = undefined;
     this.prevNextCueId = undefined;
     this.prevNextTargetVisible = undefined;
 
@@ -227,6 +231,34 @@ export class PresenterFollowObserver {
       // 1. Check live URL (catches SPA pushState/replaceState/hashchange transitions cleanly)
       const liveUrl = page.url();
       if (this.consumeUrl(liveUrl, myAttachGen)) return;
+
+      // 1b. Detect real window/viewport resize (works with `viewport: null` too!):
+      //     reset ARIA milestone baseline (so responsive breakpoints never false-trigger!)
+      //     and notify `onResize` so any active live overlay realigns cleanly.
+      const vpKey = await page
+        .evaluate(() => {
+          const w = globalThis as unknown as { innerWidth?: number; innerHeight?: number };
+          return `${w.innerWidth ?? 0}x${w.innerHeight ?? 0}`;
+        })
+        .catch(() => undefined);
+      if (
+        this.detached ||
+        this.attachGen !== myAttachGen ||
+        this.pollGen !== myPollGen ||
+        this.page !== page
+      ) {
+        return;
+      }
+      if (vpKey) {
+        if (this.lastViewportKey !== undefined && this.lastViewportKey !== vpKey) {
+          this.lastViewportKey = vpKey;
+          this.prevNextCueId = undefined;
+          this.prevNextTargetVisible = undefined;
+          this.onResize?.();
+          return;
+        }
+        this.lastViewportKey = vpKey;
+      }
 
       // 2. Edge-triggered ARIA milestone for single-URL SPAs (only when immediate next cue has NO URL change!)
       const nextIdx = st.globalCueIdx + 1;

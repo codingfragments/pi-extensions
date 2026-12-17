@@ -176,7 +176,15 @@ export class PresenterBrowserManager {
             // session stopped concurrently
           }
         },
-        { cooldownMs: opts.cooldownMs ?? 1500, pollMs: opts.pollMs ?? 350 },
+        {
+          cooldownMs: opts.cooldownMs ?? 1500,
+          pollMs: opts.pollMs ?? 350,
+          onResize: () => {
+            if (this.browserGen !== myGen) return;
+            // Realign live overlay on viewport resize WITHOUT appending duplicate timeline events!
+            void this.syncOverlay({ recordGeometry: false });
+          },
+        },
       );
 
       this.bounded = bounded;
@@ -239,8 +247,10 @@ export class PresenterBrowserManager {
    * Resolve & record visible target geometry INDEPENDENTLY of overlay visibility, and
    * paint ONLY when `overlays === true` (strictly clear when `false`), protected by
    * `overlayGen` & `browserGen` so out-of-order async resolutions never paint stale overlays!
+   * Pass `{ recordGeometry: false }` for viewport-resize repaints so timeline.json stays clean.
    */
-  async syncOverlay(): Promise<void> {
+  async syncOverlay(opts: { recordGeometry?: boolean } = {}): Promise<void> {
+    const recordGeometry = opts.recordGeometry !== false;
     const myBrowserGen = this.browserGen;
     const myOverlayGen = ++this.overlayGen;
     const page = this.page;
@@ -254,6 +264,7 @@ export class PresenterBrowserManager {
     // Immediately clear any existing overlay when OFF so the DOM is clean without waiting for resolution
     if (!wantOverlay) {
       await clearPresenterOverlay(page);
+      if (!recordGeometry) return;
     }
 
     // Pure read-only geometry lookup (ZERO DOM mutation!), then strictly validate generation before ANY write!
@@ -270,7 +281,7 @@ export class PresenterBrowserManager {
     const fresh = session.snapshot();
     if (fresh.currentCue.id !== targetCue.id) return;
 
-    if (box) {
+    if (recordGeometry && box) {
       try {
         session.recordTargetBox(box, "system", targetCue.id);
       } catch {

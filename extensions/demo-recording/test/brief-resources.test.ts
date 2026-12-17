@@ -97,16 +97,16 @@ test("Feedback #2 unit: prose placeholders, fences, spaces/parens resource extra
     "javascript: URLs never extracted",
   );
 
-  // Multiline Must show / Must avoid joins lines cleanly with `; ` instead of mashing words together
+  // Multiline Must show / Must avoid joins lines cleanly with `; ` AND preserves leading `--verbose` / `*.csv`!
   const updated = setBriefFacts(sample, {
-    mustShow: "Create a project\n- Configure permissions\nExport PDF",
+    mustShow: "Create a project\n- Configure permissions\n--verbose\n*.csv",
     mustAvoid: "Billing page\nAdmin settings",
   });
   const facts = readBriefFacts(updated);
-  assert.equal(facts.mustShow, "Create a project; Configure permissions; Export PDF");
+  assert.equal(facts.mustShow, "Create a project; Configure permissions; --verbose; *.csv");
   assert.equal(facts.mustAvoid, "Billing page; Admin settings");
 
-  // resolveSafeResourceFile containment checks (blocks ../, symlinks escaping context/, non-context files)
+  // resolveSafeResourceFile containment checks + fresh ensureProject() default stub omission + symlinked context/ dir check
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-res-sec-"));
   try {
     const proj = ensureProject(root, {
@@ -114,6 +114,12 @@ test("Feedback #2 unit: prose placeholders, fences, spaces/parens resource extra
       appName: "SecApp",
       appUrl: "http://127.0.0.1:9000",
     });
+    const freshBrief = fs.readFileSync(path.join(proj.dir, "brief.md"), "utf8");
+    assert.deepEqual(
+      extractBriefProse(freshBrief),
+      [],
+      "fresh ensureProject() default _TODO: ..._ Background stub is omitted from prose",
+    );
     fs.mkdirSync(path.join(proj.dir, "context"), { recursive: true });
     fs.writeFileSync(path.join(proj.dir, "context", "research.md"), "# Research\nFacts.");
     const secret = path.join(root, "secret.txt");

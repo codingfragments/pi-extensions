@@ -215,7 +215,7 @@ export function setBriefFacts(brief: string, patch: BriefFacts): string {
       key === "mustShow" || key === "mustAvoid"
         ? (raw ?? "")
             .split(/\r?\n/)
-            .map((line) => line.replace(/^\s*[-*•]\s*/, "").trim())
+            .map((line) => line.replace(/^\s*[-*•]\s+/, "").trim())
             .filter(Boolean)
             .join("; ")
         : (raw ?? "").replace(/\s*\n\s*/g, " ").trim();
@@ -335,6 +335,7 @@ function isProsePlaceholder(body: string): boolean {
   const t = body.trim();
   if (!t) return true;
   if (/^(?:_?TODO_?|TBD|N\/A|<[^>]+>)$/i.test(t)) return true;
+  if (/^_TODO:\s*[^_\r\n]+_$/i.test(t)) return true;
   if (/^_Anything the agent should know[^_]*_$/i.test(t)) return true;
   return false;
 }

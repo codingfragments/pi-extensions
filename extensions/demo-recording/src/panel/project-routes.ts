@@ -108,7 +108,7 @@ function previewKindForExt(ext: string): "text" | "image" | "binary" {
   return "binary";
 }
 
-/** Canonical `<project>/context` directory ONLY when it exists and resolves strictly inside the canonical project dir. */
+/** Canonical `<project>/context` directory ONLY when it is a real non-symlinked directory inside the project. */
 function canonicalContextDir(
   projectDir: string,
 ): { projectReal: string; ctxReal: string } | undefined {
@@ -116,7 +116,7 @@ function canonicalContextDir(
   const ctxDir = path.join(projectReal, "context");
   if (!fs.existsSync(ctxDir)) return undefined;
   const ctxReal = fs.realpathSync(ctxDir);
-  if (!ctxReal.startsWith(projectReal + path.sep) || !fs.statSync(ctxReal).isDirectory()) {
+  if (ctxReal !== ctxDir || !fs.statSync(ctxReal).isDirectory()) {
     return undefined;
   }
   return { projectReal, ctxReal };

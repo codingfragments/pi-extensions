@@ -379,6 +379,8 @@ export class PresenterRecorderManager {
   private finalizingTakeId: string | undefined;
   private gen = 0;
   private readonly boundPages = new WeakSet<Page>();
+  /** Test seam: override local Whisper transcription when testing routes end-to-end. */
+  transcribeSeam?: (wav: string, prompt: string, model: string) => Promise<TimedWord[]>;
 
   isRecording(): boolean {
     return this.active !== undefined;
@@ -777,7 +779,7 @@ export class PresenterRecorderManager {
       if (finalizedAudio.hasAudio) {
         opts.onProgress?.("transcribing", `transcribing voice (${rec.config.align.model})`);
         const prompt = vocabularyPrompt(rec.session);
-        const transcribeFn = rec.transcribe ?? whisperWords;
+        const transcribeFn = rec.transcribe ?? this.transcribeSeam ?? whisperWords;
         try {
           words = await transcribeFn(finalizedAudio.file, prompt, rec.config.align.model);
         } catch {

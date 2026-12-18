@@ -63,6 +63,7 @@ import { voiceListRoutes } from "./panel/voice-list-routes.ts";
 import { voiceRoutes } from "./panel/voice-routes.ts";
 import { PresenterBrowserManager } from "./presenter/browser.ts";
 import { MacOsHotkeyDaemon } from "./presenter/hotkey-macos.ts";
+import { MacOsHudDaemon } from "./presenter/hud-macos.ts";
 import { PresenterRecorderManager } from "./presenter/recorder.ts";
 import { PresenterManager } from "./presenter/session.ts";
 import { resolvePresenterExportDir } from "./presenter/store.ts";
@@ -275,6 +276,7 @@ export class Runtime {
   /** Server-owned live presenter companion session, macOS Carbon hotkey daemon, Playwright browser & manual recorder (Item 36 / 36b). */
   readonly presenter: PresenterManager;
   readonly presenterHotkeys = new MacOsHotkeyDaemon();
+  readonly presenterHud = new MacOsHudDaemon();
   readonly presenterBrowser = new PresenterBrowserManager();
   readonly presenterRecorder = new PresenterRecorderManager();
   /** What the Director is doing right now, from pi's events (P1a A2). */
@@ -294,6 +296,7 @@ export class Runtime {
     this.presenter = new PresenterManager(this.bus);
     this.presenter.registerCleanup(async () => {
       await this.presenterRecorder.abort("cancelled").catch(() => {});
+      await this.presenterHud.stop().catch(() => {});
       await this.presenterHotkeys.stop().catch(() => {});
       await this.presenterBrowser.close().catch(() => {});
     });

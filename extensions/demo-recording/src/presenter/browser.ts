@@ -16,12 +16,14 @@
 import type { BrowserContext, Page } from "playwright";
 import { hasState, statePath } from "../auth/session.ts";
 import { type BoundedBrowser, launchBounded } from "../browser/bounded.ts";
+import { MARKER_FLAG, processesOf } from "../browser/processes.ts";
 import { type Policy, loadPolicy } from "../browser/safety.ts";
 import type { Box } from "../recorder/events.ts";
 import { readStoryboard } from "../storyboard/store.ts";
 import type { Storyboard } from "../storyboard/types.ts";
 import { appDir } from "../workdir/layout.ts";
 import { type DriveCueResult, driveCueSteps, evaluatePresenterNavSafety } from "./driver.ts";
+import type { WindowMetrics } from "./macos-geometry.ts";
 import type { PresenterCue } from "./model.ts";
 import { PresenterFollowObserver } from "./observer.ts";
 import {
@@ -45,6 +47,12 @@ export interface LaunchPresenterBrowserOptions {
   onClosed?: () => void;
   /** Return true while a manual recording is active so DOM overlays are NEVER painted into the captured page. */
   suppressDomOverlay?: () => boolean;
+  /**
+   * Optional floating HUD callback (macOS capture-excluded NSWindow): invoked when
+   * `suppressDomOverlay()` is true so the presenter still sees live overlays while
+   * the captured page DOM stays 100% clean. Passing `null` hides the HUD.
+   */
+  onHudOverlay?: (opts: { box: Box; label: string; accent?: string } | null) => void;
   /** Invoked whenever a target box is resolved for the active cue (used by the manual recorder). */
   onTargetBox?: (sceneId: string, cue: PresenterCue, box: Box) => void;
   /** Invoked when Follow observer auto-advances to a new cue/scene (used by the manual recorder). */
@@ -101,12 +109,51 @@ export class PresenterBrowserManager {
   private drivingOpId = 0;
   private activeDriveOp = 0;
   private closing = false;
+  private headed = false;
   private suppressDomOverlay: (() => boolean) | undefined;
+  private onHudOverlay:
+    | ((opts: { box: Box; label: string; accent?: string } | null) => void)
+    | undefined;
   private onTargetBox: ((sceneId: string, cue: PresenterCue, box: Box) => void) | undefined;
   private onObserverAdvance: ((snap: PresenterStateSnapshot) => void) | undefined;
 
   isOpen(): boolean {
     return Boolean(this.page && !this.page.isClosed() && this.bounded);
+  }
+
+  isHeaded(): boolean {
+    return this.isOpen() && this.headed;
+  }
+
+  /** OS PID of the root Chromium browser process for this managed presenter window (used by ScreenCaptureKit). */
+  chromiumPid(): number | undefined {
+    const marker = this.bounded?.marker;
+    if (!marker) return undefined;
+    const rows = processesOf(marker);
+    if (!rows.length) return undefined;
+    const root = rows.find(
+      (r) => r.command.includes(`${MARKER_FLAG}${marker}`) && !r.command.includes("--type="),
+    );
+    return (root ?? rows[0])?.pid;
+  }
+
+  /** Read outer OS window bounds and CSS viewport size for HUD / ScreenCaptureKit crop math. */
+  async readWindowMetrics(): Promise<WindowMetrics | undefined> {
+    const page = this.page;
+    if (!page || page.isClosed()) return undefined;
+    try {
+      return (await page.evaluate(`(() => ({
+        screenX: Number(window.screenX) || 0,
+        screenY: Number(window.screenY) || 0,
+        outerWidth: Number(window.outerWidth) || Number(window.innerWidth) || 1280,
+        outerHeight: Number(window.outerHeight) || Number(window.innerHeight) || 720,
+        innerWidth: Number(window.innerWidth) || 1280,
+        innerHeight: Number(window.innerHeight) || 720,
+        dpr: Number(window.devicePixelRatio) || 1,
+      }))()`)) as WindowMetrics;
+    } catch {
+      return undefined;
+    }
   }
 
   isDriving(): boolean {
@@ -209,7 +256,9 @@ export class PresenterBrowserManager {
       this.appBaseUrl = baseUrl;
       this.accentColor = opts.accentColor;
       this.settleMaxMs = opts.settleMaxMs ?? 2500;
+      this.headed = !headless;
       this.suppressDomOverlay = opts.suppressDomOverlay;
+      this.onHudOverlay = opts.onHudOverlay;
       this.onTargetBox = opts.onTargetBox;
       this.onObserverAdvance = opts.onObserverAdvance;
       this.closing = false;
@@ -231,6 +280,8 @@ export class PresenterBrowserManager {
         this.boundSession = undefined;
         this.boundStoryboard = undefined;
         this.policy = undefined;
+        this.headed = false;
+        this.onHudOverlay?.(null);
         obs?.detach();
         // Guard `onClosed` with `closedGen` so a same-session relaunch during teardown is NEVER clobbered!
         void teardownHandles(ctxRef, bndRef).finally(() => {
@@ -323,13 +374,29 @@ export class PresenterBrowserManager {
       }
       this.onTargetBox?.(fresh.currentScene.id, targetCue, box);
     }
-    // Paint directly using the already-resolved box ONLY when overlays are ON and NOT suppressed by recording
-    const allowPaint = fresh.overlays && this.suppressDomOverlay?.() !== true;
-    if (allowPaint && box) {
-      const label = targetCue.emphasis || (targetCue.mark ? `@${targetCue.mark}` : targetCue.title);
-      await paintPresenterOverlay(page, { box, label, accent: this.accentColor });
-    } else {
+    // Paint directly using the already-resolved box:
+    // - While recording (`suppressed === true`), NEVER inject DOM overlays; route to floating macOS HUD instead!
+    // - Outside recording, hide floating HUD and paint/clear DOM normally.
+    const isSuppressed = this.suppressDomOverlay?.() === true;
+    const label = targetCue.emphasis || (targetCue.mark ? `@${targetCue.mark}` : targetCue.title);
+    if (isSuppressed) {
       await clearPresenterOverlay(page);
+      if (fresh.overlays && box) {
+        this.onHudOverlay?.({
+          box,
+          label,
+          ...(this.accentColor ? { accent: this.accentColor } : {}),
+        });
+      } else {
+        this.onHudOverlay?.(null);
+      }
+    } else {
+      this.onHudOverlay?.(null);
+      if (fresh.overlays && box) {
+        await paintPresenterOverlay(page, { box, label, accent: this.accentColor });
+      } else {
+        await clearPresenterOverlay(page);
+      }
     }
   }
 
@@ -416,6 +483,8 @@ export class PresenterBrowserManager {
     this.boundSession = undefined;
     this.boundStoryboard = undefined;
     this.policy = undefined;
+    this.headed = false;
+    this.onHudOverlay?.(null);
     obs?.detach();
     await teardownHandles(ctx, bnd);
     this.closing = false;

@@ -9,7 +9,10 @@
 import { resolveBrand } from "../brand/brand.ts";
 import { PRESENTER_CAPTURE_BACKENDS, type PresenterCaptureBackend } from "../config.ts";
 import type { CutRange } from "../edit/coupled.ts";
+import { type SckCapability, probeSckCapability } from "../presenter/capture-macos.ts";
 import { hotkeySupportInfo } from "../presenter/hotkey-macos.ts";
+import { hudSupportInfo } from "../presenter/hud-macos.ts";
+import { cssBoxToQuartzRect } from "../presenter/macos-geometry.ts";
 import { buildPresenterDeck, compatibleVoVersions } from "../presenter/model.ts";
 import { listPolishedCueVersions, polishPresenterDeck } from "../presenter/polish.ts";
 import { buildManualTakeEdit } from "../presenter/recorder.ts";
@@ -122,6 +125,57 @@ export function presenterRoutes(rt: Runtime): {
     return p;
   };
 
+  let cachedCaptureSupport:
+    | { at: number; value: { sck: SckCapability; hud: ReturnType<typeof hudSupportInfo> } }
+    | undefined;
+  const getCaptureSupport = () => {
+    const now = Date.now();
+    if (!cachedCaptureSupport || now - cachedCaptureSupport.at > 15_000) {
+      cachedCaptureSupport = {
+        at: now,
+        value: { sck: probeSckCapability(), hud: hudSupportInfo() },
+      };
+    }
+    return cachedCaptureSupport.value;
+  };
+
+  let hudOpGen = 0;
+  const updateFloatingHud = (
+    payload: {
+      box: { x: number; y: number; w: number; h: number };
+      label: string;
+      accent?: string;
+    } | null,
+  ) => {
+    const myGen = ++hudOpGen;
+    if (!payload || !rt.presenterBrowser.isHeaded() || !hudSupportInfo().available) {
+      rt.presenterHud.hide();
+      return;
+    }
+    void (async () => {
+      try {
+        const metrics = await rt.presenterBrowser.readWindowMetrics();
+        if (hudOpGen !== myGen || !metrics) return;
+        const rect = cssBoxToQuartzRect(payload.box, metrics);
+        if (!rect) {
+          rt.presenterHud.hide();
+          return;
+        }
+        if (!rt.presenterHud.isRunning()) {
+          await rt.presenterHud.start();
+        }
+        if (hudOpGen !== myGen) return;
+        rt.presenterHud.show({
+          rect,
+          label: payload.label,
+          ...(payload.accent ? { accent: payload.accent } : {}),
+        });
+      } catch {
+        // Non-fatal: recording continues cleanly even if floating HUD fails to paint.
+      }
+    })();
+  };
+
   return {
     get: {
       "presenter-deck": (q) => {
@@ -172,6 +226,7 @@ export function presenterRoutes(rt: Runtime): {
       "presenter-state": () => {
         const p = rt.activeProject();
         const support = hotkeySupportInfo();
+        const captureSupport = getCaptureSupport();
         const session = rt.presenter.active();
         const port = rt.panelUrl ? new URL(rt.panelUrl).port : String(rt.getConfig().panelPort);
         const webhookEndpoint = `http://127.0.0.1:${port}/api/presenter-nav`;
@@ -180,6 +235,7 @@ export function presenterRoutes(rt: Runtime): {
             active: false,
             project: p?.slug ?? null,
             hotkeySupport: support,
+            captureSupport,
             webhookEndpoint,
             recording: rt.presenterRecorder.status(),
           };
@@ -189,6 +245,7 @@ export function presenterRoutes(rt: Runtime): {
         return {
           ...session.snapshot(),
           hotkeySupport: support,
+          captureSupport,
           webhookEndpoint,
           recording: rt.presenterRecorder.status(),
         };
@@ -396,6 +453,7 @@ export function presenterRoutes(rt: Runtime): {
             headless: body.headless === true,
             settleMaxMs: cfg.recording.settleMaxMs,
             suppressDomOverlay: () => rt.presenterRecorder.isOverlaySuppressed(),
+            onHudOverlay: (payload) => updateFloatingHud(payload),
             onTargetBox: (sceneId, cue, box) => {
               rt.presenterRecorder.recordTargetBox(sceneId, cue, box);
             },
@@ -649,12 +707,21 @@ export function presenterRoutes(rt: Runtime): {
           if (!page) {
             throw new Error("launch the presenter browser before starting a manual recording");
           }
+          const windowMetrics = await rt.presenterBrowser.readWindowMetrics();
+          const chromiumPid = rt.presenterBrowser.chromiumPid();
+          const headed = rt.presenterBrowser.isHeaded();
           const status = await rt.presenterRecorder.start({
             projectDir: p.dir,
             session,
             page,
             config: rt.getConfig(),
+            headed,
+            ...(chromiumPid !== undefined ? { chromiumPid } : {}),
+            ...(windowMetrics ? { windowMetrics } : {}),
             prepareCleanCapture: () => rt.presenterBrowser.prepareCleanCapture(),
+            onScroll: () => {
+              void rt.presenterBrowser.syncOverlay({ recordGeometry: false }).catch(() => {});
+            },
             ...(body.backend ? { backend: body.backend as PresenterCaptureBackend } : {}),
             ...(body.normalizeAudio !== undefined
               ? { normalizeAudio: body.normalizeAudio as boolean }
@@ -724,6 +791,7 @@ export function presenterRoutes(rt: Runtime): {
           const p = requireProject(body.project);
           try {
             if (wantAbort) {
+              updateFloatingHud(null);
               const aborted = await rt.presenterRecorder.abort(abortReason, {
                 ...(takeId ? { takeId } : {}),
               });
@@ -745,6 +813,7 @@ export function presenterRoutes(rt: Runtime): {
               }
               return { ok: true, aborted, recording: curStatus };
             }
+            updateFloatingHud(null);
             const result = await rt.presenterRecorder.stop({
               ...(takeId ? { takeId } : {}),
               onProgress: (stage, detail) => {

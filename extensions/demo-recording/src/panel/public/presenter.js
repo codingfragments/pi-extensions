@@ -590,7 +590,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         ${recButton}
         ${micControl}
         ${vuBar}
-        ${isRecording ? html`<span class="ds-badge" data-tone="warn" data-recording-clean>Clean capture (DOM overlays off)</span>` : null}
+        ${isRecording ? html`<span class="ds-badge" data-tone="warn" data-recording-clean>${data.recording?.backend === "screencapturekit" ? "Native macOS capture" : "Clean capture"}${data.overlays && data.captureSupport?.hud?.available ? " · floating HUD" : " (DOM overlays off)"}</span>` : null}
       </div>
 
       ${uploadErrorBanner}

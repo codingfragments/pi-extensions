@@ -4,6 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { defaultConfig } from "../src/config.ts";
+import { defaultProbes, runDoctor } from "../src/doctor.ts";
+import { ffmpeg } from "../src/media/ffmpeg.ts";
 import {
   MacOsSckSession,
   ensureMacOsSckBinary,
@@ -11,6 +14,11 @@ import {
   resolvePresenterBackend,
 } from "../src/presenter/capture-macos.ts";
 import { swiftcPath } from "../src/presenter/hotkey-macos.ts";
+import { buildPresenterDeck } from "../src/presenter/model.ts";
+import { PresenterRecorderManager, buildManualTakeEdit } from "../src/presenter/recorder.ts";
+import { PresenterSession } from "../src/presenter/session.ts";
+import { writeStoryboard } from "../src/storyboard/store.ts";
+import { ensureProject } from "../src/workdir/layout.ts";
 
 test("resolvePresenterBackend selects ScreenCaptureKit when ready and falls back cleanly to CDP", () => {
   const ready = { available: true, screenRecordingGranted: true, osVersion: "15.2.0" };
@@ -98,6 +106,195 @@ test("MacOsSckSession lifecycle (cross-platform mock): READY/STOP/DONE handshake
     assert.equal(stopped.rawVideo, outMp4);
     assert.equal(stopped.appAudioFile, outAppAudio);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("doctor reports macOS native capture status accurately via sckProbe", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-doctor-sck-"));
+  try {
+    const cfg = defaultConfig(tmp);
+    cfg.root = path.join(tmp, "root");
+    const baseProbes = {
+      ...defaultProbes,
+      ensureWritable: () => {},
+      chromiumPath: async () => "/fake/chromium",
+    };
+    const granted = await runDoctor(cfg, {
+      ...baseProbes,
+      sckProbe: () => ({ available: true, screenRecordingGranted: true, osVersion: "15.2.0" }),
+    });
+    assert.equal(granted.find((c) => c.name === "macOS native capture")?.status, "pass");
+
+    const denied = await runDoctor(cfg, {
+      ...baseProbes,
+      sckProbe: () => ({
+        available: true,
+        screenRecordingGranted: false,
+        reason: "Screen Recording permission not granted",
+      }),
+    });
+    assert.equal(denied.find((c) => c.name === "macOS native capture")?.status, "warn");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4 + app-audio mix) and auto-falls back to CDP on startup failure", async () => {
+  const pw = await import("playwright").catch(() => undefined);
+  if (!pw || !fs.existsSync(pw.chromium.executablePath())) return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-sck-e2e-"));
+  const cfg = defaultConfig(tmp);
+  cfg.root = path.join(tmp, "root");
+  cfg.fps = 15;
+  cfg.output = { width: 960, height: 540 };
+  const browser = await pw.chromium.launch({ headless: true });
+  try {
+    const proj = ensureProject(cfg.root, {
+      project: "sck-e2e",
+      appName: "SckApp",
+      appUrl: "http://127.0.0.1:9",
+    });
+    writeStoryboard(
+      proj.dir,
+      `title: "SCK E2E"\nstart_url: "/"\nscenes:\n  - id: 01-main\n    title: "Main"\n    goal: "Show main"\n    steps:\n      - do: click\n        target: { role: button, name: "Go" }\n        mark: go-clicked\n`,
+    );
+    const deck = buildPresenterDeck(proj.dir, {
+      appDir: path.join(cfg.root, "apps", "sckapp"),
+      storyboardVersion: 1,
+      projectSlug: "sck-e2e",
+    });
+    const session = new PresenterSession({ projectDir: proj.dir, deck });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    await page.setContent("<html><body><h1>SCK Test</h1><button>Go</button></body></html>");
+
+    // Prepare real synthetic H.264 MP4 and 48kHz WAV fixtures that our mock SCK helper writes on stop!
+    const fixtureMp4 = path.join(tmp, "fixture.mp4");
+    const fixtureAppWav = path.join(tmp, "fixture-app.wav");
+    await ffmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=navy:s=1280x720:r=15:d=1.5",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      fixtureMp4,
+    ]);
+    await ffmpeg([
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=520:duration=1.5",
+      "-ac",
+      "1",
+      "-ar",
+      "48000",
+      "-c:a",
+      "pcm_s16le",
+      fixtureAppWav,
+    ]);
+
+    const recorder = new PresenterRecorderManager();
+    const grantedProbe = () => ({
+      available: true,
+      screenRecordingGranted: true,
+      osVersion: "15.2.0",
+    });
+
+    // 1. Happy path: backend "auto" selects ScreenCaptureKit, mixes app-audio, produces valid coupled edit!
+    const st = await recorder.start({
+      projectDir: proj.dir,
+      session,
+      page,
+      config: cfg,
+      backend: "auto",
+      headed: true,
+      chromiumPid: 9999,
+      captureAppAudio: true,
+      windowMetrics: {
+        screenX: 50,
+        screenY: 50,
+        outerWidth: 1280,
+        outerHeight: 800,
+        innerWidth: 1280,
+        innerHeight: 720,
+        dpr: 1,
+      },
+      probeSck: grantedProbe,
+      transcribe: async () => [{ w: "Hello", s: 0.2, e: 0.6 }],
+      sckSpawnOverride: (cliArgs) => {
+        const outIdx = cliArgs.indexOf("--out");
+        const audioIdx = cliArgs.indexOf("--app-audio");
+        const outPath = cliArgs[outIdx + 1] as string;
+        const appAudioPath = audioIdx >= 0 ? (cliArgs[audioIdx + 1] as string) : "";
+        const t0 = Date.now();
+        return spawn(
+          process.execPath,
+          [
+            "-e",
+            `const fs = require("node:fs");
+               fs.copyFileSync(${JSON.stringify(fixtureMp4)}, ${JSON.stringify(outPath)});
+               if (${JSON.stringify(appAudioPath)}) fs.copyFileSync(${JSON.stringify(fixtureAppWav)}, ${JSON.stringify(appAudioPath)});
+               process.stdout.write("READY ${t0} 1280 720\\n");
+               process.stdin.on("data", (d) => {
+                 if (d.toString().includes("STOP")) {
+                   process.stdout.write("DONE ${t0 + 1500} 22\\n");
+                   process.exit(0);
+                 }
+               });`,
+          ],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        );
+      },
+    });
+    assert.equal(st.backend, "screencapturekit");
+    const fin = await recorder.stop();
+    assert.equal(fin.backend, "screencapturekit");
+    assert.equal(fin.hasAudio, true);
+    const meta1 = JSON.parse(fs.readFileSync(path.join(fin.takeDir, "take.json"), "utf8")) as {
+      captureBackend: string;
+      mixedAppAudio: boolean;
+      status: string;
+    };
+    assert.equal(meta1.captureBackend, "screencapturekit");
+    assert.equal(meta1.mixedAppAudio, true);
+    assert.equal(meta1.status, "ok");
+
+    const editRes = await buildManualTakeEdit({
+      projectDir: proj.dir,
+      config: cfg,
+      takeId: fin.takeId,
+      cuts: [],
+      renderDraft: false,
+    });
+    assert.equal(editRes.timeline.coupled, true);
+
+    // 2. Runtime auto-fallback: SCK helper crashes at startup -> `auto` falls back cleanly to CDP!
+    const st2 = await recorder.start({
+      projectDir: proj.dir,
+      session,
+      page,
+      config: cfg,
+      backend: "auto",
+      headed: true,
+      chromiumPid: 9999,
+      probeSck: grantedProbe,
+      sckSpawnOverride: () =>
+        spawn(
+          process.execPath,
+          ["-e", 'process.stderr.write("window minimized\\n"); process.exit(1);'],
+          {
+            stdio: ["pipe", "pipe", "pipe"],
+          },
+        ),
+    });
+    assert.equal(st2.backend, "cdp");
+    assert.match(st2.fallbackReason ?? "", /window minimized/);
+    await recorder.abort("test done");
+  } finally {
+    await browser.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

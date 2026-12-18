@@ -57,7 +57,10 @@ export const SETTING_GROUPS: { id: string; label: string; match: (key: string) =
     id: "recording",
     label: "Recording & capture",
     match: (k) =>
-      k.startsWith("recording.") || k.startsWith("viewport.") || k.startsWith("capture."),
+      k.startsWith("recording.") ||
+      k.startsWith("viewport.") ||
+      k.startsWith("capture.") ||
+      k.startsWith("presenter."),
   },
   {
     id: "output",
@@ -188,7 +191,7 @@ export function settingsView(
     const type: SettingView["type"] =
       e.key === "ttsChain"
         ? "engines"
-        : e.key === "brand" || e.key === "align.model"
+        : e.key === "brand" || e.key === "align.model" || e.key === "presenter.recording.backend"
           ? "enum"
           : Array.isArray(def)
             ? "list"
@@ -204,7 +207,9 @@ export function settingsView(
           ? brands
           : e.key === "align.model"
             ? ["tiny.en", "base.en", "small.en", "medium.en"]
-            : undefined;
+            : e.key === "presenter.recording.backend"
+              ? ["auto", "screencapturekit", "cdp"]
+              : undefined;
     const envVar = ENV_KEYS[e.key];
     return {
       key: e.key,

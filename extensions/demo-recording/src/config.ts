@@ -19,6 +19,8 @@ import { ANNOTATION_TYPES } from "./annotations/types.ts";
 export type TtsEngine = "elevenlabs" | "openai" | "kokoro" | "say";
 export const INTERACTIVE_MODES = ["none", "bundle", "standalone", "both"] as const;
 export type InteractiveMode = (typeof INTERACTIVE_MODES)[number];
+export const PRESENTER_CAPTURE_BACKENDS = ["auto", "screencapturekit", "cdp"] as const;
+export type PresenterCaptureBackend = (typeof PRESENTER_CAPTURE_BACKENDS)[number];
 
 export interface DemoRecConfig {
   /** Working directory root holding `apps/` and `projects/`. */
@@ -132,6 +134,15 @@ export interface DemoRecConfig {
     maxAutoHeals: number;
     maxQaFixPasses: number;
     maxTtsChars: number;
+  };
+  /** Live Presenter manual recording defaults (Item 36b). */
+  presenter: {
+    recording: {
+      backend: PresenterCaptureBackend;
+      normalizeAudio: boolean;
+      showCursor: boolean;
+      captureAppAudio: boolean;
+    };
   };
   /** Where the resolved config came from, for `/demo status` and doctor. */
   sources: string[];
@@ -270,6 +281,14 @@ export function defaultConfig(home: string): DemoRecConfig {
       maxAutoHeals: 3,
       maxQaFixPasses: 2,
       maxTtsChars: 25_000,
+    },
+    presenter: {
+      recording: {
+        backend: "auto",
+        normalizeAudio: true,
+        showCursor: true,
+        captureAppAudio: false,
+      },
     },
     sources: ["defaults"],
   };
@@ -643,6 +662,40 @@ function applyFile(cfg: DemoRecConfig, raw: Record<string, unknown>, home: strin
           `demo-recording config: "autopilot.${key}" must be a whole number${unit ? ` of ${unit}` : ""} from ${min} to ${max}`,
         );
       cfg.autopilot[key] = v;
+    }
+  }
+  const pr = raw.presenter as Record<string, unknown> | undefined;
+  if (pr !== undefined) {
+    if (!pr || typeof pr !== "object" || Array.isArray(pr)) {
+      throw new Error('demo-recording config: "presenter" must be an object');
+    }
+    const prRec = pr.recording as Record<string, unknown> | undefined;
+    if (prRec !== undefined) {
+      if (!prRec || typeof prRec !== "object" || Array.isArray(prRec)) {
+        throw new Error('demo-recording config: "presenter.recording" must be an object');
+      }
+      if (prRec.backend !== undefined) {
+        const b = prRec.backend;
+        if (
+          typeof b !== "string" ||
+          !(PRESENTER_CAPTURE_BACKENDS as readonly string[]).includes(b)
+        ) {
+          throw new Error(
+            `demo-recording config: "presenter.recording.backend" must be one of ${PRESENTER_CAPTURE_BACKENDS.join(" | ")}`,
+          );
+        }
+        cfg.presenter.recording.backend = b as PresenterCaptureBackend;
+      }
+      for (const key of ["normalizeAudio", "showCursor", "captureAppAudio"] as const) {
+        const v = prRec[key];
+        if (v === undefined) continue;
+        if (typeof v !== "boolean") {
+          throw new Error(
+            `demo-recording config: "presenter.recording.${key}" must be true or false`,
+          );
+        }
+        cfg.presenter.recording[key] = v;
+      }
     }
   }
 }

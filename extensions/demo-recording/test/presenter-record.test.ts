@@ -840,6 +840,62 @@ test(
         await uiPage.waitForFunction("window.__lastMicTrack?.readyState === 'ended'", undefined, {
           timeout: 5000,
         });
+
+        // 13. Delayed pre-start status response MUST NOT terminate a freshly started healthy recording!
+        await uiPage.evaluate("window.location.hash = '#/presenter'");
+        await uiPage.waitForSelector('[data-act="record-start"]', { timeout: 10_000 });
+        let releaseDelayedStatus!: () => void;
+        let sawPreStartPoll!: () => void;
+        const preStartPollSeen = new Promise<void>((r) => {
+          sawPreStartPoll = r;
+        });
+        const delayedStatusGate = new Promise<void>((r) => {
+          releaseDelayedStatus = r;
+        });
+        let delayedOnce = false;
+        await uiPage.route("**/api/presenter-record-status", async (route) => {
+          if (!delayedOnce) {
+            delayedOnce = true;
+            const resp = await route.fetch();
+            const body = await resp.text();
+            sawPreStartPoll();
+            await delayedStatusGate;
+            await route.fulfill({ response: resp, body });
+            return;
+          }
+          await route.continue();
+        });
+        // Delay getUserMedia slightly (> 1300 ms) so the background status poller fires during `starting`!
+        await uiPage.evaluate(`(() => {
+          const orig = navigator.mediaDevices.getUserMedia;
+          let once = false;
+          navigator.mediaDevices.getUserMedia = async (c) => {
+            if (!once) {
+              once = true;
+              await new Promise((r) => setTimeout(r, 1500));
+            }
+            return orig(c);
+          };
+        })()`);
+        await uiPage.click('[data-act="record-start"]');
+        await preStartPollSeen;
+        await uiPage.waitForSelector('[data-act="record-stop"]', { timeout: 10_000 });
+        // Now release the stale `idle` response captured during `starting`!
+        releaseDelayedStatus();
+        await uiPage.waitForTimeout(300);
+        assert.equal(await uiPage.evaluate("window.__lastMicTrack?.readyState"), "live");
+        assert.equal(await uiPage.isVisible('[data-act="record-stop"]'), true);
+        assert.equal(await uiPage.isDisabled('[data-act="record-stop"]'), false);
+        await uiPage.unroute("**/api/presenter-record-status");
+        // Cleanly abort take-007 so teardown is spotless
+        const activeTake7 = rt.presenterRecorder.activeTakeId();
+        assert.ok(activeTake7);
+        await apiPost("presenter-record-stop", {
+          project: "manual-e2e",
+          takeId: activeTake7,
+          abort: true,
+          reason: "test cleanup",
+        });
       } finally {
         await uiBrowser.close();
       }

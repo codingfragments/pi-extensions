@@ -240,17 +240,31 @@ function applyServerStatus(status) {
     void releaseRunHardware(run, { flushUploads: false });
     return;
   }
-  if (run.serverConfirmed && recState !== "recording") {
+  // Treat `idle` as terminal once the server has confirmed this take OR after any pre-start fetch window (> 2 s).
+  const pastStartupWindow =
+    run.recordingStartedAt > 0 && Date.now() - run.recordingStartedAt > 2000;
+  if ((run.serverConfirmed || pastStartupWindow) && recState !== "recording") {
     currentRun = null;
     void releaseRunHardware(run, { flushUploads: false });
   }
 }
 
 async function reconcileWithServerStatus() {
-  if (!currentRun || pollInFlight) return;
+  const originRun = currentRun;
+  if (!originRun || pollInFlight) return;
+  const originPhase = originRun.phase;
+  const originTakeId = originRun.takeId;
   pollInFlight = true;
   try {
     const status = await api("/api/presenter-record-status");
+    // Discard stale responses if the run was replaced or changed phase/takeId while this request was in flight!
+    if (
+      currentRun !== originRun ||
+      originRun.phase !== originPhase ||
+      originRun.takeId !== originTakeId
+    ) {
+      return;
+    }
     applyServerStatus(status);
   } catch {
     // transient network error; next poll retries
@@ -290,6 +304,7 @@ export async function startManualRecordingRun({ project, runId, micId, onRefresh
     presenterRunId: runId ?? null,
     takeId: null,
     phase: "starting",
+    recordingStartedAt: 0,
     serverConfirmed: false,
     cancelled: false,
     stoppedLocally: false,
@@ -388,7 +403,7 @@ export async function startManualRecordingRun({ project, runId, micId, onRefresh
 
     run.takeId = takeId;
     run.phase = "recording";
-    run.serverConfirmed = true;
+    run.recordingStartedAt = Date.now();
 
     // 3. Wire MediaRecorder + VU meter if mic was acquired.
     if (run.stream && recorder) {

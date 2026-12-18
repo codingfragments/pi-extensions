@@ -158,6 +158,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     try {
       await startManualRecordingRun({
         project: data.project,
+        runId: data.runId,
         micId,
         onRefreshMics: () => void refreshMics(),
         onReload: () => apiState.reload(),

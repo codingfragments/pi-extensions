@@ -2,22 +2,27 @@
 //
 // Lives ABOVE the route-scoped `Presenter` Preact component so navigating between
 // Control Room tabs (`#/presenter` -> `#/recording` -> `#/presenter`) keeps an active
-// microphone stream, MediaRecorder, VU meter, and chunk upload queue 100% intact.
+// microphone stream, MediaRecorder, VU meter, and chunk upload queue 100% intact,
+// while a self-contained background status poll tears down hardware promptly even if
+// the server aborts or ends the session while the user is on another tab.
 //
 // Correctness invariants:
 // - Every recording allocates a fresh per-run object with a monotonic `gen` and its
 //   own `AbortController` so late failures from take A can NEVER poison take B.
-// - Every `await` during startup checks `run.cancelled`, releasing acquired tracks
-//   and calling `presenter-record-stop { abort: true }` if the server already started.
+// - Startup is bound to the initiating presenter `runId`; acquired tracks are stored
+//   immediately on the run so external session termination/replacement during permission
+//   or startup cancels cleanly and aborts any started server take via `abort: true`.
 // - Every chunk operation wraps BOTH `blobToBase64` and `post` (with a 15 s timeout)
-//   inside `try/catch`, surfacing errors immediately instead of silently stalling.
-// - Ownership is retained until the server confirms stop/abort (failed stop POSTs can
-//   be retried without stranding the recording).
+//   inside `try/catch`; immediately-preceding duplicate retries are idempotent on the
+//   server, and terminal upload errors release hardware cleanly.
+// - Failed stop POSTs reconcile fresh server status before deciding whether to retain
+//   retry ownership or clear a terminally ended take.
 
-import { post } from "./core.js";
+import { api, post } from "./core.js";
 import { toast } from "./dialog.js";
 
 const CHUNK_TIMEOUT_MS = 15_000;
+const STATUS_POLL_MS = 1200;
 
 function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
@@ -63,6 +68,8 @@ let nextGen = 0;
 let currentRun = null;
 let lastResult = null;
 let beforeUnloadBound = false;
+let pollTimer = null;
+let pollInFlight = false;
 const listeners = new Set();
 
 function emit() {
@@ -94,11 +101,23 @@ function syncBeforeUnload() {
   }
 }
 
+function syncStatusPoller() {
+  if (currentRun && !pollTimer) {
+    pollTimer = setInterval(() => {
+      void reconcileWithServerStatus();
+    }, STATUS_POLL_MS);
+  } else if (!currentRun && pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
 export function getMicSnapshot() {
   const r = currentRun;
   return {
     takeId: r?.takeId ?? null,
     project: r?.project ?? null,
+    presenterRunId: r?.presenterRunId ?? null,
     starting: Boolean(r && r.phase === "starting"),
     stopping: Boolean(r && r.phase === "stopping"),
     micActive: Boolean(r?.micActive),
@@ -177,35 +196,81 @@ async function releaseRunHardware(run, { flushUploads = false } = {}) {
   }
   run.stoppedLocally = true;
   syncBeforeUnload();
+  syncStatusPoller();
   emit();
 }
 
 /**
- * Observe server recording state: tear down local mic hardware immediately if the server
- * stops, aborts, or replaces the recording externally (e.g. managed browser closed).
+ * Reconcile `currentRun` against an authoritative server snapshot (either from
+ * `/api/presenter-state` or the off-route `/api/presenter-record-status` poller).
  */
-export function syncMicStoreWithServer(serverData) {
-  if (!serverData) return;
+function applyServerStatus(status) {
+  if (!status) return;
   const run = currentRun;
-  if (!run || !run.takeId || run.phase === "starting" || run.phase === "stopping") return;
-  const serverState = serverData?.recording?.state;
-  const serverTake = serverData?.recording?.takeId;
-  if (serverData?.active && serverState === "recording" && serverTake === run.takeId) {
-    run.serverConfirmed = true;
-    return;
-  }
-  if (!serverData?.active || (serverTake && serverTake !== run.takeId)) {
+  if (!run || run.phase === "stopping") return;
+
+  const sessionActive = status.sessionActive;
+  const sessionRunId = status.sessionRunId;
+  const serverProject = status.project;
+  const recState = status.recording?.state;
+  const serverTake = status.recording?.takeId;
+
+  // Session ended, switched project, or replaced with a different presenter runId -> cancel even during startup!
+  const sessionLost =
+    sessionActive === false ||
+    (serverProject && run.project && serverProject !== run.project) ||
+    (run.presenterRunId && sessionRunId && sessionRunId !== run.presenterRunId);
+  if (sessionLost) {
     currentRun = null;
     void releaseRunHardware(run, { flushUploads: false });
     return;
   }
-  if (run.serverConfirmed && serverState !== "recording") {
+
+  if (run.phase === "starting") {
+    // Still awaiting permission/start POST for the SAME live presenter session — do not interrupt.
+    return;
+  }
+
+  if (recState === "recording" && serverTake === run.takeId) {
+    run.serverConfirmed = true;
+    return;
+  }
+  if (serverTake && run.takeId && serverTake !== run.takeId) {
+    currentRun = null;
+    void releaseRunHardware(run, { flushUploads: false });
+    return;
+  }
+  if (run.serverConfirmed && recState !== "recording") {
     currentRun = null;
     void releaseRunHardware(run, { flushUploads: false });
   }
 }
 
-/** Abort any in-flight startup or active run (e.g. when presenter session ends). */
+async function reconcileWithServerStatus() {
+  if (!currentRun || pollInFlight) return;
+  pollInFlight = true;
+  try {
+    const status = await api("/api/presenter-record-status");
+    applyServerStatus(status);
+  } catch {
+    // transient network error; next poll retries
+  } finally {
+    pollInFlight = false;
+  }
+}
+
+/** Called by the Presenter view whenever `/api/presenter-state` updates. */
+export function syncMicStoreWithServer(serverData) {
+  if (!serverData) return;
+  applyServerStatus({
+    project: serverData.project ?? null,
+    sessionActive: Boolean(serverData.active),
+    sessionRunId: serverData.active ? (serverData.runId ?? null) : null,
+    recording: serverData.recording ?? { state: "idle" },
+  });
+}
+
+/** Abort any in-flight startup or active run. */
 export async function cancelLocalMicRun() {
   const run = currentRun;
   if (!run) return;
@@ -214,7 +279,7 @@ export async function cancelLocalMicRun() {
   await releaseRunHardware(run, { flushUploads: false });
 }
 
-export async function startManualRecordingRun({ project, micId, onRefreshMics, onReload }) {
+export async function startManualRecordingRun({ project, runId, micId, onRefreshMics, onReload }) {
   if (currentRun) {
     throw new Error(`already recording ${currentRun.takeId ?? "a take"}`);
   }
@@ -222,6 +287,7 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
   const run = {
     gen,
     project,
+    presenterRunId: runId ?? null,
     takeId: null,
     phase: "starting",
     serverConfirmed: false,
@@ -244,9 +310,9 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
   currentRun = run;
   lastResult = null;
   syncBeforeUnload();
+  syncStatusPoller();
   emit();
 
-  let stream = null;
   let recorder = null;
   let serverStartedTakeId = null;
 
@@ -259,7 +325,7 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
         toast("Browser MediaRecorder is unavailable — recording video only", { kind: "warn" });
       } else if (navigator.mediaDevices?.getUserMedia) {
         try {
-          stream = await navigator.mediaDevices.getUserMedia({
+          const acquired = await navigator.mediaDevices.getUserMedia({
             audio: {
               ...(micId && micId !== "default" ? { deviceId: { exact: micId } } : {}),
               echoCancellation: true,
@@ -267,18 +333,24 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
               autoGainControl: true,
             },
           });
+          // Register tracks on `run` IMMEDIATELY so external session cancellation can stop them promptly!
+          run.stream = acquired;
           if (!isStillCurrent()) {
-            for (const t of stream.getTracks()) t.stop();
+            await releaseRunHardware(run, { flushUploads: false });
             return;
           }
           onRefreshMics?.();
           const mimeType = pickAudioMime();
-          recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+          recorder = mimeType
+            ? new MediaRecorder(acquired, { mimeType })
+            : new MediaRecorder(acquired);
+          run.recorder = recorder;
         } catch (micErr) {
-          if (stream) {
-            for (const t of stream.getTracks()) t.stop();
-            stream = null;
+          if (run.stream) {
+            for (const t of run.stream.getTracks()) t.stop();
+            run.stream = null;
           }
+          run.recorder = null;
           recorder = null;
           if (!isStillCurrent()) return;
           toast(
@@ -290,18 +362,21 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
     }
 
     if (!isStillCurrent()) {
-      if (stream) for (const t of stream.getTracks()) t.stop();
+      await releaseRunHardware(run, { flushUploads: false });
       return;
     }
 
-    // 2. Start server-side video + event/layout capture.
-    const startRes = await post("/api/presenter-record-start", { project });
+    // 2. Start server-side video + event/layout capture bound strictly to `runId`.
+    const startRes = await post("/api/presenter-record-start", {
+      project,
+      ...(runId ? { runId } : {}),
+    });
     const takeId = startRes?.recording?.takeId;
     if (!takeId) throw new Error("server did not return a recording takeId");
     serverStartedTakeId = takeId;
 
     if (!isStillCurrent()) {
-      if (stream) for (const t of stream.getTracks()) t.stop();
+      await releaseRunHardware(run, { flushUploads: false });
       await post("/api/presenter-record-stop", {
         project,
         takeId,
@@ -313,36 +388,67 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
 
     run.takeId = takeId;
     run.phase = "recording";
+    run.serverConfirmed = true;
 
     // 3. Wire MediaRecorder + VU meter if mic was acquired.
-    if (stream && recorder) {
-      run.stream = stream;
-      run.recorder = recorder;
+    if (run.stream && recorder) {
       run.mimeType = recorder.mimeType || pickAudioMime() || "audio/webm";
 
-      const markRunError = (msg) => {
+      const markRunError = (msg, releaseHardware = true) => {
         if (currentRun !== run || run.cancelled) return;
         run.failed = true;
         run.uploadError = msg;
         run.micActive = false;
-        emit();
         toast(msg, { kind: "error" });
+        if (releaseHardware) {
+          // Stop local mic hardware cleanly on fatal recorder/upload failure while keeping `run.takeId`
+          // owned so the user can still cleanly Stop & save (or see what happened).
+          if (run.rafId) {
+            cancelAnimationFrame(run.rafId);
+            run.rafId = 0;
+          }
+          run.vuLevel = 0;
+          const r = run.recorder;
+          const st = run.stream;
+          const ac = run.audioCtx;
+          run.recorder = null;
+          run.stream = null;
+          run.audioCtx = null;
+          if (r && r.state !== "inactive") {
+            r.ondataavailable = null;
+            try {
+              r.stop();
+            } catch {
+              // ignore
+            }
+          }
+          if (st) {
+            for (const track of st.getTracks()) {
+              track.onended = null;
+              track.stop();
+            }
+          }
+          if (ac) void ac.close().catch(() => {});
+          run.stoppedLocally = true;
+          syncBeforeUnload();
+        }
+        emit();
       };
 
-      for (const track of stream.getAudioTracks()) {
+      for (const track of run.stream.getAudioTracks()) {
         track.onended = () => {
-          markRunError("Microphone input ended unexpectedly during recording");
+          markRunError("Microphone input ended unexpectedly during recording", true);
         };
       }
       recorder.onerror = (ev) => {
-        markRunError(`Microphone recorder error: ${ev?.error?.message ?? "unknown error"}`);
+        markRunError(`Microphone recorder error: ${ev?.error?.message ?? "unknown error"}`, true);
       };
 
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (Ctx) {
         const audioCtx = new Ctx();
         run.audioCtx = audioCtx;
-        const src = audioCtx.createMediaStreamSource(stream);
+        const src = audioCtx.createMediaStreamSource(run.stream);
         const analyser = audioCtx.createAnalyser();
         analyser.fftSize = 256;
         src.connect(analyser);
@@ -398,9 +504,15 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
                 cleanup();
                 lastErr = err;
                 if (currentRun !== run || run.cancelled) return;
+                // Server already aborted or moved to another take -> immediately release local hardware!
+                if (/no active|belongs to/i.test(String(err?.message ?? ""))) {
+                  currentRun = null;
+                  void releaseRunHardware(run, { flushUploads: false });
+                  return;
+                }
                 if (
                   attempt === 0 &&
-                  !/out-of-order|belongs to|no active/i.test(String(err?.message ?? ""))
+                  !/out-of-order|conflicting duplicate/i.test(String(err?.message ?? ""))
                 ) {
                   await new Promise((r) => setTimeout(r, 150));
                   continue;
@@ -410,10 +522,12 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
             }
             markRunError(
               `Microphone upload failed at chunk ${mySeq}: ${lastErr?.message ?? String(lastErr)}`,
+              true,
             );
           } catch (encodeErr) {
             markRunError(
               `Microphone encoding failed at chunk ${mySeq}: ${encodeErr?.message ?? String(encodeErr)}`,
+              true,
             );
           }
         });
@@ -426,7 +540,7 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
 
     emit();
     toast(
-      stream && recorder
+      run.stream && recorder
         ? `Recording ${takeId} with live microphone (DOM overlays hidden from capture)`
         : `Recording ${takeId} (video only)`,
       { kind: "ok" },
@@ -435,9 +549,6 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
   } catch (err) {
     if (currentRun === run) currentRun = null;
     await releaseRunHardware(run, { flushUploads: false });
-    if (stream) {
-      for (const t of stream.getTracks()) t.stop();
-    }
     if (serverStartedTakeId) {
       // Abort (NOT finalize!) the server take so startup failures never publish a bogus take or VO!
       await post("/api/presenter-record-stop", {
@@ -447,6 +558,7 @@ export async function startManualRecordingRun({ project, micId, onRefreshMics, o
         reason: err instanceof Error ? err.message : "startup failed",
       }).catch(() => {});
     }
+    syncStatusPoller();
     onReload?.();
     throw err;
   }
@@ -480,6 +592,7 @@ export async function stopManualRecordingRun({ project, serverTakeId, onReload }
     // Clear ownership ONLY after the server confirmed terminal finalization!
     if (currentRun === run) currentRun = null;
     syncBeforeUnload();
+    syncStatusPoller();
     if (fin) {
       lastResult = { ...fin, uploadError: uploadError ?? null };
       if (uploadError) {
@@ -502,9 +615,24 @@ export async function stopManualRecordingRun({ project, serverTakeId, onReload }
     emit();
     return fin;
   } catch (err) {
-    // Retain recoverable ownership so the user can retry Stop & save!
+    // Reconcile fresh server status before deciding whether to retain retry ownership or clear!
     if (currentRun === run) {
-      run.phase = "recording";
+      let stillActiveSameTake = false;
+      try {
+        const fresh = await api("/api/presenter-record-status");
+        stillActiveSameTake =
+          fresh?.recording?.state === "recording" && fresh?.recording?.takeId === run.takeId;
+      } catch {
+        // If status check itself fails (e.g. server unreachable), keep retry ownership.
+        stillActiveSameTake = true;
+      }
+      if (stillActiveSameTake) {
+        run.phase = "recording";
+      } else {
+        currentRun = null;
+      }
+      syncBeforeUnload();
+      syncStatusPoller();
       emit();
     }
     throw err;
@@ -529,6 +657,7 @@ export async function abortRemoteRecordingRun({ project, takeId, onReload }) {
     });
     toast(`Cancelled recording ${takeId ?? ""}`.trim(), { kind: "info" });
   } finally {
+    syncStatusPoller();
     onReload?.();
   }
 }

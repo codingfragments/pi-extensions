@@ -9,6 +9,7 @@
  * `{ word }` annotation anchors, and QA work identically to TTS takes.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ffmpeg, ffprobe } from "../media/ffmpeg.ts";
@@ -115,6 +116,8 @@ export class PresenterAudioReceiver {
   private expectedSeq = 0;
   private totalBytes = 0;
   private audioStartEpochMs: number | undefined;
+  private lastChunkHash: string | undefined;
+  private lastChunkAck: AudioChunkAck | undefined;
   private closed = false;
 
   constructor(takeDir: string) {
@@ -150,7 +153,8 @@ export class PresenterAudioReceiver {
     if (!Number.isInteger(opts.seq) || opts.seq < 0) {
       throw new Error('"seq" must be a non-negative integer');
     }
-    if (opts.seq !== this.expectedSeq) {
+    const isImmediateRetry = opts.seq === this.expectedSeq - 1 && this.lastChunkHash !== undefined;
+    if (opts.seq !== this.expectedSeq && !isImmediateRetry) {
       throw new Error(
         `out-of-order audio chunk (expected seq ${this.expectedSeq}, got ${opts.seq})`,
       );
@@ -181,6 +185,15 @@ export class PresenterAudioReceiver {
     if (buf.length > MAX_AUDIO_CHUNK_BYTES) {
       throw new Error(`audio chunk exceeds ${MAX_AUDIO_CHUNK_BYTES} bytes`);
     }
+    const hash = crypto.createHash("sha256").update(buf).digest("hex");
+    if (isImmediateRetry) {
+      if (hash === this.lastChunkHash && this.lastChunkAck) {
+        return { ...this.lastChunkAck };
+      }
+      throw new Error(
+        `conflicting duplicate audio chunk for seq ${opts.seq} (expected seq ${this.expectedSeq})`,
+      );
+    }
     if (this.totalBytes + buf.length > MAX_TOTAL_AUDIO_BYTES) {
       throw new Error("maximum total audio recording size reached");
     }
@@ -195,12 +208,15 @@ export class PresenterAudioReceiver {
     fs.appendFileSync(this.rawFile, buf);
     this.totalBytes += buf.length;
     this.expectedSeq += 1;
-    return {
+    const ack: AudioChunkAck = {
       seq: opts.seq,
       bytes: buf.length,
       totalBytes: this.totalBytes,
       chunks: this.expectedSeq,
     };
+    this.lastChunkHash = hash;
+    this.lastChunkAck = ack;
+    return { ...ack };
   }
 
   /**

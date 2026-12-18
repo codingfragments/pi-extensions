@@ -195,8 +195,12 @@ export function presenterRoutes(rt: Runtime): {
       },
       "presenter-record-status": () => {
         const p = rt.activeProject();
+        const session = rt.presenter.active();
+        const activeForProject = Boolean(p && session && session.deck.project === p.slug);
         return {
           project: p?.slug ?? null,
+          sessionActive: activeForProject,
+          sessionRunId: activeForProject ? (session?.snapshot().runId ?? null) : null,
           recording: rt.presenterRecorder.status(),
         };
       },
@@ -623,11 +627,23 @@ export function presenterRoutes(rt: Runtime): {
           }
           viewport = { width: w, height: h };
         }
+        let expectedRunId: string | undefined;
+        if (body.runId !== undefined && body.runId !== null && body.runId !== "") {
+          if (typeof body.runId !== "string" || !body.runId.trim()) {
+            throw new Error('"runId" must be a non-empty string');
+          }
+          expectedRunId = body.runId.trim();
+        }
         return rt.presenter.withLock(async () => {
           const p = requireProject(body.project);
           const session = rt.presenter.active();
           if (!session || session.deck.project !== p.slug) {
             throw new Error("start a live presenter session before recording");
+          }
+          if (expectedRunId && session.snapshot().runId !== expectedRunId) {
+            throw new Error(
+              `presenter session changed (expected "${expectedRunId}", active is "${session.snapshot().runId}")`,
+            );
           }
           const page = rt.presenterBrowser.currentPage();
           if (!page) {

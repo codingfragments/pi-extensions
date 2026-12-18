@@ -356,6 +356,16 @@ test(
       );
       assert.equal(hasOverlayBefore, true);
 
+      // Stale presenter runId MUST be rejected on start!
+      await assert.rejects(
+        () =>
+          apiPost("presenter-record-start", {
+            project: "manual-e2e",
+            runId: "stale-run-id-999",
+          }),
+        /presenter session changed/,
+      );
+
       // 2. Start manual recording -> DOM overlay MUST be cleared and stay absent!
       const started = await apiPost("presenter-record-start", {
         project: "manual-e2e",
@@ -766,6 +776,7 @@ test(
             const dest = ac.createMediaStreamDestination();
             osc.connect(dest);
             osc.start();
+            window.__lastMicTrack = dest.stream.getAudioTracks()[0];
             return dest.stream;
           };
           if (!navigator.mediaDevices) {
@@ -808,6 +819,27 @@ test(
         await uiPage.waitForSelector('[data-manual-cut-trim="take-005"]', { timeout: 10_000 });
         await uiPage.click('[data-act="build-coupled-edit"]');
         await uiPage.waitForSelector("[data-coupled-edit-built]", { timeout: 20_000 });
+
+        // 12. Off-route external abort: start recording -> navigate to #/recording -> abort on server -> assert mic track ends WITHOUT returning to #/presenter!
+        await uiPage.evaluate("window.location.hash = '#/presenter'");
+        await uiPage.waitForSelector('[data-act="record-start"]', { timeout: 10_000 });
+        await uiPage.click('[data-act="record-start"]');
+        await uiPage.waitForSelector('[data-act="record-stop"]', { timeout: 10_000 });
+        await uiPage.evaluate("window.location.hash = '#/recording'");
+        await uiPage.waitForTimeout(300);
+        const trackStateBefore = await uiPage.evaluate("window.__lastMicTrack?.readyState");
+        assert.equal(trackStateBefore, "live");
+        const activeTake6 = rt.presenterRecorder.activeTakeId();
+        assert.ok(activeTake6);
+        await apiPost("presenter-record-stop", {
+          project: "manual-e2e",
+          takeId: activeTake6,
+          abort: true,
+          reason: "external abort while off-route",
+        });
+        await uiPage.waitForFunction("window.__lastMicTrack?.readyState === 'ended'", undefined, {
+          timeout: 5000,
+        });
       } finally {
         await uiBrowser.close();
       }

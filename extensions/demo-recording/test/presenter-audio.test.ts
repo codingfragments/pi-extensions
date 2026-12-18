@@ -133,6 +133,16 @@ test("PresenterAudioReceiver rejects malformed base64 and arbitrary comma prefix
     const ack = rx.appendChunk({ seq: 0, dataBase64: "data:audio/webm;codecs=opus;base64,AAAA" });
     assert.equal(ack.seq, 0);
     assert.equal(ack.bytes, 3);
+    // Identical immediately-preceding retry (lost ack) is idempotent without duplicating bytes!
+    const retryAck = rx.appendChunk({ seq: 0, dataBase64: "AAAA" });
+    assert.deepEqual(retryAck, ack);
+    assert.equal(rx.bytesReceived, 3);
+    // Conflicting duplicate for seq 0 is rejected
+    assert.throws(() => rx.appendChunk({ seq: 0, dataBase64: "BBBB" }), /conflicting duplicate/);
+    // Subsequent seq 1 still uploads cleanly after an idempotent retry!
+    const ack1 = rx.appendChunk({ seq: 1, dataBase64: "BBBB" });
+    assert.equal(ack1.seq, 1);
+    assert.equal(ack1.totalBytes, 6);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

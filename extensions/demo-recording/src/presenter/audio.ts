@@ -53,10 +53,24 @@ export interface FinalizedAudio {
   hasAudio: boolean;
   /** Duration measured by ffprobe (seconds). */
   durationSec: number;
-  /** Effective clock offset applied (ms: audioStartEpochMs - takeT0). */
+  /** Effective clock offset actually applied to audio filters (ms: clamped ±30 s, 0 within ±15 ms). */
   offsetMs: number;
+  /** Unmodified raw clock difference observed (`audioStartEpochMs - takeT0`, ms). */
+  rawOffsetMs: number;
   /** True when app audio was mixed in. */
   mixedAppAudio: boolean;
+}
+
+const DATA_URL_AUDIO_RE = /^data:audio\/[a-z0-9.+-]+(?:;[a-z0-9=.+-]+)*;base64,/i;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const MAX_ENCODED_BASE64_CHARS = Math.ceil((MAX_AUDIO_CHUNK_BYTES * 4) / 3) + 4;
+
+/** Compute the effective clock offset actually applied by audio filters (0 within ±15 ms, clamped to ±30 s). */
+export function effectiveAudioOffsetMs(rawOffsetMs: number): number {
+  if (!Number.isFinite(rawOffsetMs)) return 0;
+  const rounded = Math.round(rawOffsetMs);
+  if (Math.abs(rounded) <= 15) return 0;
+  return Math.max(-30_000, Math.min(30_000, rounded));
 }
 
 /**
@@ -71,13 +85,11 @@ export function buildMicFilterChain(opts: {
   maxDurationSec?: number;
 }): string[] {
   const filters: string[] = [];
-  const off = Math.round(opts.offsetMs);
-  if (off > 15) {
-    // Cap absurd clock skew at 30s so a bad client clock cannot blow up memory.
-    const clamped = Math.min(off, 30_000);
-    filters.push(`adelay=${clamped}:all=1`);
-  } else if (off < -15) {
-    const trimSec = Math.min(Math.abs(off), 30_000) / 1000;
+  const off = effectiveAudioOffsetMs(opts.offsetMs);
+  if (off > 0) {
+    filters.push(`adelay=${off}:all=1`);
+  } else if (off < 0) {
+    const trimSec = Math.abs(off) / 1000;
     filters.push(`atrim=start=${trimSec.toFixed(3)}`, "asetpts=PTS-STARTPTS");
   }
   if (opts.normalize) {
@@ -146,10 +158,22 @@ export class PresenterAudioReceiver {
     if (typeof opts.dataBase64 !== "string" || !opts.dataBase64.length) {
       throw new Error('"data" must be a non-empty base64 string');
     }
-    // Strip optional data URL prefix if present.
-    const clean = opts.dataBase64.includes(",")
-      ? opts.dataBase64.slice(opts.dataBase64.indexOf(",") + 1)
-      : opts.dataBase64;
+    // Strip ONLY a valid `data:audio/...;base64,` prefix; reject arbitrary commas or non-base64 bytes.
+    let clean = opts.dataBase64.trim();
+    if (clean.startsWith("data:")) {
+      const m = DATA_URL_AUDIO_RE.exec(clean);
+      if (!m) {
+        throw new Error("invalid audio data URL prefix");
+      }
+      clean = clean.slice(m[0].length);
+    }
+    clean = clean.replace(/\s+/g, "");
+    if (clean.length > MAX_ENCODED_BASE64_CHARS) {
+      throw new Error(`audio chunk exceeds ${MAX_AUDIO_CHUNK_BYTES} bytes`);
+    }
+    if (!clean.length || clean.length % 4 !== 0 || !STRICT_BASE64_RE.test(clean)) {
+      throw new Error("audio chunk is not valid base64");
+    }
     const buf = Buffer.from(clean, "base64");
     if (!buf.length) {
       throw new Error("audio chunk decoded to 0 bytes");
@@ -189,8 +213,9 @@ export class PresenterAudioReceiver {
     const outFile = path.join(this.takeDir, "mic.wav");
     const targetSec = Math.max(0.2, opts.durationMs / 1000);
     const normalize = opts.normalize !== false;
-    const offsetMs =
+    const rawOffsetMs =
       this.audioStartEpochMs !== undefined ? this.audioStartEpochMs - opts.takeT0 : 0;
+    const offsetMs = effectiveAudioOffsetMs(rawOffsetMs);
 
     const hasMic = Boolean(this.rawFile && fs.existsSync(this.rawFile) && this.totalBytes > 0);
     const hasApp = Boolean(
@@ -203,7 +228,14 @@ export class PresenterAudioReceiver {
       await generateSilenceWav(outFile, targetSec);
       const durationSec = await probeAudioDurationSec(outFile, targetSec);
       this.cleanupRaw();
-      return { file: outFile, hasAudio: false, durationSec, offsetMs: 0, mixedAppAudio: false };
+      return {
+        file: outFile,
+        hasAudio: false,
+        durationSec,
+        offsetMs: 0,
+        rawOffsetMs: 0,
+        mixedAppAudio: false,
+      };
     }
 
     if (hasMic && !hasApp) {
@@ -226,7 +258,14 @@ export class PresenterAudioReceiver {
       ]);
       const durationSec = await probeAudioDurationSec(outFile, targetSec);
       this.cleanupRaw();
-      return { file: outFile, hasAudio: true, durationSec, offsetMs, mixedAppAudio: false };
+      return {
+        file: outFile,
+        hasAudio: true,
+        durationSec,
+        offsetMs,
+        rawOffsetMs,
+        mixedAppAudio: false,
+      };
     }
 
     if (!hasMic && hasApp) {
@@ -245,7 +284,14 @@ export class PresenterAudioReceiver {
       ]);
       const durationSec = await probeAudioDurationSec(outFile, targetSec);
       this.cleanupRaw();
-      return { file: outFile, hasAudio: true, durationSec, offsetMs: 0, mixedAppAudio: true };
+      return {
+        file: outFile,
+        hasAudio: true,
+        durationSec,
+        offsetMs: 0,
+        rawOffsetMs: 0,
+        mixedAppAudio: true,
+      };
     }
 
     // Both mic and app audio present: align/normalize mic, gently duck app audio (-8 dB) and mix.
@@ -274,7 +320,14 @@ export class PresenterAudioReceiver {
     ]);
     const durationSec = await probeAudioDurationSec(outFile, targetSec);
     this.cleanupRaw();
-    return { file: outFile, hasAudio: true, durationSec, offsetMs, mixedAppAudio: true };
+    return {
+      file: outFile,
+      hasAudio: true,
+      durationSec,
+      offsetMs,
+      rawOffsetMs,
+      mixedAppAudio: true,
+    };
   }
 
   cleanupRaw(): void {

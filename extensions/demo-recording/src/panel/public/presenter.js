@@ -95,6 +95,9 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
   const [mics, setMics] = useState([]);
   const [micId, setMicId] = useState("default");
   const [vuLevel, setVuLevel] = useState(0);
+  const [localRecTakeId, setLocalRecTakeId] = useState(null);
+  const [localMicActive, setLocalMicActive] = useState(false);
+  const [audioUploadError, setAudioUploadError] = useState(null);
   const [lastManualTake, setLastManualTake] = useState(null);
   const [showScript, setShowScript] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -102,6 +105,8 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
   const dataRef = useRef(data);
   dataRef.current = data;
   const mediaRef = useRef({
+    takeId: null,
+    serverConfirmed: false,
     recorder: null,
     stream: null,
     audioCtx: null,
@@ -109,6 +114,8 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     seq: 0,
     startedAtMs: 0,
     mimeType: "",
+    failed: false,
+    uploadError: null,
     uploadChain: Promise.resolve(),
   });
 
@@ -124,7 +131,11 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
 
   // Smooth 500 ms live timer tick while unpaused or actively recording
   const isRecording = data?.recording?.state === "recording";
+  const isStarting = data?.recording?.state === "starting";
   const isFinalizing = data?.recording?.state === "finalizing";
+  const recLocked = isRecording || isStarting || isFinalizing || recBusy;
+  const ownsLocalRec = Boolean(localRecTakeId && data?.recording?.takeId === localRecTakeId);
+
   useEffect(() => {
     if (!data?.active || (data.paused && !isRecording)) return undefined;
     setNow(Date.now());
@@ -132,9 +143,9 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     return () => clearInterval(id);
   }, [data?.active, data?.paused, data?.snapshotAt, isRecording]);
 
-  // Warn before closing/reloading the Companion while a live recording is capturing mic audio.
+  // Warn before closing/reloading ONLY the Companion window that actively owns a live recording.
   useEffect(() => {
-    if (!isRecording) return undefined;
+    if (!isRecording || !ownsLocalRec) return undefined;
     const onBeforeUnload = (e) => {
       e.preventDefault();
       e.returnValue = "A live manual recording is in progress.";
@@ -142,7 +153,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [isRecording]);
+  }, [isRecording, ownsLocalRec]);
 
   // Discover available audio input devices (best-effort; labels populate once mic permission is granted).
   const refreshMics = async () => {
@@ -166,40 +177,89 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     return () => md.removeEventListener("devicechange", refreshMics);
   }, []);
 
-  const stopLocalMic = async () => {
+  /** Idempotent local mic + recorder teardown; optionally waits for pending uploads before release. */
+  const stopLocalMic = async ({ flushUploads = true } = {}) => {
     const m = mediaRef.current;
     if (m.rafId) {
       cancelAnimationFrame(m.rafId);
       m.rafId = 0;
     }
     setVuLevel(0);
-    if (m.recorder && m.recorder.state !== "inactive") {
+    setLocalMicActive(false);
+
+    const rec = m.recorder;
+    const stream = m.stream;
+    const audioCtx = m.audioCtx;
+    m.recorder = null;
+    m.stream = null;
+    m.audioCtx = null;
+
+    if (rec && rec.state !== "inactive") {
+      if (!flushUploads) {
+        m.failed = true;
+        rec.ondataavailable = null;
+      }
       await new Promise((resolve) => {
-        const rec = m.recorder;
-        rec.addEventListener("stop", resolve, { once: true });
+        const timer = setTimeout(resolve, 2500);
+        rec.addEventListener(
+          "stop",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
         try {
           rec.stop();
         } catch {
+          clearTimeout(timer);
           resolve();
         }
       });
     }
-    // Wait for every queued chunk upload (including the final stop chunk) to flush to the server.
-    await m.uploadChain.catch(() => {});
-    if (m.audioCtx) {
-      await m.audioCtx.close().catch(() => {});
-      m.audioCtx = null;
+    // Always release hardware mic tracks promptly (never block track release on a stuck upload!).
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        track.onended = null;
+        track.stop();
+      }
     }
-    if (m.stream) {
-      for (const track of m.stream.getTracks()) track.stop();
-      m.stream = null;
+    if (audioCtx) {
+      await audioCtx.close().catch(() => {});
     }
-    m.recorder = null;
+    if (flushUploads && !m.failed) {
+      await m.uploadChain.catch(() => {});
+    }
+    const err = m.uploadError;
+    m.takeId = null;
+    m.serverConfirmed = false;
+    setLocalRecTakeId(null);
+    return { uploadError: err };
   };
+
+  // Tear down local mic hardware immediately if the server stops, aborts, or replaces the recording!
+  useEffect(() => {
+    const m = mediaRef.current;
+    const owned = m.takeId;
+    if (!owned) return;
+    const serverState = data?.recording?.state;
+    const serverTake = data?.recording?.takeId;
+    if (data?.active && serverState === "recording" && serverTake === owned) {
+      m.serverConfirmed = true;
+      return;
+    }
+    if (!data?.active || (serverTake && serverTake !== owned)) {
+      void stopLocalMic({ flushUploads: false });
+      return;
+    }
+    if (m.serverConfirmed && serverState !== "recording") {
+      void stopLocalMic({ flushUploads: false });
+    }
+  }, [data?.active, data?.recording?.state, data?.recording?.takeId]);
 
   useEffect(
     () => () => {
-      void stopLocalMic();
+      void stopLocalMic({ flushUploads: false });
     },
     [],
   );
@@ -212,46 +272,87 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     }
     setRecBusy(true);
     setLastManualTake(null);
+    setAudioUploadError(null);
     let stream = null;
     let audioCtx = null;
+    let recorder = null;
+    let serverStartedTakeId = null;
     try {
-      // Acquire mic BEFORE starting video so a permission prompt never wastes opening frames.
-      if (micId !== "none" && navigator.mediaDevices?.getUserMedia) {
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              ...(micId && micId !== "default" ? { deviceId: { exact: micId } } : {}),
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-          });
-          void refreshMics();
-        } catch (micErr) {
-          toast(
-            `Mic unavailable (${micErr?.message ?? "permission denied"}) — recording video only`,
-            {
-              kind: "warn",
-            },
-          );
-          stream = null;
+      // Preflight mic & MediaRecorder BEFORE starting server video capture so setup failures
+      // never leave an orphaned server take or waste opening frames on a permission prompt.
+      if (micId !== "none") {
+        if (typeof MediaRecorder === "undefined") {
+          toast("Browser MediaRecorder is unavailable — recording video only", { kind: "warn" });
+        } else if (navigator.mediaDevices?.getUserMedia) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                ...(micId && micId !== "default" ? { deviceId: { exact: micId } } : {}),
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+            });
+            void refreshMics();
+            const mimeType = pickAudioMime();
+            recorder = mimeType
+              ? new MediaRecorder(stream, { mimeType })
+              : new MediaRecorder(stream);
+          } catch (micErr) {
+            if (stream) {
+              for (const t of stream.getTracks()) t.stop();
+              stream = null;
+            }
+            recorder = null;
+            toast(
+              `Mic unavailable (${micErr?.message ?? "permission denied"}) — recording video only`,
+              { kind: "warn" },
+            );
+          }
         }
       }
 
       const startRes = await post("/api/presenter-record-start", { project: data.project });
-      const takeId = startRes?.recording?.takeId ?? "take";
+      const takeId = startRes?.recording?.takeId;
+      if (!takeId) throw new Error("server did not return a recording takeId");
+      serverStartedTakeId = takeId;
 
-      if (stream && typeof MediaRecorder !== "undefined") {
-        const mimeType = pickAudioMime();
-        const recorder = mimeType
-          ? new MediaRecorder(stream, { mimeType })
-          : new MediaRecorder(stream);
-        const m = mediaRef.current;
+      const m = mediaRef.current;
+      m.takeId = takeId;
+      m.serverConfirmed = false;
+      m.seq = 0;
+      m.failed = false;
+      m.uploadError = null;
+      m.uploadChain = Promise.resolve();
+      setLocalRecTakeId(takeId);
+
+      if (stream && recorder) {
         m.stream = stream;
         m.recorder = recorder;
-        m.seq = 0;
-        m.mimeType = recorder.mimeType || mimeType || "audio/webm";
-        m.uploadChain = Promise.resolve();
+        m.mimeType = recorder.mimeType || pickAudioMime() || "audio/webm";
+
+        // Detect dropped/unplugged mic tracks immediately.
+        for (const track of stream.getAudioTracks()) {
+          track.onended = () => {
+            if (mediaRef.current.takeId !== takeId) return;
+            const msg = "Microphone input ended unexpectedly during recording";
+            mediaRef.current.failed = true;
+            mediaRef.current.uploadError = msg;
+            setAudioUploadError(msg);
+            setLocalMicActive(false);
+            toast(msg, { kind: "error" });
+          };
+        }
+
+        recorder.onerror = (ev) => {
+          if (mediaRef.current.takeId !== takeId) return;
+          const msg = `Microphone recorder error: ${ev?.error?.message ?? "unknown error"}`;
+          mediaRef.current.failed = true;
+          mediaRef.current.uploadError = msg;
+          setAudioUploadError(msg);
+          setLocalMicActive(false);
+          toast(msg, { kind: "error" });
+        };
 
         // Live Web Audio VU meter (~15–30 Hz level readout)
         const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -264,7 +365,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
           src.connect(analyser);
           const samples = new Uint8Array(analyser.fftSize);
           const tickVu = () => {
-            if (!mediaRef.current.audioCtx) return;
+            if (!mediaRef.current.audioCtx || mediaRef.current.takeId !== takeId) return;
             analyser.getByteTimeDomainData(samples);
             let sum = 0;
             for (let i = 0; i < samples.length; i++) {
@@ -280,39 +381,76 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
 
         recorder.ondataavailable = (ev) => {
           if (!ev.data || ev.data.size === 0) return;
+          if (mediaRef.current.failed || mediaRef.current.takeId !== takeId) return;
           const mySeq = m.seq++;
           const blob = ev.data;
           const proj = data.project;
           const startedAt = mySeq === 0 ? m.startedAtMs : undefined;
           const mime = m.mimeType;
           m.uploadChain = m.uploadChain.then(async () => {
+            if (mediaRef.current.failed || mediaRef.current.takeId !== takeId) return;
             const b64 = await blobToBase64(blob);
-            await post("/api/presenter-record-audio-chunk", {
-              project: proj,
-              seq: mySeq,
-              data: b64,
-              mimeType: mime,
-              ...(startedAt !== undefined ? { startedAtMs: startedAt } : {}),
-            });
+            let lastErr = null;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              try {
+                await post("/api/presenter-record-audio-chunk", {
+                  project: proj,
+                  takeId,
+                  seq: mySeq,
+                  data: b64,
+                  mimeType: mime,
+                  ...(startedAt !== undefined ? { startedAtMs: startedAt } : {}),
+                });
+                return;
+              } catch (err) {
+                lastErr = err;
+                // Only retry once for transient network failures; sequence/state errors fail fast.
+                if (
+                  attempt === 0 &&
+                  !/out-of-order|belongs to|no active/i.test(String(err?.message ?? ""))
+                ) {
+                  await new Promise((r) => setTimeout(r, 150));
+                  continue;
+                }
+                break;
+              }
+            }
+            const msg = `Microphone upload failed at chunk ${mySeq}: ${lastErr?.message ?? String(lastErr)}`;
+            mediaRef.current.failed = true;
+            mediaRef.current.uploadError = msg;
+            setAudioUploadError(msg);
+            toast(msg, { kind: "error" });
           });
         };
         m.startedAtMs = Date.now();
         recorder.start(1000);
+        setLocalMicActive(true);
+      } else {
+        setLocalMicActive(false);
       }
 
       toast(
-        stream
+        stream && recorder
           ? `Recording ${takeId} with live microphone (DOM overlays hidden from capture)`
           : `Recording ${takeId} (video only)`,
         { kind: "ok" },
       );
       apiState.reload();
     } catch (e) {
+      await stopLocalMic({ flushUploads: false });
       if (audioCtx) await audioCtx.close().catch(() => {});
       if (stream) {
         for (const t of stream.getTracks()) t.stop();
       }
+      if (serverStartedTakeId) {
+        // Roll back server capture cleanly if MediaRecorder startup threw after server start.
+        await post("/api/presenter-record-stop", {
+          project: data.project,
+          takeId: serverStartedTakeId,
+        }).catch(() => {});
+      }
       errorToast(e, "start manual recording");
+      apiState.reload();
     } finally {
       setRecBusy(false);
     }
@@ -320,22 +458,50 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
 
   const stopManualRecording = async () => {
     if (!data?.active) return;
+    const serverTakeId = data.recording?.takeId;
+    if (serverTakeId && localRecTakeId && serverTakeId !== localRecTakeId) {
+      toast("Active recording belongs to a different take — refreshing state", { kind: "warn" });
+      apiState.reload();
+      return;
+    }
+    if (serverTakeId && !localRecTakeId) {
+      toast(
+        "This recording's microphone is owned by another Companion window — stop it from that window so mic audio flushes cleanly",
+        { kind: "warn" },
+      );
+      return;
+    }
     setRecBusy(true);
     try {
-      await stopLocalMic();
-      const res = await post("/api/presenter-record-stop", { project: data.project });
+      const { uploadError } = await stopLocalMic({ flushUploads: true });
+      const res = await post("/api/presenter-record-stop", {
+        project: data.project,
+        ...(serverTakeId ? { takeId: serverTakeId } : {}),
+      });
       const fin = res?.result;
       if (fin) {
-        setLastManualTake(fin);
-        toast(
-          `Saved ${fin.takeId} (${(fin.durationMs / 1000).toFixed(1)} s, VO v${fin.voVersion}) — open Recording tab to review cuts & build edit`,
-          { kind: "ok" },
-        );
+        setLastManualTake({ ...fin, uploadError: uploadError ?? null });
+        if (uploadError) {
+          toast(
+            `${fin.takeId} saved with incomplete mic audio (${uploadError}) — review in Recording tab`,
+            { kind: "warn" },
+          );
+        } else if (fin.transcriptionStatus === "failed") {
+          toast(
+            `Saved ${fin.takeId} with mic audio, but local Whisper transcription failed (${fin.transcriptionError ?? "check uv"})`,
+            { kind: "warn" },
+          );
+        } else {
+          toast(
+            `Saved ${fin.takeId} (${(fin.durationMs / 1000).toFixed(1)} s, VO v${fin.voVersion}) — open Recording tab to review cuts & build edit`,
+            { kind: "ok" },
+          );
+        }
       }
-      apiState.reload();
     } catch (e) {
       errorToast(e, "stop manual recording");
     } finally {
+      apiState.reload();
       setRecBusy(false);
     }
   };
@@ -595,29 +761,36 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     ? Number(String(lastManualTake.takeId).replace(/^take-0*/, ""))
     : null;
 
-  const micControl = html`<select class="ds-input ds-presenter-mic" aria-label="Microphone input" data-presenter-mic disabled=${isRecording || recBusy} value=${micId} onChange=${(e) => setMicId(e.target.value)}>
+  const micControl = html`<select class="ds-input ds-presenter-mic" aria-label="Microphone input" data-presenter-mic disabled=${recLocked} value=${micId} onChange=${(e) => setMicId(e.target.value)}>
     <option value="default">Default microphone</option>
     ${mics.map((m) => html`<option key=${m.id} value=${m.id}>${m.label}</option>`)}
     <option value="none">No mic (video only)</option>
   </select>`;
 
-  const vuBar =
-    isRecording && micId !== "none"
+  const vuBar = isRecording
+    ? localMicActive
       ? html`<span class="ds-presenter-vu" title="Live microphone level" data-presenter-vu>
           <span class="ds-small ds-muted">Mic</span>
           <span class="ds-presenter-vu-track">
             <span class="ds-presenter-vu-fill" data-hot=${vuLevel > 85 ? "true" : undefined} style=${`inline-size:${vuLevel}%`}></span>
           </span>
         </span>`
-      : null;
+      : ownsLocalRec
+        ? html`<span class="ds-badge" data-tone="neutral" data-presenter-video-only>Video only</span>`
+        : html`<span class="ds-badge" data-tone="info" data-presenter-remote-rec>Mic in another window</span>`
+    : null;
 
   const recButton = isRecording
-    ? html`<button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="record-stop" disabled=${recBusy} onClick=${stopManualRecording}>● Stop & save (${fmtClock(recElapsedMs)})</button>`
-    : html`<button class="ds-btn ds-btn--primary ds-btn--sm" type="button" data-act="record-start" disabled=${recBusy || isFinalizing || !data.browserActive} title=${data.browserActive ? "Record clean app screen + microphone into a standard take" : "Launch the app window first"} onClick=${startManualRecording}>${isFinalizing ? "Finalizing…" : "● Record take"}</button>`;
+    ? html`<button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="record-stop" disabled=${recBusy || !ownsLocalRec} title=${ownsLocalRec ? "Stop recording and finalize take" : "Stop recording from the Companion window capturing the microphone"} onClick=${stopManualRecording}>● Stop & save (${fmtClock(recElapsedMs)})</button>`
+    : html`<button class="ds-btn ds-btn--primary ds-btn--sm" type="button" data-act="record-start" disabled=${recLocked || !data.browserActive} title=${data.browserActive ? "Record clean app screen + microphone into a standard take" : "Launch the app window first"} onClick=${startManualRecording}>${isFinalizing ? "Finalizing…" : isStarting ? "Starting…" : "● Record take"}</button>`;
+
+  const uploadErrorBanner = audioUploadError
+    ? html`<div class="ds-notice" data-tone="err" data-audio-upload-error><span><strong>Audio warning:</strong> ${audioUploadError}</span></div>`
+    : null;
 
   const savedBanner = lastManualTake
-    ? html`<div class="ds-notice" data-tone="ok" data-manual-take-ready=${lastManualTake.takeId}>
-        <span><strong>${lastManualTake.takeId}</strong> saved (${fmtClock(lastManualTake.durationMs)} · VO v${lastManualTake.voVersion}${lastManualTake.cutMarkers?.length ? ` · ${lastManualTake.cutMarkers.length} cut marker(s)` : ""})</span>
+    ? html`<div class="ds-notice" data-tone=${lastManualTake.uploadError || lastManualTake.transcriptionStatus === "failed" ? "warn" : "ok"} data-manual-take-ready=${lastManualTake.takeId}>
+        <span><strong>${lastManualTake.takeId}</strong> saved (${fmtClock(lastManualTake.durationMs)} · VO v${lastManualTake.voVersion}${lastManualTake.cutMarkers?.length ? ` · ${lastManualTake.cutMarkers.length} cut marker(s)` : ""}${lastManualTake.uploadError ? " · mic upload interrupted" : lastManualTake.transcriptionStatus === "failed" ? " · Whisper failed" : ""})</span>
         <span class="ds-grow"></span>
         <a class="ds-btn ds-btn--primary ds-btn--sm" href=${recTakeNum ? `#/recording/v${recTakeNum}` : "#/recording"} target=${popout ? "_blank" : undefined}>Review & build edit →</a>
       </div>`
@@ -637,14 +810,14 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         <strong class="ds-small ds-presenter-ellip">${scene.title}</strong>
         <div class="ds-presenter-progress" aria-label="Deck progress"><span style=${`inline-size:${pct}%`}></span></div>
         <div class="ds-row-flex" style="gap:var(--space-1);flex-wrap:wrap">
-          <button class="ds-chip" type="button" data-act="toggle-browser" aria-pressed=${data.browserActive} disabled=${busy || isRecording} onClick=${toggleBrowser}>${data.browserActive ? "App: ON" : "Launch app"}</button>
+          <button class="ds-chip" type="button" data-act="toggle-browser" aria-pressed=${data.browserActive} disabled=${busy || recLocked} onClick=${toggleBrowser}>${data.browserActive ? "App: ON" : "Launch app"}</button>
           <button class="ds-chip" type="button" data-act="toggle-mode" aria-pressed=${data.mode === "drive"} onClick=${() => sendNav("set_mode", { mode: data.mode === "drive" ? "follow" : "drive" })}>${data.mode === "drive" ? "Drive" : "Follow"}</button>
           ${data.mode === "follow" ? html`<button class="ds-chip" type="button" data-act="toggle-auto" aria-pressed=${data.autoProceed} onClick=${() => sendNav("set_auto_proceed", { autoProceed: !data.autoProceed })}>Auto: ${data.autoProceed ? "ON" : "OFF"}</button>` : null}
           <button class="ds-chip" type="button" data-act="toggle-overlays" aria-pressed=${data.overlays} onClick=${() => sendNav("toggle_overlays")}>Overlays: ${data.overlays ? "ON" : "OFF"}</button>
           ${data.hotkeySupport?.available ? html`<button class="ds-chip" type="button" data-act="toggle-hotkeys" aria-pressed=${data.hotkeysActive} disabled=${busy} onClick=${toggleHotkeys}>Keys: ${data.hotkeysActive ? "ON" : "OFF"}</button>` : null}
           ${micControl}
           <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="switch-layout" title="Switch to vertical sidebar layout" onClick=${() => setLayoutPref("sidebar")}>Sidebar</button>
-          <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="presenter-stop" disabled=${busy || isRecording} onClick=${stopSession}>Stop</button>
+          <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="presenter-stop" disabled=${busy || recLocked} onClick=${stopSession}>End session</button>
         </div>
       </div>
 
@@ -697,7 +870,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
             : html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="popout-strip" onClick=${() => popOut("strip")}>Pop out Strip ↗</button>`
         }
         ${!popout && canStripHere ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="popout-strip" onClick=${() => popOut("strip")}>Pop out Strip ↗</button>` : null}
-        <button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="presenter-stop" disabled=${busy} onClick=${stopSession}>Stop & save</button>
+        <button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="presenter-stop" disabled=${busy || recLocked} title=${recLocked ? "Stop the active recording before ending the presenter session" : "End presenter session and save timeline"} onClick=${stopSession}>End session</button>
       </div>
 
       <div class="ds-presenter-progress" aria-label="Deck progress"><span style=${`inline-size:${pct}%`}></span></div>
@@ -706,7 +879,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         <select class="ds-input" aria-label="Jump to scene" data-scene-jump value=${String(data.sceneIdx)} onChange=${(e) => sendNav("goto_scene", { sceneIndex: Number(e.target.value) })}>
           ${data.deck.scenes.map((s) => html`<option key=${s.id} value=${String(s.index)}>${s.index + 1}. ${s.title}</option>`)}
         </select>
-        <button class="ds-chip" type="button" data-act="toggle-browser" aria-pressed=${data.browserActive} disabled=${busy} onClick=${toggleBrowser}>${data.browserActive ? "Close app window" : "Launch app & follow/drive"}</button>
+        <button class="ds-chip" type="button" data-act="toggle-browser" aria-pressed=${data.browserActive} disabled=${busy || recLocked} onClick=${toggleBrowser}>${data.browserActive ? "Close app window" : "Launch app & follow/drive"}</button>
         <button class="ds-chip" type="button" data-act="toggle-mode" aria-pressed=${data.mode === "drive"} onClick=${() => sendNav("set_mode", { mode: data.mode === "drive" ? "follow" : "drive" })}>Mode: ${data.mode === "drive" ? "Drive / Assist" : "Follow"}</button>
         ${data.mode === "follow" ? html`<button class="ds-chip" type="button" data-act="toggle-auto" aria-pressed=${data.autoProceed} onClick=${() => sendNav("set_auto_proceed", { autoProceed: !data.autoProceed })}>Auto-proceed: ${data.autoProceed ? "ON" : "OFF"}</button>` : null}
         <button class="ds-chip" type="button" data-act="toggle-overlays" aria-pressed=${data.overlays} onClick=${() => sendNav("toggle_overlays")}>Live overlays: ${data.overlays ? "ON" : "OFF"}</button>
@@ -720,6 +893,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         ${isRecording ? html`<span class="ds-badge" data-tone="warn" data-recording-clean>Clean capture (DOM overlays off)</span>` : null}
       </div>
 
+      ${uploadErrorBanner}
       ${savedBanner}
       ${data.browserStatus ? html`<div class="ds-small ds-muted" data-browser-status>Browser: <strong>${data.browserStatus}</strong></div>` : null}
       ${undoVisible ? html`<div class="ds-notice" data-tone="info"><span>Auto-advanced (${data.undoWindow.reason})</span><span class="ds-grow"></span><button class="ds-btn ds-btn--sm" type="button" data-act="presenter-undo" onClick=${() => sendNav("undo")}>Undo</button></div>` : null}

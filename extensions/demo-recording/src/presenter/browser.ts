@@ -260,6 +260,23 @@ export class PresenterBrowserManager {
   }
 
   /**
+   * Invalidate any in-flight overlay resolution, remove any live DOM overlay host, and verify
+   * zero overlay DOM nodes remain before capture starts (Item 36b).
+   */
+  async prepareCleanCapture(): Promise<void> {
+    this.overlayGen += 1;
+    const page = this.page;
+    if (!page || page.isClosed()) return;
+    await clearPresenterOverlay(page);
+    const remaining = await page.evaluate(
+      "Boolean(document.getElementById('__demo_rec_presenter_overlay__'))",
+    );
+    if (remaining) {
+      throw new Error("failed to clear presenter DOM overlay before starting capture");
+    }
+  }
+
+  /**
    * Resolve & record visible target geometry INDEPENDENTLY of overlay visibility, and
    * paint ONLY when `overlays === true` (strictly clear when `false`), protected by
    * `overlayGen` & `browserGen` so out-of-order async resolutions never paint stale overlays!

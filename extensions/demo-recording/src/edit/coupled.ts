@@ -158,11 +158,12 @@ export function buildCoupledTimeline(
   analysis: TakeAnalysis,
   voice: VoiceManifest,
   out: { fps: number; size: { width: number; height: number } },
-  opts: { cuts?: readonly CutRange[] } = {},
+  opts: { cuts?: readonly CutRange[]; silent?: boolean } = {},
 ): Timeline {
   if (!analysis.scenes.length) {
     throw new Error(`manual take ${analysis.take} has no scenes to edit`);
   }
+  const silent = opts.silent === true || voice.models.includes("silent");
   const cuts = normalizeCutRanges(opts.cuts ?? [], analysis.durationMs);
   const scenes: SceneTimeline[] = [];
 
@@ -173,8 +174,23 @@ export function buildCoupledTimeline(
         `cut ranges remove all footage from scene "${sc.id}" (${sc.title}) — narrow the cut range`,
       );
     }
-    const secAudio = voice.sections[sc.id];
+    const secAudio = silent ? undefined : voice.sections[sc.id];
     const secAudioDurMs = secAudio ? Math.round(secAudio.durationSec * 1000) : 0;
+
+    if (!silent) {
+      if (!secAudio) {
+        throw new Error(
+          `recorded voice manifest v${voice.voVersion} is missing audio for scene "${sc.id}"`,
+        );
+      }
+      const maxRelEnd = Math.max(...kept.map(([, b]) => Math.round(b - sc.start)));
+      // Allow up to 250 ms ffprobe rounding slack at the scene end, reject genuinely mismatched clips.
+      if (secAudioDurMs + 250 < maxRelEnd) {
+        throw new Error(
+          `recorded audio for scene "${sc.id}" (${secAudioDurMs} ms) does not cover retained video (${maxRelEnd} ms)`,
+        );
+      }
+    }
 
     const pieces: Piece[] = [];
     const audio: AudioPiece[] = [];
@@ -183,7 +199,7 @@ export function buildCoupledTimeline(
     for (const [a, b] of kept) {
       const spanDur = b - a;
       pieces.push({ src: [a, b], speed: 1, kind: "protected" });
-      if (secAudio && secAudioDurMs > 0) {
+      if (!silent && secAudio && secAudioDurMs > 0) {
         const srcStart = Math.max(0, Math.round(a - sc.start));
         const srcEnd = Math.min(secAudioDurMs, Math.round(b - sc.start));
         if (srcEnd - srcStart >= MIN_KEPT_SLICE_MS) {
@@ -193,7 +209,16 @@ export function buildCoupledTimeline(
       outCursor += spanDur;
     }
 
-    const anchors: AnchorResult[] = sc.marks.map((m) => {
+    // Deduplicate marks (last occurrence wins, matching validateVo Map policy) in chronological order.
+    const latestMark = new Map<string, number>();
+    for (const m of sc.marks) {
+      latestMark.set(m.mark, m.t);
+    }
+    const uniqueMarks = [...latestMark.entries()]
+      .map(([mark, t]) => ({ mark, t }))
+      .sort((a, b) => a.t - b.t);
+
+    const anchors: AnchorResult[] = uniqueMarks.map((m) => {
       const outMs = mapTakeMs(kept, m.t);
       const anchorSec = secAudio?.alignment.anchors[m.mark];
       const mappedAudio = anchorSec !== undefined ? mapAudioMs(audio, anchorSec * 1000) : undefined;
@@ -215,7 +240,7 @@ export function buildCoupledTimeline(
     scenes.push({
       id: sc.id,
       title: sc.title,
-      audioFile: audio.length && secAudio ? secAudio.file : null,
+      audioFile: !silent && audio.length && secAudio ? secAudio.file : null,
       pieces,
       audio,
       anchors,

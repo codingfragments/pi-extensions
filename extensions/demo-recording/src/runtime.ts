@@ -695,7 +695,8 @@ export class Runtime {
     });
     const brand = brandRoutes(this);
     const stages = stageRoutes({
-      recording: () => !!this.jobs.running("record") || this.presenterRecorder.isRecording(),
+      recording: () => !!this.jobs.running("record") || this.presenterRecorder.isBusy(),
+      activeTakeId: () => this.presenterRecorder.activeTakeId(),
       defaultWorkers: () => this.getConfig().recording.workers,
       grant: (kind, project, target) => {
         this.grants.issue(kind, project, target, "panel");
@@ -826,7 +827,7 @@ export class Runtime {
         post: tables.post,
         postMaxBody: {
           "feedback-shot": FEEDBACK_SHOT_MAX_BODY,
-          "presenter-record-audio-chunk": 4 * 1024 * 1024,
+          "presenter-record-audio-chunk": 5 * 1024 * 1024,
         },
         media: () => {
           const root = this.getConfig().root;

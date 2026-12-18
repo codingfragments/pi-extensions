@@ -40,7 +40,7 @@ import {
   suggestCutRanges,
 } from "../edit/coupled.ts";
 import type { Timeline } from "../edit/timeline.ts";
-import { type Box, EventLog } from "../recorder/events.ts";
+import { type Box, EventLog, type TakeEvent, readEvents } from "../recorder/events.ts";
 import { LayoutRecorder, captureLayout } from "../recorder/layout.ts";
 import type { SceneSpan } from "../recorder/runner.ts";
 import { runRender } from "../render/run.ts";
@@ -65,19 +65,21 @@ export interface ManualRecordingOptions {
   session: PresenterSession;
   page: Page;
   config: DemoRecConfig;
-  /** Requested backend (`auto` resolves to CDP in PR 1; ScreenCaptureKit in PR 2). */
+  /** Requested backend (`auto` resolves to CDP in PR 1; explicit `screencapturekit` rejected until PR 2). */
   backend?: PresenterCaptureBackend;
   normalizeAudio?: boolean;
   showCursor?: boolean;
   captureAppAudio?: boolean;
   /** Override capture viewport CSS dimensions (default 1280×720). */
   viewport?: { width: number; height: number; dpr?: number };
+  /** Hook called right before CDP starts to invalidate pending overlays and verify clean DOM. */
+  prepareCleanCapture?: () => Promise<void>;
   /** Test seam: override Whisper word transcription. */
   transcribe?: (wav: string, prompt: string, model: string) => Promise<TimedWord[]>;
 }
 
 export interface ManualRecordingStatus {
-  state: "idle" | "recording" | "finalizing";
+  state: "idle" | "starting" | "recording" | "finalizing";
   takeId?: string;
   backend?: "cdp" | "screencapturekit";
   startedAt?: string;
@@ -91,6 +93,8 @@ export interface ManualRecordingStatus {
   captureAppAudio?: boolean;
 }
 
+export type TranscriptionStatus = "ok" | "failed" | "skipped";
+
 export interface ManualTakeFinalizeResult {
   takeId: string;
   takeDir: string;
@@ -103,6 +107,8 @@ export interface ManualTakeFinalizeResult {
   scenes: SceneSpan[];
   layoutSnapshots: number;
   wordsTranscribed: number;
+  transcriptionStatus: TranscriptionStatus;
+  transcriptionError?: string;
   backend: "cdp" | "screencapturekit";
 }
 
@@ -128,13 +134,14 @@ interface ManualPagePayload {
 }
 
 const DEFAULT_MANUAL_VIEWPORT = { width: 1280, height: 720 } as const;
+const MIN_SCENE_SPAN_MS = 50;
 const BINDING_NAME = "__demoRecManualRecordEvent";
 const LISTENER_FLAG = "__demoRecManualListenersInstalled";
 
 /**
  * Pure helper: collapse chronological scene visits (which may revisit an earlier scene
- * when the presenter hits Prev/Undo) into strictly monotonic, non-overlapping, unique
- * `SceneSpan[]` covering `[0, durationMs]`.
+ * when the presenter hits Prev/Undo) into strictly monotonic, non-overlapping, contiguous,
+ * unique `SceneSpan[]` whose durations sum exactly to `durationMs`.
  */
 export function canonicalizeSceneSpans(
   visits: readonly RawSceneVisit[],
@@ -143,44 +150,99 @@ export function canonicalizeSceneSpans(
   const total = Math.max(100, Math.round(durationMs));
   if (!visits.length) return [];
 
-  // Keep the latest chronological entry for each unique scene id so repeated visits
-  // (e.g. S1 -> S2 -> S1 -> S2) collapse cleanly into unique scene sections without
-  // breaking VoScript / Timeline uniqueness invariants.
+  // Keep the latest chronological entry for each unique scene id.
   const latestById = new Map<string, { id: string; title: string; start: number }>();
   for (const v of visits) {
-    const start = Math.max(0, Math.min(total - 50, Math.round(v.start)));
+    const start = Math.max(0, Math.min(total, Math.round(v.start)));
     latestById.set(v.id, { id: v.id, title: v.title, start });
   }
   const ordered = [...latestById.values()].sort((a, b) => a.start - b.start);
-  // Anchor the first scene at t = 0 so no opening footage is orphaned.
-  if (ordered[0]) ordered[0].start = 0;
+  if (!ordered.length) return [];
 
-  const spans: SceneSpan[] = [];
+  // Anchor the first scene at 0 and drop/collapse any scene whose span would be < MIN_SCENE_SPAN_MS
+  // so spans are ALWAYS strictly non-overlapping, contiguous, and sum exactly to `total`.
+  const kept: { id: string; title: string; start: number }[] = [];
   for (let i = 0; i < ordered.length; i++) {
     const cur = ordered[i] as { id: string; title: string; start: number };
-    const nextStart = ordered[i + 1]?.start ?? total;
-    const end = Math.max(cur.start + 50, Math.min(total, nextStart));
-    spans.push({ id: cur.id, title: cur.title, start: cur.start, end });
+    const start = kept.length === 0 ? 0 : cur.start;
+    const prev = kept.at(-1);
+    if (prev && start - prev.start < MIN_SCENE_SPAN_MS) {
+      // Previous visit was an instant pass-through (< 50 ms): replace it with the newer scene
+      // keeping the earlier contiguous start timestamp so zero footage is dropped or duplicated.
+      kept[kept.length - 1] = { id: cur.id, title: cur.title, start: prev.start };
+      continue;
+    }
+    if (total - start < MIN_SCENE_SPAN_MS && kept.length > 0) {
+      // Tiny trailing scene switch right at Stop (< 50 ms): fold into preceding scene.
+      continue;
+    }
+    kept.push({ id: cur.id, title: cur.title, start });
   }
-  const last = spans.at(-1);
-  if (last) last.end = total;
-  return spans;
+  if (!kept.length) {
+    const fallback = ordered.at(-1) as { id: string; title: string; start: number };
+    return [{ id: fallback.id, title: fallback.title, start: 0, end: total }];
+  }
+
+  return kept.map((cur, i) => ({
+    id: cur.id,
+    title: cur.title,
+    start: cur.start,
+    end: i + 1 < kept.length ? (kept[i + 1] as { start: number }).start : total,
+  }));
 }
 
-/** Sanitize raw Whisper word text so it can never create malformed `[@...]` or `{{dom:...}}` tokens in VO markdown. */
+/**
+ * Canonicalize recorded events against `canonicalizeSceneSpans()` so:
+ * - Scene-scoped `mark` events outside their scene's canonical `[start, end]` span are dropped
+ *   (preventing marks from aborted earlier visits from leaking into analysis/VO).
+ * - Repeated marks of the same name within a scene keep only their **last** occurrence
+ *   (matching `validateVo`'s `Map` semantics 100%).
+ */
+export function canonicalizeTakeEvents(
+  events: readonly TakeEvent[],
+  scenes: readonly SceneSpan[],
+): TakeEvent[] {
+  const spanById = new Map(scenes.map((s) => [s.id, s]));
+  // Track the index of the latest valid occurrence of each (scene, mark) pair.
+  const latestMarkIdx = new Map<string, number>();
+  events.forEach((e, idx) => {
+    if (!e.mark || !e.scene) return;
+    const sp = spanById.get(e.scene);
+    if (!sp || e.t < sp.start || e.t > sp.end) return;
+    latestMarkIdx.set(`${e.scene}\0${e.mark}`, idx);
+  });
+
+  const out: TakeEvent[] = [];
+  events.forEach((e, idx) => {
+    if (e.mark && e.scene) {
+      const keepIdx = latestMarkIdx.get(`${e.scene}\0${e.mark}`);
+      if (keepIdx !== idx) return;
+    }
+    out.push(e);
+  });
+  return out;
+}
+
+/**
+ * Sanitize raw Whisper word text so it can NEVER synthesize control tokens (`[@...]`,
+ * `{{dom:...}}`, `<!-- ... -->`, or `## ` Markdown section headings) even when adjacent
+ * characters collapse or words are joined together.
+ */
 export function sanitizeSpokenWord(word: string): string {
+  if (typeof word !== "string") return "";
   return word
-    .replace(/\[@/g, "")
-    .replace(/\{\{/g, "")
-    .replace(/\}\}/g, "")
+    .replace(/[\[\]{}<>]/g, " ")
     .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^#+/, "")
     .trim();
 }
 
 /**
  * Partition full-take Whisper words into per-scene 0-based `ScriptWord[]`, place `[@mark]`
- * anchors in chronological order, and produce both a valid `vo/script.vN.md` body and
- * per-scene `SectionAudio.alignment` payloads.
+ * anchors in chronological order (keeping last occurrence per mark to match `validateVo`),
+ * and produce both a valid `vo/script.vN.md` body and per-scene `SectionAudio.alignment` payloads.
  */
 export function buildRecordedVoArtifacts(opts: {
   takeId: string;
@@ -194,36 +256,56 @@ export function buildRecordedVoArtifacts(opts: {
   const mdLines: string[] = ["---", `take: ${opts.takeId}`, "kind: recorded", "---", ""];
   const sections: Record<string, SectionAudio> = {};
 
-  for (const sc of opts.analysis.scenes) {
+  // Pre-validate word shapes and finite timestamps once.
+  const validWords = opts.words.filter(
+    (w) =>
+      w &&
+      typeof w.w === "string" &&
+      typeof w.s === "number" &&
+      typeof w.e === "number" &&
+      Number.isFinite(w.s) &&
+      Number.isFinite(w.e) &&
+      w.s >= 0 &&
+      w.e >= w.s,
+  );
+
+  for (let scIdx = 0; scIdx < opts.analysis.scenes.length; scIdx++) {
+    const sc = opts.analysis.scenes[scIdx] as TakeAnalysis["scenes"][number];
+    const isLastScene = scIdx === opts.analysis.scenes.length - 1;
     const startSec = sc.start / 1000;
     const endSec = sc.end / 1000;
     const secInfo = opts.sceneAudioFiles[sc.id];
     const durationSec = secInfo?.durationSec ?? Math.max(0.1, +(endSec - startSec).toFixed(3));
 
-    // Words whose midpoint falls inside [startSec, endSec), shifted to 0-based scene audio time.
+    // Half-open `[startSec, endSec)` (inclusive on the final scene) prevents exact-boundary duplication.
     const scWords: { w: string; s: number; e: number }[] = [];
-    for (const raw of opts.words) {
+    for (const raw of validWords) {
       const clean = sanitizeSpokenWord(raw.w);
       if (!clean) continue;
       const mid = (raw.s + raw.e) / 2;
-      if (mid < startSec || mid > endSec) continue;
+      if (mid < startSec) continue;
+      if (isLastScene ? mid > endSec : mid >= endSec) continue;
       const s = Math.max(0, +(raw.s - startSec).toFixed(3));
       const e = Math.min(durationSec, Math.max(s + 0.04, +(raw.e - startSec).toFixed(3)));
       scWords.push({ w: clean, s, e });
     }
     scWords.sort((a, b) => a.s - b.s);
 
-    // Deduplicate marks in chronological order (keep first occurrence of each mark name).
-    const orderedMarks: { mark: string; relSec: number }[] = [];
-    const seenMarks = new Set<string>();
-    for (const m of [...sc.marks].sort((a, b) => a.t - b.t)) {
-      if (seenMarks.has(m.mark)) continue;
-      seenMarks.add(m.mark);
-      orderedMarks.push({
-        mark: m.mark,
-        relSec: Math.max(0, Math.min(durationSec, +((m.t - sc.start) / 1000).toFixed(3))),
-      });
+    // Deduplicate marks using LAST occurrence (matching validateVo's `new Map(scene.marks.map(...))`),
+    // then sort strictly chronologically so anchors are guaranteed in-order for validateVo!
+    const latestMark = new Map<string, number>();
+    for (const m of sc.marks) {
+      if (m.t >= sc.start && m.t <= sc.end) {
+        latestMark.set(m.mark, m.t);
+      }
     }
+    const orderedMarks = [...latestMark.entries()]
+      .map(([mark, t]) => ({
+        mark,
+        t,
+        relSec: Math.max(0, Math.min(durationSec, +((t - sc.start) / 1000).toFixed(3))),
+      }))
+      .sort((a, b) => a.t - b.t);
 
     // Group words into segments bounded by marks: seg 0 = before first mark, seg k = after mark k-1.
     const buckets: { w: string; s: number; e: number }[][] = Array.from(
@@ -239,9 +321,7 @@ export function buildRecordedVoArtifacts(opts: {
       buckets[segIdx]?.push(w);
     }
 
-    // Build markdown body & ScriptWord[] with matching segment indices.
-    // Remember: parseVo/splitSegments drops an empty leading segment (seg 0 without text),
-    // so compute exact segment indices that match splitSegments(body)!
+    // Build markdown body & ScriptWord[] with segment indices matching parseVo/splitSegments.
     const bodyParts: string[] = [];
     const scriptWords: ScriptWord[] = [];
     const anchors: Record<string, number> = {};
@@ -376,14 +456,38 @@ interface ActiveManualCapture {
 /** Server-owned controller for recording a Live Presenter session into a standard `take-NNN`. */
 export class PresenterRecorderManager {
   private active: ActiveManualCapture | undefined;
+  private starting = false;
+  private stopping = false;
+  private startingTakeId: string | undefined;
   private finalizingTakeId: string | undefined;
   private gen = 0;
   private readonly boundPages = new WeakSet<Page>();
   /** Test seam: override local Whisper transcription when testing routes end-to-end. */
   transcribeSeam?: (wav: string, prompt: string, model: string) => Promise<TimedWord[]>;
 
+  /** True strictly while actively capturing frames. */
   isRecording(): boolean {
     return this.active !== undefined;
+  }
+
+  /** True whenever DOM overlays MUST be suppressed (starting, recording, or stopping CDP). */
+  isOverlaySuppressed(): boolean {
+    return this.starting || this.active !== undefined || this.stopping;
+  }
+
+  /** True across the entire capture & finalization lifecycle (protects take from discard / browser relaunch). */
+  isBusy(): boolean {
+    return (
+      this.starting ||
+      this.active !== undefined ||
+      this.stopping ||
+      this.finalizingTakeId !== undefined
+    );
+  }
+
+  /** The exact takeId currently starting, recording, or finalizing (if any). */
+  activeTakeId(): string | undefined {
+    return this.active?.takeId ?? this.finalizingTakeId ?? this.startingTakeId;
   }
 
   status(): ManualRecordingStatus {
@@ -403,6 +507,12 @@ export class PresenterRecorderManager {
         captureAppAudio: this.active.captureAppAudio,
       };
     }
+    if (this.starting) {
+      return {
+        state: "starting",
+        ...(this.startingTakeId ? { takeId: this.startingTakeId } : {}),
+      };
+    }
     if (this.finalizingTakeId) {
       return { state: "finalizing", takeId: this.finalizingTakeId };
     }
@@ -411,148 +521,208 @@ export class PresenterRecorderManager {
 
   /** Begin recording the active Playwright Presenter browser into a new `takes/take-NNN/`. */
   async start(opts: ManualRecordingOptions): Promise<ManualRecordingStatus> {
-    if (this.active) {
-      throw new Error(`already recording ${this.active.takeId} — stop it first`);
+    if (this.starting || this.active) {
+      throw new Error(
+        `already recording ${this.active?.takeId ?? this.startingTakeId ?? "a take"} — stop it first`,
+      );
     }
-    if (this.finalizingTakeId) {
-      throw new Error(`${this.finalizingTakeId} is still finalizing — wait a moment`);
+    if (this.stopping || this.finalizingTakeId) {
+      throw new Error(
+        `${this.finalizingTakeId ?? "previous take"} is still finalizing — wait a moment`,
+      );
     }
     const { page, session, config, projectDir } = opts;
     if (page.isClosed()) {
       throw new Error("presenter browser is closed — launch it before recording");
     }
 
-    // PR 1 always runs the CDP backend (PR 2 adds macOS ScreenCaptureKit for `auto`/`screencapturekit`).
+    const requestedBackend = opts.backend ?? config.presenter.recording.backend;
+    if (requestedBackend === "screencapturekit") {
+      throw new Error(
+        'macOS ScreenCaptureKit capture is not enabled in this build yet — use backend "auto" or "cdp"',
+      );
+    }
     const backend: "cdp" | "screencapturekit" = "cdp";
     const normalizeAudio = opts.normalizeAudio ?? config.presenter.recording.normalizeAudio;
     const showCursor = opts.showCursor ?? config.presenter.recording.showCursor;
     const captureAppAudio = opts.captureAppAudio ?? config.presenter.recording.captureAppAudio;
 
-    // Lock capture viewport for pixel-exact annotation mapping.
-    const existingVp = page.viewportSize();
-    const width = opts.viewport?.width ?? existingVp?.width ?? DEFAULT_MANUAL_VIEWPORT.width;
-    const height = opts.viewport?.height ?? existingVp?.height ?? DEFAULT_MANUAL_VIEWPORT.height;
-    const dpr = opts.viewport?.dpr ?? 1;
-    await page.setViewportSize({ width, height });
+    // Enter overlay-suppressed `starting` state BEFORE clearing overlays so no observer/resize
+    // callback can race and repaint an overlay while CDP is initializing!
+    this.starting = true;
+    let cdp: CDPSession | undefined;
+    let screencast: Screencast | undefined;
+    let takeDir: string | undefined;
+    let navListener: ((frame: Frame) => void) | undefined;
+    let audio: PresenterAudioReceiver | undefined;
 
-    // Guarantee ZERO DOM overlays inside the page during recording.
-    await clearPresenterOverlay(page);
-
-    const allocated = createNextNumberedDir(path.join(projectDir, "takes"), "take-", 3);
-    const takeDir = allocated.file;
-    const takeId = path.basename(takeDir);
-    const framesDir = path.join(takeDir, "frames");
-    const domDir = path.join(takeDir, "dom");
-    fs.mkdirSync(framesDir, { recursive: true });
-    fs.mkdirSync(domDir, { recursive: true });
-
-    const startedAt = new Date().toISOString();
-    const fps = config.fps;
-    const captureOpts: ScreencastOptions = {
-      quality: config.capture.quality,
-      ...(config.capture.maxWidth ? { maxWidth: config.capture.maxWidth } : {}),
-      ...(config.capture.maxHeight ? { maxHeight: config.capture.maxHeight } : {}),
-      prefix: "m1-",
-    };
-
-    const cdp = await page.context().newCDPSession(page);
-    const screencast = new Screencast(cdp, framesDir, captureOpts);
-    let t0 = 0;
     try {
-      t0 = await screencast.start();
+      // Lock capture viewport for pixel-exact annotation mapping.
+      const existingVp = page.viewportSize();
+      const width = opts.viewport?.width ?? existingVp?.width ?? DEFAULT_MANUAL_VIEWPORT.width;
+      const height = opts.viewport?.height ?? existingVp?.height ?? DEFAULT_MANUAL_VIEWPORT.height;
+      const dpr = opts.viewport?.dpr ?? 1;
+      await page.setViewportSize({ width, height });
+
+      // Invalidate pending overlay lookups, clear DOM overlay, and verify zero overlay hosts remain.
+      if (opts.prepareCleanCapture) {
+        await opts.prepareCleanCapture();
+      } else {
+        await clearPresenterOverlay(page);
+        const remaining = await page.evaluate(
+          "Boolean(document.getElementById('__demo_rec_presenter_overlay__'))",
+        );
+        if (remaining) {
+          throw new Error("failed to clear presenter DOM overlay before starting capture");
+        }
+      }
+
+      const allocated = createNextNumberedDir(path.join(projectDir, "takes"), "take-", 3);
+      takeDir = allocated.file;
+      const takeId = path.basename(takeDir);
+      this.startingTakeId = takeId;
+
+      const framesDir = path.join(takeDir, "frames");
+      const domDir = path.join(takeDir, "dom");
+      fs.mkdirSync(framesDir, { recursive: true });
+      fs.mkdirSync(domDir, { recursive: true });
+
+      const startedAt = new Date().toISOString();
+      const fps = config.fps;
+      const captureOpts: ScreencastOptions = {
+        quality: config.capture.quality,
+        ...(config.capture.maxWidth ? { maxWidth: config.capture.maxWidth } : {}),
+        ...(config.capture.maxHeight ? { maxHeight: config.capture.maxHeight } : {}),
+        prefix: "m1-",
+      };
+
+      cdp = await page.context().newCDPSession(page);
+      screencast = new Screencast(cdp, framesDir, captureOpts);
+      const t0 = await screencast.start();
+
+      const myGen = ++this.gen;
+      const log = new EventLog(path.join(takeDir, "events.jsonl"));
+      log.setOrigin(t0, 0);
+      const layout = new LayoutRecorder(takeDir, 500);
+      audio = new PresenterAudioReceiver(takeDir);
+      const cursorFile = path.join(takeDir, "cursor.jsonl");
+      // Always initialize cursor.jsonl so keyboard-only runs still produce the artifact.
+      fs.writeFileSync(cursorFile, "");
+
+      const snap = session.snapshot();
+      const initialScene = snap.currentScene;
+
+      const initialMeta = {
+        schema: 1,
+        take: takeId,
+        source: "manual" as const,
+        captureBackend: backend,
+        presenterSessionId: snap.runId,
+        storyboardVersion: snap.deck.storyboardVersion,
+        baseUrl: page.url(),
+        viewport: { width, height, dpr },
+        fps,
+        startedAt,
+        t0,
+        status: "recording",
+      };
+      writeFileAtomic(path.join(takeDir, "take.json"), `${JSON.stringify(initialMeta, null, 2)}\n`);
+
+      navListener = (frame: Frame) => {
+        if (this.active?.gen !== myGen) return;
+        if (frame !== page.mainFrame()) return;
+        const cur = this.active;
+        const url = frame.url();
+        const ev = cur.log.log("route", { scene: cur.currentSceneId, data: { url } });
+        void this.captureLayoutBestEffort(cur, "settle", ev.t);
+      };
+
+      // Install passive read-only click / scroll / pointer observers BEFORE committing `this.active`.
+      // Mark `boundPages` ONLY after both exposeBinding & addInitScript succeed!
+      if (!this.boundPages.has(page)) {
+        await page.exposeBinding(BINDING_NAME, (_source, payload: ManualPagePayload) => {
+          this.handlePagePayload(payload);
+        });
+        await page.context().addInitScript(PASSIVE_OBSERVER_SCRIPT);
+        this.boundPages.add(page);
+      }
+      await page.evaluate(PASSIVE_OBSERVER_SCRIPT).catch(() => {});
+      page.on("framenavigated", navListener);
+
+      const rec: ActiveManualCapture = {
+        gen: myGen,
+        projectDir,
+        session,
+        page,
+        config,
+        backend,
+        takeId,
+        takeDir,
+        startedAt,
+        t0,
+        viewport: { width, height, dpr },
+        fps,
+        normalizeAudio,
+        showCursor,
+        captureAppAudio,
+        cdp,
+        screencast,
+        log,
+        layout,
+        audio,
+        cursorFile,
+        visits: [{ id: initialScene.id, title: initialScene.title, start: 0 }],
+        cutMarkers: [],
+        currentSceneId: initialScene.id,
+        navListener,
+        ...(opts.transcribe ? { transcribe: opts.transcribe } : {}),
+      };
+      this.active = rec;
+
+      log.log("take-start", { data: { url: page.url(), source: "manual", backend } }, t0);
+      log.log("scene-start", { scene: initialScene.id, data: { title: initialScene.title } }, t0);
+      void this.captureLayoutBestEffort(rec, "mark", 0);
+      if (snap.currentCue.mark) {
+        this.recordCue(initialScene.id, snap.currentCue);
+      }
+
+      return this.status();
     } catch (err) {
-      await cdp.detach().catch(() => {});
+      this.active = undefined;
+      if (navListener) {
+        try {
+          page.off("framenavigated", navListener);
+        } catch {
+          // ignore
+        }
+      }
+      if (screencast) await screencast.stop(true).catch(() => {});
+      if (cdp) await cdp.detach().catch(() => {});
+      audio?.cleanupRaw();
+      if (takeDir) {
+        try {
+          const metaPath = path.join(takeDir, "take.json");
+          if (fs.existsSync(metaPath)) {
+            const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+            meta.status = "failed";
+            meta.finishedAt = new Date().toISOString();
+            meta.error = err instanceof Error ? err.message : String(err);
+            writeFileAtomic(metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+          }
+        } catch {
+          // ignore
+        }
+      }
       throw err;
+    } finally {
+      this.starting = false;
+      this.startingTakeId = undefined;
     }
-
-    const myGen = ++this.gen;
-    const log = new EventLog(path.join(takeDir, "events.jsonl"));
-    log.setOrigin(t0, 0);
-    const layout = new LayoutRecorder(takeDir, 500);
-    const audio = new PresenterAudioReceiver(takeDir);
-    const cursorFile = path.join(takeDir, "cursor.jsonl");
-
-    const snap = session.snapshot();
-    const initialScene = snap.currentScene;
-
-    const initialMeta = {
-      schema: 1,
-      take: takeId,
-      source: "manual" as const,
-      captureBackend: backend,
-      presenterSessionId: snap.runId,
-      storyboardVersion: snap.deck.storyboardVersion,
-      baseUrl: page.url(),
-      viewport: { width, height, dpr },
-      fps,
-      startedAt,
-      t0,
-      status: "recording",
-    };
-    writeFileAtomic(path.join(takeDir, "take.json"), `${JSON.stringify(initialMeta, null, 2)}\n`);
-
-    const navListener = (frame: Frame) => {
-      if (this.active?.gen !== myGen) return;
-      if (frame !== page.mainFrame()) return;
-      const cur = this.active;
-      const url = frame.url();
-      const ev = cur.log.log("route", { scene: cur.currentSceneId, data: { url } });
-      void this.captureLayoutBestEffort(cur, "settle", ev.t);
-    };
-
-    const rec: ActiveManualCapture = {
-      gen: myGen,
-      projectDir,
-      session,
-      page,
-      config,
-      backend,
-      takeId,
-      takeDir,
-      startedAt,
-      t0,
-      viewport: { width, height, dpr },
-      fps,
-      normalizeAudio,
-      showCursor,
-      captureAppAudio,
-      cdp,
-      screencast,
-      log,
-      layout,
-      audio,
-      cursorFile,
-      visits: [{ id: initialScene.id, title: initialScene.title, start: 0 }],
-      cutMarkers: [],
-      currentSceneId: initialScene.id,
-      navListener,
-      ...(opts.transcribe ? { transcribe: opts.transcribe } : {}),
-    };
-    this.active = rec;
-
-    // Install passive read-only click / scroll / pointer observers (zero DOM nodes!).
-    if (!this.boundPages.has(page)) {
-      this.boundPages.add(page);
-      await page.exposeBinding(BINDING_NAME, (_source, payload: ManualPagePayload) => {
-        this.handlePagePayload(payload);
-      });
-      await page.context().addInitScript(PASSIVE_OBSERVER_SCRIPT);
-    }
-    await page.evaluate(PASSIVE_OBSERVER_SCRIPT).catch(() => {});
-    page.on("framenavigated", navListener);
-
-    log.log("take-start", { data: { url: page.url(), source: "manual", backend } }, t0);
-    log.log("scene-start", { scene: initialScene.id, data: { title: initialScene.title } }, t0);
-    void this.captureLayoutBestEffort(rec, "mark", 0);
-    if (snap.currentCue.mark) {
-      this.recordCue(initialScene.id, snap.currentCue);
-    }
-
-    return this.status();
   }
 
-  /** Append one streaming mic audio chunk from the Presenter Companion. */
+  /** Append one streaming mic audio chunk from the Presenter Companion, strictly bound to `takeId`. */
   appendAudioChunk(opts: {
+    takeId: string;
     seq: number;
     dataBase64: string;
     mimeType?: string;
@@ -561,7 +731,17 @@ export class PresenterRecorderManager {
     if (!this.active) {
       throw new Error("no active manual recording");
     }
-    return this.active.audio.appendChunk(opts);
+    if (opts.takeId !== this.active.takeId) {
+      throw new Error(
+        `audio chunk belongs to "${opts.takeId}", but active recording is "${this.active.takeId}"`,
+      );
+    }
+    return this.active.audio.appendChunk({
+      seq: opts.seq,
+      dataBase64: opts.dataBase64,
+      ...(opts.mimeType !== undefined ? { mimeType: opts.mimeType } : {}),
+      ...(opts.startedAtMs !== undefined ? { startedAtMs: opts.startedAtMs } : {}),
+    });
   }
 
   /** Record a presenter scene transition during an active recording. */
@@ -599,15 +779,18 @@ export class PresenterRecorderManager {
     void this.captureAriaBestEffort(rec, cue.mark);
   }
 
-  /** Record a resolved element bounding box for the current cue (even with DOM overlays OFF). */
+  /**
+   * Record a resolved element bounding box for the current cue (even with DOM overlays OFF).
+   * Intentionally omits top-level `mark` (stored under `data.cueMark`) so `analyzeTake`
+   * never mistakes geometry updates for duplicate mark arrivals.
+   */
   recordTargetBox(sceneId: string, cue: PresenterCue, box: Box): void {
     const rec = this.active;
     if (!rec) return;
     rec.log.log("target-settled", {
       scene: sceneId,
-      ...(cue.mark ? { mark: cue.mark } : {}),
       box,
-      data: { cueId: cue.id },
+      data: { cueId: cue.id, ...(cue.mark ? { cueMark: cue.mark } : {}) },
     });
   }
 
@@ -633,36 +816,42 @@ export class PresenterRecorderManager {
     const rec = this.active;
     if (!rec) return;
     this.active = undefined;
+    this.stopping = true;
     this.gen += 1;
     try {
-      rec.page.off("framenavigated", rec.navListener);
-    } catch {
-      // page may already be closed
-    }
-    await rec.screencast.stop(true).catch(() => {});
-    await rec.cdp.detach().catch(() => {});
-    rec.audio.cleanupRaw();
-    try {
-      const metaPath = path.join(rec.takeDir, "take.json");
-      if (fs.existsSync(metaPath)) {
-        const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
-        meta.status = reason === "cancelled" ? "cancelled" : "failed";
-        meta.finishedAt = new Date().toISOString();
-        meta.error = reason;
-        writeFileAtomic(metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+      try {
+        rec.page.off("framenavigated", rec.navListener);
+      } catch {
+        // page may already be closed
       }
-    } catch {
-      // best effort
+      await rec.screencast.stop(true).catch(() => {});
+      await rec.cdp.detach().catch(() => {});
+      rec.audio.cleanupRaw();
+      try {
+        const metaPath = path.join(rec.takeDir, "take.json");
+        if (fs.existsSync(metaPath)) {
+          const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+          meta.status = reason === "cancelled" ? "cancelled" : "failed";
+          meta.finishedAt = new Date().toISOString();
+          meta.error = reason;
+          writeFileAtomic(metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+        }
+      } catch {
+        // best effort
+      }
+    } finally {
+      this.stopping = false;
     }
   }
 
   /**
    * Stop recording and finalize the full manual take:
-   * encode `raw.mp4` → finalize `mic.wav` → write `take.json` → `analyzeTake` →
+   * encode `raw.mp4` → finalize `mic.wav` → canonicalize events → `analyzeTake` →
    * slice per-scene WAVs → run local Whisper → write `vo/script.vN.md` & `vo/audio/vN.json`.
    */
   async stop(
     opts: {
+      takeId?: string;
       onProgress?: (stage: string, detail?: string) => void;
       signal?: AbortSignal;
     } = {},
@@ -671,10 +860,17 @@ export class PresenterRecorderManager {
     if (!rec) {
       throw new Error("no active manual recording to stop");
     }
+    if (opts.takeId && opts.takeId !== rec.takeId) {
+      throw new Error(
+        `stop request is for "${opts.takeId}", but active recording is "${rec.takeId}"`,
+      );
+    }
     this.active = undefined;
+    this.stopping = true;
     this.gen += 1;
     this.finalizingTakeId = rec.takeId;
 
+    let completed = false;
     try {
       try {
         rec.page.off("framenavigated", rec.navListener);
@@ -686,13 +882,23 @@ export class PresenterRecorderManager {
       rec.log.log("take-end", {}, endNow);
 
       opts.onProgress?.("capturing", "stopping screencast");
-      const capture: CaptureResult = await rec.screencast.stop(true);
-      await rec.cdp.detach().catch(() => {});
+      let capture: CaptureResult;
+      try {
+        capture = await rec.screencast.stop(true);
+      } finally {
+        await rec.cdp.detach().catch(() => {});
+        this.stopping = false;
+      }
 
       const durationMs = Math.max(200, capture.endTs - capture.t0);
       const lastVisit = rec.visits.at(-1);
       if (lastVisit && lastVisit.end === undefined) lastVisit.end = durationMs;
       const scenes = canonicalizeSceneSpans(rec.visits, durationMs);
+
+      // Canonicalize events.jsonl so revisited scenes & duplicate marks align 100% with scenes.json + validateVo.
+      const eventsPath = path.join(rec.takeDir, "events.jsonl");
+      const canonicalEvents = canonicalizeTakeEvents(readEvents(eventsPath), scenes);
+      writeFileAtomic(eventsPath, `${canonicalEvents.map((e) => JSON.stringify(e)).join("\n")}\n`);
 
       fs.writeFileSync(
         path.join(rec.takeDir, "frames.jsonl"),
@@ -728,6 +934,8 @@ export class PresenterRecorderManager {
           ? { w: capture.stats.width, h: capture.stats.height }
           : { w: rec.viewport.width, h: rec.viewport.height };
 
+      // Provisional status: "ok" (required by analyzeTake) with `finalizing: true` — any error
+      // below MUST flip status back to "failed" in catch so no broken take stays stuck as "ok"!
       const takeMeta: Record<string, unknown> = {
         schema: 1,
         take: rec.takeId,
@@ -740,7 +948,6 @@ export class PresenterRecorderManager {
         sourceSize,
         fps: rec.fps,
         startedAt: rec.startedAt,
-        finishedAt: new Date().toISOString(),
         t0: capture.t0,
         durationMs,
         encodeMs,
@@ -748,11 +955,13 @@ export class PresenterRecorderManager {
         audioFile: "mic.wav",
         hasAudio: finalizedAudio.hasAudio,
         audioOffsetMs: finalizedAudio.offsetMs,
+        audioRawOffsetMs: finalizedAudio.rawOffsetMs,
         normalizeAudio: rec.normalizeAudio,
         cutMarkers: rec.cutMarkers,
         suggestedCuts,
         layout: { snapshots: rec.layout.count },
         layoutSnapshots: rec.layout.count,
+        finalizing: true,
         status: "ok",
       };
       writeFileAtomic(
@@ -776,19 +985,27 @@ export class PresenterRecorderManager {
 
       // Run local Whisper ONCE on mic.wav when real audio exists
       let words: TimedWord[] = [];
+      let transcriptionStatus: TranscriptionStatus = "skipped";
+      let transcriptionError: string | undefined;
       if (finalizedAudio.hasAudio) {
         opts.onProgress?.("transcribing", `transcribing voice (${rec.config.align.model})`);
         const prompt = vocabularyPrompt(rec.session);
         const transcribeFn = rec.transcribe ?? this.transcribeSeam ?? whisperWords;
         try {
           words = await transcribeFn(finalizedAudio.file, prompt, rec.config.align.model);
-        } catch {
-          // Non-fatal fallback: keep audio & scenes intact even if Whisper/uv is unavailable.
+          transcriptionStatus = "ok";
+        } catch (err) {
+          // Non-fatal fallback: keep audio & scenes intact, but record & expose the failure clearly.
           words = [];
+          transcriptionStatus = "failed";
+          transcriptionError = (err instanceof Error ? err.message : String(err))
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 240);
         }
       }
 
-      // Write validated vo/script.vN.md + vo/audio/vN.json
+      // Write validated vo/script.vN.md (`panelEdit: true` avoids consuming unrelated pending VO directions!)
       opts.onProgress?.("vo", "writing recorded voice-over manifest");
       const { markdown, sections } = buildRecordedVoArtifacts({
         takeId: rec.takeId,
@@ -796,17 +1013,22 @@ export class PresenterRecorderManager {
         words,
         sceneAudioFiles,
       });
-      const storedVo = writeVo(rec.projectDir, markdown);
+      const storedVo = writeVo(rec.projectDir, markdown, { panelEdit: true });
       const totalSec = +Object.values(sections)
         .reduce((s, x) => s + x.durationSec, 0)
         .toFixed(3);
+      const manifestModel = !finalizedAudio.hasAudio
+        ? "silent"
+        : transcriptionStatus === "ok"
+          ? `whisper:${rec.config.align.model}`
+          : "whisper-failed";
       const manifest: VoiceManifest = {
         schema: 1,
         voVersion: storedVo.version,
         take: rec.takeId,
         engine: "human-mic",
         voice: { id: "human-mic", name: "Live Microphone" },
-        models: [finalizedAudio.hasAudio ? `whisper:${rec.config.align.model}` : "silent"],
+        models: [manifestModel],
         modelFallbacks: [],
         createdAt: new Date().toISOString(),
         skipped: [],
@@ -820,13 +1042,18 @@ export class PresenterRecorderManager {
         `${JSON.stringify(manifest, null, 2)}\n`,
       );
 
-      // Update take.json with linked manualVoVersion
+      // Commit final complete take.json ONLY after VO + manifest are safely persisted.
+      takeMeta.finalizing = undefined;
+      takeMeta.finishedAt = new Date().toISOString();
       takeMeta.manualVoVersion = storedVo.version;
       takeMeta.wordsTranscribed = words.length;
+      takeMeta.transcriptionStatus = transcriptionStatus;
+      if (transcriptionError) takeMeta.transcriptionError = transcriptionError;
       writeFileAtomic(
         path.join(rec.takeDir, "take.json"),
         `${JSON.stringify(takeMeta, null, 2)}\n`,
       );
+      completed = true;
 
       return {
         takeId: rec.takeId,
@@ -840,25 +1067,29 @@ export class PresenterRecorderManager {
         scenes,
         layoutSnapshots: rec.layout.count,
         wordsTranscribed: words.length,
+        transcriptionStatus,
+        ...(transcriptionError ? { transcriptionError } : {}),
         backend: rec.backend,
       };
     } catch (err) {
-      try {
-        const metaPath = path.join(rec.takeDir, "take.json");
-        if (fs.existsSync(metaPath)) {
-          const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
-          if (meta.status !== "ok") {
+      if (!completed) {
+        try {
+          const metaPath = path.join(rec.takeDir, "take.json");
+          if (fs.existsSync(metaPath)) {
+            const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
             meta.status = "failed";
+            meta.finalizing = undefined;
             meta.finishedAt = new Date().toISOString();
             meta.error = err instanceof Error ? err.message : String(err);
             writeFileAtomic(metaPath, `${JSON.stringify(meta, null, 2)}\n`);
           }
+        } catch {
+          // best effort
         }
-      } catch {
-        // best effort
       }
       throw err;
     } finally {
+      this.stopping = false;
       this.finalizingTakeId = undefined;
     }
   }
@@ -925,12 +1156,14 @@ export class PresenterRecorderManager {
   ): Promise<void> {
     if (this.active?.gen !== rec.gen || rec.page.isClosed()) return;
     if (!rec.layout.allow(reason, t)) return;
+    // Capture scene identity BEFORE awaiting captureLayout so fast scene switches never misattribute snapshots!
+    const sceneId = rec.currentSceneId;
     const snap = await captureLayout(rec.page);
     if (!snap || this.active?.gen !== rec.gen) return;
     rec.layout.write({
       t,
       reason,
-      scene: rec.currentSceneId,
+      scene: sceneId,
       ...(mark ? { mark } : {}),
       ...snap,
     });
@@ -1021,9 +1254,15 @@ export async function buildManualTakeEdit(
   const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as {
     status?: string;
     source?: string;
+    hasAudio?: boolean;
     manualVoVersion?: number;
     durationMs?: number;
   };
+  if (meta.source !== "manual") {
+    throw new Error(
+      `${opts.takeId} is not a manual recording — use the standard sync edit instead`,
+    );
+  }
   if (meta.status !== "ok") {
     throw new Error(`${opts.takeId} is not complete (status: ${meta.status})`);
   }
@@ -1031,12 +1270,22 @@ export async function buildManualTakeEdit(
   if (!voVersion || !Number.isInteger(voVersion) || voVersion < 1) {
     throw new Error(`${opts.takeId} has no recorded voice-over manifest yet`);
   }
+  if (meta.manualVoVersion !== undefined && voVersion !== meta.manualVoVersion) {
+    throw new Error(
+      `coupled edit requires ${opts.takeId}'s recorded voice-over v${meta.manualVoVersion} (got v${voVersion})`,
+    );
+  }
   const manifest = readManifest(opts.projectDir, voVersion);
   if (!manifest) {
     throw new Error(`voice manifest v${voVersion} is missing`);
   }
   if (manifest.take !== opts.takeId) {
     throw new Error(`voice v${voVersion} belongs to ${manifest.take}, not ${opts.takeId}`);
+  }
+  if (manifest.engine !== "human-mic") {
+    throw new Error(
+      `voice v${voVersion} uses synthetic engine "${manifest.engine}" — coupled 1:1 edit requires a recorded human-mic manifest`,
+    );
   }
   const analysis = readAnalysis(takeDir);
   if (!analysis) {
@@ -1051,7 +1300,7 @@ export async function buildManualTakeEdit(
     analysis,
     manifest,
     { fps: opts.config.fps, size: opts.config.output },
-    { cuts },
+    { cuts, silent: meta.hasAudio === false },
   );
 
   // Persist confirmed cut ranges on the take for later review/tweaks.
@@ -1069,6 +1318,9 @@ export async function buildManualTakeEdit(
 
   let draft: RenderRecord | undefined;
   if (opts.renderDraft !== false) {
+    // Omit `annotations: null` so `planRender` automatically preserves any existing compatible
+    // annotations (including PII redactions!) when re-trimming, while rendering cleanly
+    // unannotated on the first build when no annotations exist yet.
     draft = await runRender({
       projectDir: opts.projectDir,
       config: opts.config,
@@ -1076,7 +1328,6 @@ export async function buildManualTakeEdit(
         kind: "draft",
         by: "panel",
         timeline: stored.version,
-        annotations: null,
       },
       ...(opts.signal ? { signal: opts.signal } : {}),
     });

@@ -7,6 +7,7 @@ import { ffmpeg } from "../src/media/ffmpeg.ts";
 import {
   PresenterAudioReceiver,
   buildMicFilterChain,
+  effectiveAudioOffsetMs,
   extForMime,
   sliceSceneAudio,
 } from "../src/presenter/audio.ts";
@@ -101,6 +102,37 @@ test("PresenterAudioReceiver enforces strict chunk ordering and finalizes normal
     const s1Dur = await sliceSceneAudio(fin.file, s1, 500, 1800);
     assert.ok(fs.existsSync(s1));
     assert.ok(s1Dur >= 1.2 && s1Dur <= 1.4, `got ${s1Dur}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("effectiveAudioOffsetMs ignores <=15ms skew and clamps to +-30s", () => {
+  assert.equal(effectiveAudioOffsetMs(12), 0);
+  assert.equal(effectiveAudioOffsetMs(-15), 0);
+  assert.equal(effectiveAudioOffsetMs(250), 250);
+  assert.equal(effectiveAudioOffsetMs(90_000), 30_000);
+  assert.equal(effectiveAudioOffsetMs(-90_000), -30_000);
+});
+
+test("PresenterAudioReceiver rejects malformed base64 and arbitrary comma prefixes", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-audio-b64-"));
+  try {
+    const rx = new PresenterAudioReceiver(dir);
+    assert.throws(
+      () => rx.appendChunk({ seq: 0, dataBase64: "not!valid@base64" }),
+      /not valid base64/,
+    );
+    assert.throws(() => rx.appendChunk({ seq: 0, dataBase64: "abc" }), /not valid base64/);
+    assert.throws(
+      () => rx.appendChunk({ seq: 0, dataBase64: "data:text/plain;base64,AAAA" }),
+      /invalid audio data URL/,
+    );
+    assert.throws(() => rx.appendChunk({ seq: 0, dataBase64: "prefix,AAAA" }), /not valid base64/);
+    // Valid audio data URL succeeds and does NOT consume seq 0 on earlier errors
+    const ack = rx.appendChunk({ seq: 0, dataBase64: "data:audio/webm;codecs=opus;base64,AAAA" });
+    assert.equal(ack.seq, 0);
+    assert.equal(ack.bytes, 3);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

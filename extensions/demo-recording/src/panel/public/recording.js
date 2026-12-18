@@ -319,9 +319,10 @@ function NotesPanel({ take, notes, draft, onDraft, onSeek, onSaved }) {
 }
 
 /** Review & trim [CUT] ranges on a manual take and build a coupled 1:1 edit + Draft preview (Item 36b). */
-function ManualCutTrimPanel({ t, nowMs, onSeek, reload }) {
+function ManualCutTrimPanel({ project, t, nowMs, onSeek, reload }) {
   const m = t.manual;
   const dur = t.durationMs ?? 0;
+  const takeKey = `${project ?? ""}:${t.id}`;
   const [cuts, setCuts] = useState(() => m?.cuts ?? []);
   const [busy, setBusy] = useState(false);
   const [built, setBuilt] = useState(null);
@@ -329,22 +330,28 @@ function ManualCutTrimPanel({ t, nowMs, onSeek, reload }) {
   useEffect(() => {
     setCuts(t.manual?.cuts ?? []);
     setBuilt(null);
-  }, [t.id]);
+  }, [takeKey]);
 
   if (!m) return null;
   const cutTotal = totalCutMs(cuts, dur);
   const keptMs = Math.max(0, dur - cutTotal);
 
   const buildEdit = async () => {
+    if (!project) {
+      toast("No active project — refresh and retry", { kind: "error" });
+      return;
+    }
     setBusy(true);
     try {
       const res = await post("/api/presenter-record-build-edit", {
+        project,
         take: t.id,
         ...(m.voVersion ? { voVersion: m.voVersion } : {}),
         cuts,
         renderDraft: true,
       });
       setBuilt(res);
+      if (Array.isArray(res.cuts)) setCuts(res.cuts);
       toast(
         `Built coupled edit v${res.timelineVersion} (${(res.timeline.totals.fullMs / 1000).toFixed(1)} s)${res.draft ? ` + draft v${res.draft.version}` : ""}`,
         { kind: "ok" },
@@ -361,11 +368,18 @@ function ManualCutTrimPanel({ t, nowMs, onSeek, reload }) {
     <div class="ds-row-flex" style="flex-wrap:wrap;gap:var(--space-2);align-items:center">
       <h3 style="margin:0">Manual Recording · Voice & Cut Trim</h3>
       <span class="ds-badge" data-tone="info">${m.backend}</span>
-      ${m.hasAudio ? html`<span class="ds-badge" data-tone="ok">Mic recorded · ${m.wordsTranscribed} words</span>` : html`<span class="ds-badge" data-tone="neutral">Video only (no mic)</span>`}
+      ${
+        m.hasAudio
+          ? m.transcriptionStatus === "failed"
+            ? html`<span class="ds-badge" data-tone="warn" title=${m.transcriptionError ?? "Local Whisper failed"}>Mic recorded · Whisper failed</span>`
+            : html`<span class="ds-badge" data-tone="ok">Mic recorded · ${m.wordsTranscribed} words</span>`
+          : html`<span class="ds-badge" data-tone="neutral">Video only (no mic)</span>`
+      }
       ${m.voVersion ? html`<a class="ds-badge" data-tone="accent" href=${`#/voice/v${m.voVersion}`}>VO v${m.voVersion}</a>` : null}
       <span class="ds-grow"></span>
       <span class="ds-small ds-muted">Kept: <strong>${formatTrimClock(keptMs)}</strong>${cutTotal ? ` (excising ${formatTrimClock(cutTotal)})` : ""}</span>
     </div>
+    ${m.transcriptionStatus === "failed" ? html`<div class="ds-notice" data-tone="warn"><span>Audio was saved, but local Whisper transcription failed (${m.transcriptionError ?? "check uv / faster-whisper"}). Subtitles and word-anchored annotations will be empty until transcribed.</span></div>` : null}
 
     ${
       m.cutMarkers?.length
@@ -439,7 +453,7 @@ function ManualCutTrimPanel({ t, nowMs, onSeek, reload }) {
  * The review workspace of one take: the chapters with their frames beside a smaller player that stays in view, the scene's
  * goal and findings above it, chapter marks under it. `[` and `]` go to the previous / next chapter while focus is inside.
  */
-function TakeWorkspace({ t, reload }) {
+function TakeWorkspace({ project, t, reload }) {
   const [time, setTime] = useState(null);
   const [focus, setFocus] = useState(0);
   const [draft, setDraft] = useState(null);
@@ -545,16 +559,28 @@ function TakeWorkspace({ t, reload }) {
               preload="metadata"
               aria-label=${`Raw recording ${t.id}`}
               src=${media("project", t.video)}
-              onPlay=${() => {
+              onPlaying=${() => {
                 const a = micAudio.current;
                 const v = video.current;
                 if (a && v) {
                   a.currentTime = v.currentTime;
                   a.playbackRate = v.playbackRate;
-                  void a.play().catch(() => {});
+                  a.muted = v.muted;
+                  a.volume = v.volume;
+                  void a.play().catch(() => {
+                    toast(
+                      "Browser blocked synced microphone playback — click unmute or play again",
+                      {
+                        kind: "warn",
+                      },
+                    );
+                  });
                 }
               }}
               onPause=${() => micAudio.current?.pause()}
+              onWaiting=${() => micAudio.current?.pause()}
+              onSeeking=${() => micAudio.current?.pause()}
+              onEnded=${() => micAudio.current?.pause()}
               onSeeked=${() => {
                 const a = micAudio.current;
                 const v = video.current;
@@ -573,7 +599,14 @@ function TakeWorkspace({ t, reload }) {
                   a.volume = v.volume;
                 }
               }}
-              onTimeUpdate=${(e) => setTime(Math.round(e.currentTarget.currentTime * 1000))}
+              onTimeUpdate=${(e) => {
+                const v = e.currentTarget;
+                const a = micAudio.current;
+                if (a && !v.paused && Math.abs(a.currentTime - v.currentTime) > 0.18) {
+                  a.currentTime = v.currentTime;
+                }
+                setTime(Math.round(v.currentTime * 1000));
+              }}
             ></video>
             ${t.manual?.audio ? html`<audio ref=${micAudio} preload="metadata" src=${media("project", t.manual.audio)} hidden></audio>` : null}
             <${ChapterBar} scenes=${scenes} durationMs=${t.durationMs ?? 0} time=${time} current=${current} onSeek=${seek} />
@@ -584,7 +617,7 @@ function TakeWorkspace({ t, reload }) {
       }
     </div>
     ${t.video ? html`<${NotesPanel} take=${t.id} notes=${t.notes ?? []} draft=${draft} onDraft=${setDraft} onSeek=${seek} onSaved=${reload} />` : null}
-  </div>${t.manual ? html`<${ManualCutTrimPanel} t=${t} nowMs=${nowMs} onSeek=${seek} reload=${reload} />` : null}</div>`;
+  </div>${t.manual ? html`<${ManualCutTrimPanel} project=${project} t=${t} nowMs=${nowMs} onSeek=${seek} reload=${reload} />` : null}</div>`;
 }
 
 export function Recording({ events, stages }) {
@@ -691,7 +724,7 @@ export function Recording({ events, stages }) {
         ? html`${data.takes.map(
             (t) =>
               html`<${TakeRow} key=${t.id} t=${t} row=${rows.find((r) => r.version === t.version)} events=${events} shown=${t.id === reviewed.id} onShow=${() => show(t)} onDiscard=${discardTake} reload=${reload} />`,
-          )}<${ShownLine} t=${reviewed} takes=${data.takes} /><${InFlightFixBanner} t=${reviewed} />${reviewed.failure ? html`<${FailedTake} key=${reviewed.id} t=${reviewed} onDiscard=${discardTake} reload=${reload} />` : reviewed.state === "interrupted" ? html`<${InterruptedTake} key=${reviewed.id} t=${reviewed} onDiscard=${discardTake} />` : reviewed.state === "recording" ? html`<section class="card muted" data-recording-now>${reviewed.id} is being recorded: its progress is in the Activity drawer, and it shows here when it is done.</section>` : html`<${TakeWorkspace} key=${reviewed.id} t=${reviewed} reload=${reload} />`}`
+          )}<${ShownLine} t=${reviewed} takes=${data.takes} /><${InFlightFixBanner} t=${reviewed} />${reviewed.failure ? html`<${FailedTake} key=${reviewed.id} t=${reviewed} onDiscard=${discardTake} reload=${reload} />` : reviewed.state === "interrupted" ? html`<${InterruptedTake} key=${reviewed.id} t=${reviewed} onDiscard=${discardTake} />` : reviewed.state === "recording" ? html`<section class="card muted" data-recording-now>${reviewed.id} is being recorded: its progress is in the Activity drawer, and it shows here when it is done.</section>` : html`<${TakeWorkspace} key=${`${data.project}:${reviewed.id}`} project=${data.project} t=${reviewed} reload=${reload} />`}`
         : html`<section class="card muted">${data.storyboard !== null ? `No takes of storyboard v${data.storyboard} yet — request one, the agent records it (its progress is in the Activity drawer).` : "Accept a storyboard first; its takes show up here."}</section>`
     }
     <section class="card review-foot ds-inflow" data-request-take>

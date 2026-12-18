@@ -30,6 +30,7 @@ import { annotationContext } from "../src/annotations/context.ts";
 import { resolveAnnotations } from "../src/annotations/resolve.ts";
 import type { AnnotationFile } from "../src/annotations/types.ts";
 import { defaultConfig } from "../src/config.ts";
+import { buildEdit } from "../src/edit/pipeline.ts";
 import { ffmpeg } from "../src/media/ffmpeg.ts";
 import {
   addCutAround,
@@ -42,8 +43,10 @@ import {
 import {
   buildRecordedVoArtifacts,
   canonicalizeSceneSpans,
+  canonicalizeTakeEvents,
   sanitizeSpokenWord,
 } from "../src/presenter/recorder.ts";
+import { checkIntegrity } from "../src/qa/integrity.ts";
 import { readEvents } from "../src/recorder/events.ts";
 import { readLayout } from "../src/recorder/layout.ts";
 import { Runtime } from "../src/runtime.ts";
@@ -51,6 +54,7 @@ import { writeStoryboard } from "../src/storyboard/store.ts";
 import { readManifest } from "../src/tts/synthesize.ts";
 import { readVo } from "../src/vo/store.ts";
 import { ensureProject } from "../src/workdir/layout.ts";
+import { acceptStage } from "../src/workdir/state.ts";
 
 async function chromium() {
   try {
@@ -133,10 +137,50 @@ test("canonicalizeSceneSpans handles forward runs and revisited scenes cleanly",
     { id: "01-a", title: "A", start: 0, end: 8000 },
     { id: "02-b", title: "B", start: 8000, end: 12_000 },
   ]);
+  // Tight sub-50ms pass-throughs (0, 1000, 1020) stay strictly non-overlapping & sum to total!
+  const tight = canonicalizeSceneSpans(
+    [
+      { id: "01-a", title: "A", start: 0 },
+      { id: "02-b", title: "B", start: 1000 },
+      { id: "03-c", title: "C", start: 1020 },
+    ],
+    2000,
+  );
+  assert.equal(tight[0]?.start, 0);
+  assert.equal(tight.at(-1)?.end, 2000);
+  for (let i = 1; i < tight.length; i++) {
+    assert.equal(tight[i - 1]?.end, tight[i]?.start, "spans must be strictly contiguous");
+    assert.ok((tight[i]?.end ?? 0) > (tight[i]?.start ?? 0));
+  }
+  const sum = tight.reduce((n, s) => n + (s.end - s.start), 0);
+  assert.equal(sum, 2000);
 });
 
-test("sanitizeSpokenWord and buildRecordedVoArtifacts produce valid kind:recorded VO + 0-based timings", () => {
-  assert.equal(sanitizeSpokenWord("[@bad] {{dom:x|y}}\nhello"), "bad] dom:x|y hello");
+test("canonicalizeTakeEvents drops out-of-span marks and keeps last occurrence of repeated marks", () => {
+  const spans = [
+    { id: "01-a", title: "A", start: 0, end: 5000 },
+    { id: "02-b", title: "B", start: 5000, end: 10_000 },
+  ];
+  const evs = canonicalizeTakeEvents(
+    [
+      { t: 1000, type: "mark", scene: "01-a", mark: "m1" },
+      { t: 2000, type: "mark", scene: "01-a", mark: "m2" },
+      { t: 3000, type: "mark", scene: "01-a", mark: "m1" },
+      { t: 2500, type: "mark", scene: "02-b", mark: "early" },
+      { t: 7000, type: "mark", scene: "02-b", mark: "ok" },
+    ],
+    spans,
+  );
+  const marks = evs.filter((e) => e.mark).map((e) => `${e.scene}:${e.mark}@${e.t}`);
+  assert.deepEqual(marks, ["01-a:m2@2000", "01-a:m1@3000", "02-b:ok@7000"]);
+});
+
+test("sanitizeSpokenWord and buildRecordedVoArtifacts defeat nested control tokens and exact-boundary duplication", () => {
+  assert.equal(
+    sanitizeSpokenWord("[[@@bad] {{dom:x|y}} <!--c-->\nhello"),
+    "@@bad dom:x|y !--c-- hello",
+  );
+  assert.equal(sanitizeSpokenWord("## Heading"), "Heading");
 
   const analysis: TakeAnalysis = {
     take: "take-002",
@@ -151,7 +195,11 @@ test("sanitizeSpokenWord and buildRecordedVoArtifacts produce valid kind:recorde
         title: "Overview",
         start: 0,
         end: 5000,
-        marks: [{ mark: "filtered", t: 2500, type: "mark" }],
+        marks: [
+          { mark: "m1", t: 1000, type: "mark" },
+          { mark: "m2", t: 2500, type: "mark" },
+          { mark: "m1", t: 3800, type: "mark" },
+        ],
         typed: [],
         alerts: [],
         idle: [],
@@ -183,6 +231,7 @@ test("sanitizeSpokenWord and buildRecordedVoArtifacts produce valid kind:recorde
     words: [
       { w: "Here", s: 0.4, e: 0.7 },
       { w: "EMEA", s: 2.6, e: 3.1 },
+      { w: "Boundary", s: 4.8, e: 5.2 },
       { w: "Exporting", s: 6.2, e: 6.8 },
     ],
     sceneAudioFiles: {
@@ -192,16 +241,16 @@ test("sanitizeSpokenWord and buildRecordedVoArtifacts produce valid kind:recorde
   });
 
   assert.match(built.markdown, /^---\ntake: take-002\nkind: recorded\n---/);
-  assert.match(built.markdown, /Here \[@filtered\] EMEA/);
-  assert.match(built.markdown, /## 02-export — Export\nExporting/);
-  assert.deepEqual(built.sections["01-overview"]?.alignment.words, [
-    { w: "Here", s: 0.4, e: 0.7, seg: 0 },
-    { w: "EMEA", s: 2.6, e: 3.1, seg: 1 },
-  ]);
-  // Scene 2 word shifted from 6.2s -> 1.2s (0-based relative to scene 2 start 5.0s)
-  assert.deepEqual(built.sections["02-export"]?.alignment.words, [
-    { w: "Exporting", s: 1.2, e: 1.8, seg: 0 },
-  ]);
+  assert.match(built.markdown, /Here \[@m2\] EMEA \[@m1\]/);
+  assert.match(built.markdown, /## 02-export — Export\nBoundary Exporting/);
+  assert.deepEqual(
+    built.sections["01-overview"]?.alignment.words.map((x) => x.w),
+    ["Here", "EMEA"],
+  );
+  assert.deepEqual(
+    built.sections["02-export"]?.alignment.words.map((x) => x.w),
+    ["Boundary", "Exporting"],
+  );
 });
 
 test("cut-trim-core pure helpers format, parse, edit, and merge overlapping cuts", () => {
@@ -335,8 +384,30 @@ test(
       ]);
       const wavBuf = fs.readFileSync(wavFile);
       const half = Math.floor(wavBuf.length / 2);
+      await assert.rejects(
+        () =>
+          apiPost("presenter-record-audio-chunk", {
+            project: "manual-e2e",
+            takeId: "take-999",
+            seq: 0,
+            data: wavBuf.subarray(0, 64).toString("base64"),
+            mimeType: "audio/wav",
+          }),
+        /belongs to .*take-999/,
+      );
+      await assert.rejects(
+        () =>
+          apiPost("presenter-browser", {
+            project: "manual-e2e",
+            action: "launch",
+            headless: true,
+          }),
+        /stop the active manual recording/,
+      );
+
       await apiPost("presenter-record-audio-chunk", {
         project: "manual-e2e",
+        takeId,
         seq: 0,
         data: wavBuf.subarray(0, half).toString("base64"),
         mimeType: "audio/wav",
@@ -377,13 +448,14 @@ test(
       // Upload 2nd audio chunk right before stopping
       await apiPost("presenter-record-audio-chunk", {
         project: "manual-e2e",
+        takeId,
         seq: 1,
         data: wavBuf.subarray(half).toString("base64"),
         mimeType: "audio/wav",
       });
 
-      // 5. Stop & finalize manual take
-      const stopped = await apiPost("presenter-record-stop", { project: "manual-e2e" });
+      // 5. Stop & finalize manual take (bound to takeId)
+      const stopped = await apiPost("presenter-record-stop", { project: "manual-e2e", takeId });
       const res = stopped.result as {
         takeId: string;
         voVersion: number;
@@ -437,7 +509,16 @@ test(
       assert.equal(row.manual.audio, "takes/take-001/mic.wav");
       assert.equal(row.manual.cutMarkers.length, 1);
 
-      // 7. Build coupled 1:1 edit with a small [CUT] trim + real Draft render!
+      // 7. Build coupled 1:1 edit: missing project MUST be rejected; TTS overwrite MUST be refused!
+      await assert.rejects(
+        () => apiPost("presenter-record-build-edit", { take: "take-001", cuts: [] }),
+        /project.*is required/,
+      );
+      await assert.rejects(
+        () => apiPost("vo-generate", { version: 1, confirm: true }),
+        /live manual recording/,
+      );
+
       const cutStart = Math.max(200, Math.min(400, Math.round(res.durationMs * 0.1)));
       const cutEnd = cutStart + 250;
       const built = (await apiPost("presenter-record-build-edit", {
@@ -457,6 +538,14 @@ test(
       assert.ok(built.draft, "draft render should be produced");
       const v0 = built.draft.variants[0];
       assert.ok(v0 && fs.existsSync(path.join(proj.dir, v0.dir, v0.files.full)));
+
+      // Ordinary buildEdit() on an accepted recorded VO MUST dispatch to coupled builder (preserving cuts!)
+      acceptStage(proj.dir, "storyboard", 1);
+      acceptStage(proj.dir, "recording", 1);
+      acceptStage(proj.dir, "vo", 1);
+      const rebuilt = buildEdit({ projectDir: proj.dir, config: cfg, voVersion: 1 });
+      assert.equal(rebuilt.timeline.coupled, true);
+      assert.ok(rebuilt.timeline.totals.cutMs >= 200);
 
       // 8. Verify Annotations context & resolver work seamlessly on the manual take + coupled edit!
       const ctxText = annotationContext({
@@ -513,6 +602,140 @@ test(
       );
       assert.equal(resolved.items.length, 2);
       assert.ok(resolved.items[0]?.box && resolved.items[0].box.w > 20);
+
+      // 9. Video-only (no mic) manual recording -> coupled edit -> Draft -> QA integrity passes cleanly!
+      const s2Start = await apiPost("presenter-record-start", {
+        project: "manual-e2e",
+        viewport: { width: 1280, height: 720 },
+      });
+      const take2 = (s2Start.recording as { takeId: string }).takeId;
+      assert.equal(take2, "take-002");
+      await page.waitForTimeout(500);
+      const s2Stop = await apiPost("presenter-record-stop", {
+        project: "manual-e2e",
+        takeId: take2,
+      });
+      const res2 = s2Stop.result as {
+        takeId: string;
+        hasAudio: boolean;
+        voVersion: number;
+        transcriptionStatus: string;
+      };
+      assert.equal(res2.hasAudio, false);
+      assert.equal(res2.transcriptionStatus, "skipped");
+      const built2 = (await apiPost("presenter-record-build-edit", {
+        project: "manual-e2e",
+        take: take2,
+        voVersion: res2.voVersion,
+        cuts: [],
+        renderDraft: true,
+      })) as {
+        timeline: import("../src/edit/timeline.ts").Timeline;
+        draft: import("../src/render/store.ts").RenderRecord;
+      };
+      assert.equal(built2.timeline.scenes[0]?.audioFile, null);
+      const v2 = built2.draft.variants[0];
+      assert.ok(v2);
+      const qaItems = await checkIntegrity({
+        projectDir: proj.dir,
+        rec: built2.draft,
+        full: path.join(proj.dir, v2.dir, v2.files.full),
+        expectedMs: built2.timeline.totals.fullMs,
+        expectsAudio: built2.timeline.scenes.some((s) => s.audio.length > 0),
+      });
+      assert.deepEqual(
+        qaItems.filter((x) => x.level === "blocking"),
+        [],
+        `video-only manual draft should have zero QA integrity blockers, got: ${JSON.stringify(qaItems)}`,
+      );
+
+      // 10. Whisper failure preserves mic audio cleanly and reports transcriptionStatus = "failed"!
+      rt.presenterRecorder.transcribeSeam = async () => {
+        throw new Error("simulated faster-whisper failure");
+      };
+      const s3Start = await apiPost("presenter-record-start", {
+        project: "manual-e2e",
+        viewport: { width: 1280, height: 720 },
+      });
+      const take3 = (s3Start.recording as { takeId: string }).takeId;
+      await apiPost("presenter-record-audio-chunk", {
+        project: "manual-e2e",
+        takeId: take3,
+        seq: 0,
+        data: wavBuf.toString("base64"),
+        mimeType: "audio/wav",
+        startedAtMs: Date.now(),
+      });
+      await page.waitForTimeout(400);
+      const s3Stop = await apiPost("presenter-record-stop", {
+        project: "manual-e2e",
+        takeId: take3,
+      });
+      const res3 = s3Stop.result as {
+        hasAudio: boolean;
+        voVersion: number;
+        transcriptionStatus: string;
+        transcriptionError?: string;
+      };
+      assert.equal(res3.hasAudio, true);
+      assert.equal(res3.transcriptionStatus, "failed");
+      assert.match(res3.transcriptionError ?? "", /simulated faster-whisper failure/);
+      const manifest3 = readManifest(proj.dir, res3.voVersion);
+      assert.deepEqual(manifest3?.models, ["whisper-failed"]);
+
+      // 11. Real Companion browser UI with live WebAudio MediaStream: Record -> real MediaRecorder WebM/Opus chunks -> VU meter visible -> sidebar End session & Close app disabled -> Stop & save -> Recording tab Cut-Trim builds coupled edit!
+      rt.presenterRecorder.transcribeSeam = async () => [{ w: "Live", s: 0.1, e: 0.4 }];
+      const uiBrowser = await browserType?.launch({ headless: true });
+      assert.ok(uiBrowser);
+      try {
+        const uiCtx = await uiBrowser.newContext({ viewport: { width: 640, height: 820 } });
+        await uiCtx.addInitScript(`(() => {
+          const fakeGetUserMedia = async () => {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const ac = new Ctx();
+            const osc = ac.createOscillator();
+            osc.frequency.value = 440;
+            const dest = ac.createMediaStreamDestination();
+            osc.connect(dest);
+            osc.start();
+            return dest.stream;
+          };
+          if (!navigator.mediaDevices) {
+            Object.defineProperty(navigator, "mediaDevices", { value: {} });
+          }
+          navigator.mediaDevices.getUserMedia = fakeGetUserMedia;
+        })()`);
+        const uiPage = await uiCtx.newPage();
+        await uiPage.goto(`${panel.url}#/presenter`, { waitUntil: "domcontentloaded" });
+        await uiPage.waitForSelector('[data-act="record-start"]', { timeout: 10_000 });
+        await uiPage.click('[data-act="record-start"]');
+        await uiPage.waitForSelector('[data-act="record-stop"]', { timeout: 10_000 });
+        await uiPage.waitForSelector("[data-presenter-vu]", { timeout: 5000 });
+        // Sidebar End session & Close app window MUST be disabled while recording!
+        assert.equal(await uiPage.isDisabled('[data-act="presenter-stop"]'), true);
+        assert.equal(await uiPage.isDisabled('[data-act="toggle-browser"]'), true);
+        await uiPage.waitForTimeout(1300); // let real MediaRecorder emit WebM/Opus chunk(s)
+        await uiPage.click('[data-act="record-stop"]');
+        await uiPage.waitForSelector("[data-manual-take-ready]", { timeout: 20_000 });
+        const take4 = await uiPage.getAttribute(
+          "[data-manual-take-ready]",
+          "data-manual-take-ready",
+        );
+        assert.equal(take4, "take-004");
+        // Verify real WebM/Opus chunks were transcoded into mic.wav with hasAudio: true!
+        const meta4 = JSON.parse(
+          fs.readFileSync(path.join(proj.dir, "takes", "take-004", "take.json"), "utf8"),
+        ) as { hasAudio: boolean; status: string };
+        assert.equal(meta4.status, "ok");
+        assert.equal(meta4.hasAudio, true);
+        // Navigate to Recording tab Cut-Trim UI and build coupled edit from the real button!
+        await uiPage.goto(`${panel.url}#/recording/v4`, { waitUntil: "domcontentloaded" });
+        await uiPage.waitForSelector('[data-manual-cut-trim="take-004"]', { timeout: 10_000 });
+        await uiPage.click('[data-act="build-coupled-edit"]');
+        await uiPage.waitForSelector("[data-coupled-edit-built]", { timeout: 20_000 });
+      } finally {
+        await uiBrowser.close();
+      }
     } finally {
       await rt.shutdown();
       await new Promise<void>((r) => srv.close(() => r()));

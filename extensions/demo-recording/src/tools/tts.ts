@@ -210,6 +210,11 @@ export function startTts(
   const engines = buildEngines(cfg, { brief });
   const vo = readVo(p.dir, version);
   if (!vo) throw new Error(`approved voice-over v${version} is missing on disk`);
+  if (vo.validated.script.kind === "recorded") {
+    throw new Error(
+      `voice-over v${version} is a live manual recording — write a new voice-over script version to re-voice this take with TTS`,
+    );
+  }
   return rt.jobs.start<VoiceManifest>(
     "tts",
     p.slug,

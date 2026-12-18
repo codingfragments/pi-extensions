@@ -63,7 +63,9 @@ export function removeCutAt(cuts, index) {
   return cuts.filter((_, i) => i !== index);
 }
 
-/** Total excised ms (merging overlaps so overlapping edits never double-count). */
+const MERGE_GAP_MS = 10;
+
+/** Total excised ms (merging overlaps and gaps <= 10 ms to match server `normalizeCutRanges`). */
 export function totalCutMs(cuts, durationMs) {
   const max = Math.max(0, Math.round(Number(durationMs) || 0));
   const sorted = cuts
@@ -76,7 +78,7 @@ export function totalCutMs(cuts, durationMs) {
   let curEnd = sorted[0].endMs;
   for (let i = 1; i < sorted.length; i++) {
     const nxt = sorted[i];
-    if (nxt.startMs <= curEnd) {
+    if (nxt.startMs <= curEnd + MERGE_GAP_MS) {
       curEnd = Math.max(curEnd, nxt.endMs);
     } else {
       total += curEnd - curStart;

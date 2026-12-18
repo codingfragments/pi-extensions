@@ -221,6 +221,35 @@ test("buildCoupledTimeline excises [CUT] ranges identically from video and audio
   assert.equal(t.totals.cutMs, 3500);
 });
 
+test("buildCoupledTimeline omits audio clips for intentionally silent takes (QA integrity contract)", () => {
+  const voice = sampleVoice();
+  voice.models = ["silent"];
+  const t = buildCoupledTimeline(
+    sampleAnalysis(),
+    voice,
+    { fps: 30, size: { width: 1920, height: 1080 } },
+    { silent: true },
+  );
+  assert.equal(t.coupled, true);
+  assert.equal(t.scenes[0]?.audioFile, null);
+  assert.deepEqual(t.scenes[0]?.audio, []);
+  assert.equal(t.scenes[1]?.audioFile, null);
+  assert.deepEqual(t.scenes[1]?.audio, []);
+});
+
+test("buildCoupledTimeline rejects mismatched short scene audio on narrated takes", () => {
+  const voice = sampleVoice();
+  if (voice.sections["01-overview"]) voice.sections["01-overview"].durationSec = 3;
+  assert.throws(
+    () =>
+      buildCoupledTimeline(sampleAnalysis(), voice, {
+        fps: 30,
+        size: { width: 1920, height: 1080 },
+      }),
+    /does not cover retained video/,
+  );
+});
+
 test("buildCoupledTimeline throws a clear error when a cut removes an entire scene", () => {
   assert.throws(
     () =>

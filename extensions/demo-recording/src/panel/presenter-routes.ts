@@ -357,7 +357,7 @@ export function presenterRoutes(rt: Runtime): {
             );
           }
           if (action === "close") {
-            if (rt.presenterRecorder.isRecording()) {
+            if (rt.presenterRecorder.isBusy()) {
               await rt.presenterRecorder.abort("presenter browser closed").catch(() => {});
             }
             await rt.presenterBrowser.close();
@@ -369,6 +369,11 @@ export function presenterRoutes(rt: Runtime): {
             );
             rt.presenter.publishCurrent("presenter browser closed");
             return { ok: true, open: false, state: session.snapshot() };
+          }
+          if (rt.presenterRecorder.isBusy()) {
+            throw new Error(
+              "stop the active manual recording before relaunching the presenter browser",
+            );
           }
           const cfg = rt.getConfig();
           let accentColor: string | undefined;
@@ -386,7 +391,7 @@ export function presenterRoutes(rt: Runtime): {
             accentColor,
             headless: body.headless === true,
             settleMaxMs: cfg.recording.settleMaxMs,
-            suppressDomOverlay: () => rt.presenterRecorder.isRecording(),
+            suppressDomOverlay: () => rt.presenterRecorder.isOverlaySuppressed(),
             onTargetBox: (sceneId, cue, box) => {
               rt.presenterRecorder.recordTargetBox(sceneId, cue, box);
             },
@@ -399,8 +404,20 @@ export function presenterRoutes(rt: Runtime): {
               rt.presenterRecorder.recordCue(nextSnap.currentScene.id, nextSnap.currentCue);
             },
             onClosed: () => {
-              if (rt.presenterRecorder.isRecording()) {
-                void rt.presenterRecorder.abort("presenter browser closed unexpectedly");
+              if (rt.presenterRecorder.isBusy()) {
+                void rt.presenterRecorder
+                  .abort("presenter browser closed unexpectedly")
+                  .finally(() => {
+                    rt.bus.publish(
+                      "presenter.recording",
+                      {
+                        state: "idle",
+                        aborted: true,
+                        message: "manual recording aborted: presenter browser window closed",
+                      },
+                      p.slug,
+                    );
+                  });
               }
               if (rt.presenter.active() !== session) return;
               session.setBrowserStatus(false, "closed");
@@ -618,6 +635,7 @@ export function presenterRoutes(rt: Runtime): {
             session,
             page,
             config: rt.getConfig(),
+            prepareCleanCapture: () => rt.presenterBrowser.prepareCleanCapture(),
             ...(body.backend ? { backend: body.backend as PresenterCaptureBackend } : {}),
             ...(body.normalizeAudio !== undefined
               ? { normalizeAudio: body.normalizeAudio as boolean }
@@ -628,6 +646,8 @@ export function presenterRoutes(rt: Runtime): {
               : {}),
             ...(viewport ? { viewport } : {}),
           });
+          // Resolve initial cue target geometry right away under overlay suppression (DOM stays 100% clean!).
+          await rt.presenterBrowser.syncOverlay({ recordGeometry: true }).catch(() => {});
           rt.bus.publish(
             "presenter.recording",
             {
@@ -643,6 +663,10 @@ export function presenterRoutes(rt: Runtime): {
       },
       "presenter-record-audio-chunk": (body) => {
         requireProject(body.project);
+        const takeId = typeof body.takeId === "string" ? body.takeId.trim() : "";
+        if (!/^take-\d{3,}$/.test(takeId)) {
+          throw new Error('"takeId" must be a valid take id like "take-001"');
+        }
         const seq = parseStrictInt(body.seq, "seq", { allowZero: true });
         if (seq === undefined) throw new Error('"seq" is required');
         if (typeof body.data !== "string" || !body.data.length) {
@@ -653,6 +677,7 @@ export function presenterRoutes(rt: Runtime): {
             ? body.startedAtMs
             : undefined;
         const ack = rt.presenterRecorder.appendAudioChunk({
+          takeId,
           seq,
           dataBase64: body.data,
           ...(typeof body.mimeType === "string" ? { mimeType: body.mimeType } : {}),
@@ -661,53 +686,79 @@ export function presenterRoutes(rt: Runtime): {
         return { ok: true, ...ack };
       },
       "presenter-record-stop": (body) => {
+        let takeId: string | undefined;
+        if (body.takeId !== undefined && body.takeId !== null && body.takeId !== "") {
+          if (typeof body.takeId !== "string" || !/^take-\d{3,}$/.test(body.takeId.trim())) {
+            throw new Error('"takeId" must be a valid take id like "take-001"');
+          }
+          takeId = body.takeId.trim();
+        }
         return rt.presenter.withLock(async () => {
           const p = requireProject(body.project);
-          const result = await rt.presenterRecorder.stop({
-            onProgress: (stage, detail) => {
-              rt.bus.publish(
-                "presenter.recording",
-                {
-                  state: "finalizing",
-                  stage,
-                  message: detail ?? `finalizing manual recording (${stage})`,
-                },
-                p.slug,
-              );
-            },
-          });
-          rt.bus.publish(
-            "take.finished",
-            {
-              take: result.takeId,
-              source: "manual",
-              storyboardVersion: result.storyboardVersion,
-              durationMs: result.durationMs,
-              voVersion: result.voVersion,
-              hasAudio: result.hasAudio,
-              cutMarkers: result.cutMarkers.length,
-              by: "panel",
-              message: `manual recording ${result.takeId} ready (${(result.durationMs / 1000).toFixed(1)} s, VO v${result.voVersion})`,
-            },
-            p.slug,
-          );
-          rt.bus.publish(
-            "presenter.recording",
-            {
-              state: "idle",
-              finished: result,
-              by: "panel",
-              message: `saved manual take ${result.takeId} with recorded voice-over v${result.voVersion}`,
-            },
-            p.slug,
-          );
-          if (rt.presenter.active()) {
-            rt.presenter.publishCurrent(`saved ${result.takeId}`);
+          try {
+            const result = await rt.presenterRecorder.stop({
+              ...(takeId ? { takeId } : {}),
+              onProgress: (stage, detail) => {
+                rt.bus.publish(
+                  "presenter.recording",
+                  {
+                    state: "finalizing",
+                    stage,
+                    message: detail ?? `finalizing manual recording (${stage})`,
+                  },
+                  p.slug,
+                );
+              },
+            });
+            rt.bus.publish(
+              "take.finished",
+              {
+                take: result.takeId,
+                source: "manual",
+                storyboardVersion: result.storyboardVersion,
+                durationMs: result.durationMs,
+                voVersion: result.voVersion,
+                hasAudio: result.hasAudio,
+                transcriptionStatus: result.transcriptionStatus,
+                cutMarkers: result.cutMarkers.length,
+                by: "panel",
+                message: `manual recording ${result.takeId} ready (${(result.durationMs / 1000).toFixed(1)} s, VO v${result.voVersion})`,
+              },
+              p.slug,
+            );
+            rt.bus.publish(
+              "presenter.recording",
+              {
+                state: "idle",
+                finished: result,
+                by: "panel",
+                message: `saved manual take ${result.takeId} with recorded voice-over v${result.voVersion}`,
+              },
+              p.slug,
+            );
+            if (rt.presenter.active()) {
+              rt.presenter.publishCurrent(`saved ${result.takeId}`);
+            }
+            return { ok: true, result, recording: rt.presenterRecorder.status() };
+          } catch (err) {
+            rt.bus.publish(
+              "presenter.recording",
+              {
+                state: "idle",
+                error: err instanceof Error ? err.message : String(err),
+                by: "panel",
+                message: `manual recording stop failed: ${err instanceof Error ? err.message : String(err)}`,
+              },
+              p.slug,
+            );
+            throw err;
           }
-          return { ok: true, result, recording: rt.presenterRecorder.status() };
         });
       },
       "presenter-record-build-edit": async (body) => {
+        if (typeof body.project !== "string" || !body.project.trim()) {
+          throw new Error('"project" is required');
+        }
         const p = requireProject(body.project);
         const takeId = typeof body.take === "string" ? body.take.trim() : "";
         if (!/^take-\d{3,}$/.test(takeId)) {

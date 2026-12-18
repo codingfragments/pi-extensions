@@ -378,6 +378,15 @@ export class PresenterBrowserManager {
     // so scroll/resize/window-move refreshes still move or hide the floating HUD!
     if (!wantDomOverlay) {
       await clearPresenterOverlay(page);
+      if (
+        this.browserGen !== myBrowserGen ||
+        this.overlayGen !== myOverlayGen ||
+        this.page !== page ||
+        this.boundSession !== session ||
+        page.isClosed()
+      ) {
+        return;
+      }
       if (!wantHudOverlay) {
         this.onHudOverlay?.(null);
         if (!recordGeometry) return;

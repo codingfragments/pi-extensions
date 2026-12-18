@@ -152,6 +152,39 @@ func copyPixelBuffer(_ src: CVPixelBuffer) -> CVPixelBuffer? {
     return dst
 }
 
+func normalizeBrowserWindowTitle(_ raw: String) -> String {
+    var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let suffixes = [
+        " - Google Chrome for Testing",
+        " – Google Chrome for Testing",
+        " — Google Chrome for Testing",
+        " - Google Chrome",
+        " – Google Chrome",
+        " — Google Chrome",
+        " - Chromium",
+        " – Chromium",
+        " — Chromium",
+        " - Chrome",
+        " – Chrome",
+        " — Chrome",
+    ]
+    for s in suffixes {
+        if t.lowercased().hasSuffix(s.lowercased()) {
+            t = String(t.dropLast(s.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            break
+        }
+    }
+    return t.lowercased()
+}
+
+func windowTitleMatchesHint(_ windowTitle: String?, hint: String) -> Bool {
+    let h = hint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if h.isEmpty { return true }
+    let wt = (windowTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if wt.isEmpty { return true }
+    return normalizeBrowserWindowTitle(wt) == h
+}
+
 @available(macOS 13.0, *)
 final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     let args: CaptureArgs
@@ -219,13 +252,10 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                 abs(w.frame.width - expected.width) <= tol &&
                 abs(w.frame.height - expected.height) <= tol
             }
-            // Reject any candidate whose available title contradicts a non-empty managed-page title hint
-            // (prevents capturing a same-bounds sibling window when the managed page is minimized/hidden!).
+            // Reject any candidate whose non-empty window title contradicts the exact normalized page title
+            // (prevents capturing a same-bounds sibling window such as "Private Dashboard — Chromium" when "Dashboard" is minimized!).
             if let hint = args.titleHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
-                matched = matched.filter { w in
-                    let wt = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    return wt.isEmpty || wt.localizedCaseInsensitiveContains(hint)
-                }
+                matched = matched.filter { w in windowTitleMatchesHint(w.title, hint: hint) }
             }
             if matched.count == 1, let only = matched.first {
                 return only
@@ -241,10 +271,7 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         }
         var filtered = samePid
         if let hint = args.titleHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
-            filtered = filtered.filter { w in
-                let wt = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                return wt.isEmpty || wt.localizedCaseInsensitiveContains(hint)
-            }
+            filtered = filtered.filter { w in windowTitleMatchesHint(w.title, hint: hint) }
         }
         if filtered.count == 1, let only = filtered.first {
             return only
@@ -322,11 +349,14 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             ]
             let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: aSettings)
             ai.expectsMediaDataInRealTime = true
-            if aw.canAdd(ai) {
-                aw.add(ai)
-                self.audioWriter = aw
-                self.audioInput = ai
+            guard aw.canAdd(ai) else {
+                throw NSError(domain: "SckRecorder", code: 8, userInfo: [
+                    NSLocalizedDescriptionKey: "cannot add app-audio PCM writer input",
+                ])
             }
+            aw.add(ai)
+            self.audioWriter = aw
+            self.audioInput = ai
         }
 
         let filter = SCContentFilter(desktopIndependentWindow: target)
@@ -898,6 +928,39 @@ export interface SckCaptureStopResult {
   appAudioFile?: string;
 }
 
+/** Pure helper mirroring the Swift helper's exact Chromium window title verification. */
+export function windowTitleMatchesHint(
+  windowTitle: string | undefined,
+  titleHint: string,
+): boolean {
+  const hint = titleHint.trim().toLowerCase();
+  if (!hint) return true;
+  let wt = (windowTitle ?? "").trim();
+  if (!wt) return true;
+  const suffixes = [
+    " - Google Chrome for Testing",
+    " – Google Chrome for Testing",
+    " — Google Chrome for Testing",
+    " - Google Chrome",
+    " – Google Chrome",
+    " — Google Chrome",
+    " - Chromium",
+    " – Chromium",
+    " — Chromium",
+    " - Chrome",
+    " – Chrome",
+    " — Chrome",
+  ];
+  const lower = wt.toLowerCase();
+  for (const s of suffixes) {
+    if (lower.endsWith(s.toLowerCase())) {
+      wt = wt.slice(0, wt.length - s.length).trim();
+      break;
+    }
+  }
+  return wt.toLowerCase() === hint;
+}
+
 /** Pure helper: parse a complete newline-terminated `READY` protocol line. */
 export function parseSckReadyLine(line: string): SckCaptureStartResult | undefined {
   const m = /^READY (\d+) (\d+) (\d+)$/.exec(line.trim());
@@ -980,7 +1043,7 @@ export class MacOsSckSession {
             `${Math.round(opts.windowBounds.x)},${Math.round(opts.windowBounds.y)},${Math.round(opts.windowBounds.w)},${Math.round(opts.windowBounds.h)}`,
           ]
         : []),
-      ...(opts.titleHint ? ["--title", opts.titleHint.slice(0, 120)] : []),
+      ...(opts.titleHint?.trim() ? ["--title", opts.titleHint.trim()] : []),
       "--width",
       String(opts.width),
       "--height",

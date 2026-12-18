@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { defaultConfig } from "../src/config.ts";
 import { defaultProbes, runDoctor } from "../src/doctor.ts";
-import { ffmpeg, ffprobe } from "../src/media/ffmpeg.ts";
+import { ffmpeg, ffprobe, run } from "../src/media/ffmpeg.ts";
 import {
   MacOsSckSession,
   ensureMacOsSckBinary,
@@ -14,6 +14,7 @@ import {
   parseSckReadyLine,
   probeSckCapability,
   resolvePresenterBackend,
+  windowTitleMatchesHint,
 } from "../src/presenter/capture-macos.ts";
 import { swiftcPath } from "../src/presenter/hotkey-macos.ts";
 import { buildPresenterDeck } from "../src/presenter/model.ts";
@@ -119,6 +120,17 @@ test("MacOsSckSession lifecycle (cross-platform mock): READY/STOP/DONE handshake
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("windowTitleMatchesHint rejects contradictory substring sibling titles and >120-char differences", () => {
+  assert.equal(windowTitleMatchesHint("Dashboard — Chromium", "Dashboard"), true);
+  assert.equal(windowTitleMatchesHint("Dashboard - Google Chrome for Testing", "Dashboard"), true);
+  // Contradictory sibling containing "Dashboard" as a substring MUST be rejected!
+  assert.equal(windowTitleMatchesHint("Private Dashboard — Chromium", "Dashboard"), false);
+  // Titles differing only beyond character 120 MUST be rejected (no truncation)!
+  const prefix = "A".repeat(130);
+  assert.equal(windowTitleMatchesHint(`${prefix} Secret — Chromium`, `${prefix} Managed`), false);
+  assert.equal(windowTitleMatchesHint(`${prefix} Managed — Chromium`, `${prefix} Managed`), true);
 });
 
 test("MacOsSckSession rejects post-READY crash, missing DONE, 0 frames, and malformed protocol lines", async () => {
@@ -427,17 +439,43 @@ test("PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4
     assert.ok(v0);
     const draftMp4 = path.join(proj.dir, v0.dir, v0.files.full);
     assert.ok(fs.existsSync(draftMp4));
-    // Verify CFR raw.mp4 is exact 4.0s (dense CFR from 2-frame sparse VFR) AND draft includes title card + exact 3.0s cut!
-    const rawProbed = await ffprobe(path.join(fin.takeDir, "raw.mp4"));
+    // Verify CFR raw.mp4 is exact 4.0s AND has dense decoded video frames (~60 frames at 15 fps)!
+    const countVideoFrames = async (file: string): Promise<number> => {
+      const { stdout } = await run("ffprobe", [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-count_frames",
+        "-show_entries",
+        "stream=nb_read_frames",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        file,
+      ]);
+      return Number.parseInt(stdout.trim(), 10);
+    };
+    const rawPath = path.join(fin.takeDir, "raw.mp4");
+    const rawProbed = await ffprobe(rawPath);
     assert.ok(
       rawProbed.duration >= 3.85 && rawProbed.duration <= 4.15,
       `expected CFR raw.mp4 ~4.0s, got ${rawProbed.duration}s`,
+    );
+    const rawFrames = await countVideoFrames(rawPath);
+    assert.ok(
+      rawFrames >= 55 && rawFrames <= 65,
+      `expected ~60 CFR frames in 4.0s@15fps raw.mp4 (not sparse VFR), got ${rawFrames}`,
     );
     const probed = await ffprobe(draftMp4);
     // Neutral brand title card (~3.3s) + 3.0s retained coupled footage = ~6.3s (1.0s excised from 4.0s static period!)
     assert.ok(
       probed.duration >= 5.5 && probed.duration <= 7.0,
       `expected rendered draft ~6.3s (title card + 3.0s cut from 4.0s sparse VFR), got ${probed.duration}s`,
+    );
+    const draftFrames = await countVideoFrames(draftMp4);
+    assert.ok(
+      draftFrames >= 80 && draftFrames <= 110,
+      `expected ~95 decoded video frames in ~6.3s@15fps draft MP4, got ${draftFrames}`,
     );
 
     // 2. Runtime auto-fallback: SCK helper crashes at startup -> `auto` falls back cleanly to CDP!

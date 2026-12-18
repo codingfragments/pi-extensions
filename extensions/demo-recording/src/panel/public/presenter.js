@@ -595,7 +595,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     ? Number(String(lastManualTake.takeId).replace(/^take-0*/, ""))
     : null;
 
-  const micControl = html`<select class="ds-input" style="max-inline-size:170px" aria-label="Microphone input" data-presenter-mic disabled=${isRecording || recBusy} value=${micId} onChange=${(e) => setMicId(e.target.value)}>
+  const micControl = html`<select class="ds-input ds-presenter-mic" aria-label="Microphone input" data-presenter-mic disabled=${isRecording || recBusy} value=${micId} onChange=${(e) => setMicId(e.target.value)}>
     <option value="default">Default microphone</option>
     ${mics.map((m) => html`<option key=${m.id} value=${m.id}>${m.label}</option>`)}
     <option value="none">No mic (video only)</option>
@@ -603,10 +603,10 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
 
   const vuBar =
     isRecording && micId !== "none"
-      ? html`<span class="ds-row-flex" style="gap:4px;align-items:center" title="Live microphone level" data-presenter-vu>
+      ? html`<span class="ds-presenter-vu" title="Live microphone level" data-presenter-vu>
           <span class="ds-small ds-muted">Mic</span>
-          <span style="display:inline-block;inline-size:56px;block-size:8px;border-radius:999px;background:var(--surface-2,#27272a);overflow:hidden">
-            <span style=${`display:block;block-size:100%;inline-size:${vuLevel}%;background:${vuLevel > 85 ? "var(--err,#ef4444)" : "var(--ok,#22c55e)"};transition:inline-size 80ms linear`}></span>
+          <span class="ds-presenter-vu-track">
+            <span class="ds-presenter-vu-fill" data-hot=${vuLevel > 85 ? "true" : undefined} style=${`inline-size:${vuLevel}%`}></span>
           </span>
         </span>`
       : null;

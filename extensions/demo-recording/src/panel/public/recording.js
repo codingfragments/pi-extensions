@@ -389,7 +389,7 @@ function ManualCutTrimPanel({ t, nowMs, onSeek, reload }) {
               ) => html`<div key=${i} class="ds-row-flex" style="flex-wrap:wrap;gap:var(--space-2);align-items:center" data-cut-row=${i}>
                 <span class="ds-small mono">Cut ${i + 1}</span>
                 <label class="ds-small">Start
-                  <input class="ds-input" style="inline-size:88px;margin-inline-start:4px" aria-label=${`Cut ${i + 1} start`} value=${formatTrimClock(c.startMs)} onChange=${(
+                  <input class="ds-input ds-cut-clock" aria-label=${`Cut ${i + 1} start`} value=${formatTrimClock(c.startMs)} onChange=${(
                     e,
                   ) => {
                     const v = parseTrimClock(e.target.value);
@@ -398,7 +398,7 @@ function ManualCutTrimPanel({ t, nowMs, onSeek, reload }) {
                 </label>
                 <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="cut-start-now" onClick=${() => setCuts((prev) => updateCutAt(prev, i, { startMs: nowMs() }, dur))}>= playhead</button>
                 <label class="ds-small">End
-                  <input class="ds-input" style="inline-size:88px;margin-inline-start:4px" aria-label=${`Cut ${i + 1} end`} value=${formatTrimClock(c.endMs)} onChange=${(
+                  <input class="ds-input ds-cut-clock" aria-label=${`Cut ${i + 1} end`} value=${formatTrimClock(c.endMs)} onChange=${(
                     e,
                   ) => {
                     const v = parseTrimClock(e.target.value);
@@ -406,7 +406,7 @@ function ManualCutTrimPanel({ t, nowMs, onSeek, reload }) {
                   }} />
                 </label>
                 <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="cut-end-now" onClick=${() => setCuts((prev) => updateCutAt(prev, i, { endMs: nowMs() }, dur))}>= playhead</button>
-                <input class="ds-input" style="inline-size:160px" placeholder="Note (optional)" aria-label=${`Cut ${i + 1} note`} value=${c.note ?? ""} onChange=${(e) => setCuts((prev) => updateCutAt(prev, i, { note: e.target.value }, dur))} />
+                <input class="ds-input ds-cut-note" placeholder="Note (optional)" aria-label=${`Cut ${i + 1} note`} value=${c.note ?? ""} onChange=${(e) => setCuts((prev) => updateCutAt(prev, i, { note: e.target.value }, dur))} />
                 <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" onClick=${() => onSeek(c.startMs)}>Preview</button>
                 <button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="cut-remove" onClick=${() => setCuts((prev) => removeCutAt(prev, i))}>Remove</button>
               </div>`,

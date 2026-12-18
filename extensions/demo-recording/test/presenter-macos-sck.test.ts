@@ -10,6 +10,8 @@ import { ffmpeg } from "../src/media/ffmpeg.ts";
 import {
   MacOsSckSession,
   ensureMacOsSckBinary,
+  parseSckDoneLine,
+  parseSckReadyLine,
   probeSckCapability,
   resolvePresenterBackend,
 } from "../src/presenter/capture-macos.ts";
@@ -69,6 +71,8 @@ test("MacOsSckSession lifecycle (cross-platform mock): READY/STOP/DONE handshake
       outFile: outMp4,
       fps: 30,
       crop: { x: 0, y: 88, w: 1280, h: 720 },
+      windowBounds: { x: 100, y: 60, w: 1280, h: 808 },
+      titleHint: "Acme Pulse",
       width: 2560,
       height: 1440,
       showCursor: true,
@@ -82,10 +86,12 @@ test("MacOsSckSession lifecycle (cross-platform mock): READY/STOP/DONE handshake
             `const fs = require("node:fs");
              fs.writeFileSync(${JSON.stringify(outMp4)}, Buffer.alloc(1024, 1));
              fs.writeFileSync(${JSON.stringify(outAppAudio)}, Buffer.alloc(128, 2));
-             process.stdout.write("READY 1700000000000 2560 1440\\n");
+             // Split READY across two chunks to verify newline-delimited framing!
+             process.stdout.write("READY 1700000000000 2560 14");
+             setTimeout(() => process.stdout.write("40\\n"), 20);
              process.stdin.on("data", (d) => {
                if (d.toString().includes("STOP")) {
-                 process.stdout.write("DONE 1700000002500 75\\n");
+                 process.stdout.write("DONE 1700000002500 75 2500 180\\n");
                  process.exit(0);
                }
              });`,
@@ -97,14 +103,117 @@ test("MacOsSckSession lifecycle (cross-platform mock): READY/STOP/DONE handshake
     assert.deepEqual(started, { t0: 1700000000000, width: 2560, height: 1440 });
     assert.ok(capturedArgs.includes("--crop"));
     assert.ok(capturedArgs.includes("0,88,1280,720"));
+    assert.ok(capturedArgs.includes("--window-bounds"));
+    assert.ok(capturedArgs.includes("100,60,1280,808"));
+    assert.ok(capturedArgs.includes("--title"));
     assert.ok(capturedArgs.includes("--cursor"));
     assert.ok(capturedArgs.includes("--app-audio"));
 
     const stopped = await sess.stop();
     assert.equal(stopped.endTs, 1700000002500);
     assert.equal(stopped.frames, 75);
+    assert.equal(stopped.durationMs, 2500);
+    assert.equal(stopped.appAudioOffsetMs, 180);
     assert.equal(stopped.rawVideo, outMp4);
     assert.equal(stopped.appAudioFile, outAppAudio);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("MacOsSckSession rejects post-READY crash, missing DONE, 0 frames, and malformed protocol lines", async () => {
+  assert.equal(parseSckReadyLine("READY 1700 1920"), undefined);
+  assert.equal(parseSckReadyLine("READY 1700 0 1080"), undefined);
+  assert.deepEqual(parseSckDoneLine("DONE 1700001000 30 1000 -45"), {
+    endTs: 1700001000,
+    frames: 30,
+    durationMs: 1000,
+    appAudioOffsetMs: -45,
+  });
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-sck-fail-"));
+  const outMp4 = path.join(tmp, "partial.mp4");
+  try {
+    // 1. Post-READY crash fires onUnexpectedExit and stop() rejects!
+    let unexpected = "";
+    const s1 = new MacOsSckSession();
+    await s1.start({
+      pid: 1,
+      outFile: outMp4,
+      fps: 30,
+      crop: { x: 0, y: 0, w: 640, h: 360 },
+      width: 640,
+      height: 360,
+      showCursor: true,
+      onUnexpectedExit: (r) => {
+        unexpected = r;
+      },
+      spawnOverride: () =>
+        spawn(
+          process.execPath,
+          [
+            "-e",
+            `const fs = require("node:fs");
+             fs.writeFileSync(${JSON.stringify(outMp4)}, Buffer.alloc(1024, 1));
+             process.stdout.write("READY 1700000000000 640 360\\n");
+             setTimeout(() => { process.stderr.write("stream lost\\n"); process.exit(1); }, 40);`,
+          ],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        ),
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.match(unexpected, /stream lost/);
+    await assert.rejects(() => s1.stop(), /stopped unexpectedly/);
+
+    // 2. Exit 0 without DONE rejects even though partial.mp4 exists!
+    const s2 = new MacOsSckSession();
+    await s2.start({
+      pid: 1,
+      outFile: outMp4,
+      fps: 30,
+      crop: { x: 0, y: 0, w: 640, h: 360 },
+      width: 640,
+      height: 360,
+      showCursor: true,
+      spawnOverride: () =>
+        spawn(
+          process.execPath,
+          [
+            "-e",
+            `const fs = require("node:fs");
+             fs.writeFileSync(${JSON.stringify(outMp4)}, Buffer.alloc(1024, 1));
+             process.stdout.write("READY 1700000000000 640 360\\n");
+             process.stdin.on("data", () => process.exit(0));`,
+          ],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        ),
+    });
+    await assert.rejects(() => s2.stop(), /without DONE confirmation/);
+
+    // 3. DONE with 0 frames rejects!
+    const s3 = new MacOsSckSession();
+    await s3.start({
+      pid: 1,
+      outFile: outMp4,
+      fps: 30,
+      crop: { x: 0, y: 0, w: 640, h: 360 },
+      width: 640,
+      height: 360,
+      showCursor: true,
+      spawnOverride: () =>
+        spawn(
+          process.execPath,
+          [
+            "-e",
+            `const fs = require("node:fs");
+             fs.writeFileSync(${JSON.stringify(outMp4)}, Buffer.alloc(1024, 1));
+             process.stdout.write("READY 1700000000000 640 360\\n");
+             process.stdin.on("data", () => { process.stdout.write("DONE 1700000001000 0 1000 0\\n"); process.exit(0); });`,
+          ],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        ),
+    });
+    await assert.rejects(() => s3.stop(), /captured 0 frames/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -280,6 +389,15 @@ test("PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4
       backend: "auto",
       headed: true,
       chromiumPid: 9999,
+      windowMetrics: {
+        screenX: 50,
+        screenY: 50,
+        outerWidth: 1280,
+        outerHeight: 800,
+        innerWidth: 1280,
+        innerHeight: 720,
+        dpr: 1,
+      },
       probeSck: grantedProbe,
       sckSpawnOverride: () =>
         spawn(
@@ -293,6 +411,22 @@ test("PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4
     assert.equal(st2.backend, "cdp");
     assert.match(st2.fallbackReason ?? "", /window minimized/);
     await recorder.abort("test done");
+
+    // 3. Missing windowMetrics under explicit `screencapturekit` refuses instead of fabricating chrome=0!
+    await assert.rejects(
+      () =>
+        recorder.start({
+          projectDir: proj.dir,
+          session,
+          page,
+          config: cfg,
+          backend: "screencapturekit",
+          headed: true,
+          chromiumPid: 9999,
+          probeSck: grantedProbe,
+        }),
+      /could not measure Chromium outer window bounds/,
+    );
   } finally {
     await browser.close();
     fs.rmSync(tmp, { recursive: true, force: true });

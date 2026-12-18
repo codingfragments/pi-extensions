@@ -9,7 +9,7 @@
 import { resolveBrand } from "../brand/brand.ts";
 import { PRESENTER_CAPTURE_BACKENDS, type PresenterCaptureBackend } from "../config.ts";
 import type { CutRange } from "../edit/coupled.ts";
-import { type SckCapability, probeSckCapability } from "../presenter/capture-macos.ts";
+import { type SckCapability, probeSckCapabilityAsync } from "../presenter/capture-macos.ts";
 import { hotkeySupportInfo } from "../presenter/hotkey-macos.ts";
 import { hudSupportInfo } from "../presenter/hud-macos.ts";
 import { cssBoxToQuartzRect } from "../presenter/macos-geometry.ts";
@@ -128,18 +128,48 @@ export function presenterRoutes(rt: Runtime): {
   let cachedCaptureSupport:
     | { at: number; value: { sck: SckCapability; hud: ReturnType<typeof hudSupportInfo> } }
     | undefined;
+  let captureProbeInFlight = false;
   const getCaptureSupport = () => {
     const now = Date.now();
-    if (!cachedCaptureSupport || now - cachedCaptureSupport.at > 15_000) {
+    const hud = hudSupportInfo();
+    if (!cachedCaptureSupport) {
+      // Never block GET /api/presenter-state synchronously: return immediate platform status and refresh async!
       cachedCaptureSupport = {
-        at: now,
-        value: { sck: probeSckCapability(), hud: hudSupportInfo() },
+        at: 0,
+        value: {
+          sck: {
+            available: process.platform === "darwin" && hud.available,
+            screenRecordingGranted: false,
+            ...(process.platform !== "darwin" ? { reason: "ScreenCaptureKit is macOS-only." } : {}),
+          },
+          hud,
+        },
       };
     }
-    return cachedCaptureSupport.value;
+    if (!captureProbeInFlight && now - cachedCaptureSupport.at > 15_000) {
+      captureProbeInFlight = true;
+      void probeSckCapabilityAsync()
+        .then((sck) => {
+          cachedCaptureSupport = { at: Date.now(), value: { sck, hud: hudSupportInfo() } };
+        })
+        .catch(() => {})
+        .finally(() => {
+          captureProbeInFlight = false;
+        });
+    }
+    return {
+      ...cachedCaptureSupport.value,
+      hudRunning: rt.presenterHud.isRunning(),
+      ...(hudError ? { hudError } : {}),
+    };
   };
 
   let hudOpGen = 0;
+  let hudError: string | undefined;
+  const invalidateHud = () => {
+    hudOpGen += 1;
+    rt.presenterHud.hide();
+  };
   const updateFloatingHud = (
     payload: {
       box: { x: number; y: number; w: number; h: number };
@@ -148,14 +178,19 @@ export function presenterRoutes(rt: Runtime): {
     } | null,
   ) => {
     const myGen = ++hudOpGen;
-    if (!payload || !rt.presenterBrowser.isHeaded() || !hudSupportInfo().available) {
+    if (
+      !payload ||
+      !rt.presenterRecorder.isRecording() ||
+      !rt.presenterBrowser.isHeaded() ||
+      !hudSupportInfo().available
+    ) {
       rt.presenterHud.hide();
       return;
     }
     void (async () => {
       try {
         const metrics = await rt.presenterBrowser.readWindowMetrics();
-        if (hudOpGen !== myGen || !metrics) return;
+        if (hudOpGen !== myGen || !metrics || !rt.presenterRecorder.isRecording()) return;
         const rect = cssBoxToQuartzRect(payload.box, metrics);
         if (!rect) {
           rt.presenterHud.hide();
@@ -164,14 +199,18 @@ export function presenterRoutes(rt: Runtime): {
         if (!rt.presenterHud.isRunning()) {
           await rt.presenterHud.start();
         }
-        if (hudOpGen !== myGen) return;
+        if (hudOpGen !== myGen || !rt.presenterRecorder.isRecording()) {
+          rt.presenterHud.hide();
+          return;
+        }
+        hudError = undefined;
         rt.presenterHud.show({
           rect,
           label: payload.label,
           ...(payload.accent ? { accent: payload.accent } : {}),
         });
-      } catch {
-        // Non-fatal: recording continues cleanly even if floating HUD fails to paint.
+      } catch (err) {
+        hudError = err instanceof Error ? err.message : String(err);
       }
     })();
   };
@@ -453,6 +492,7 @@ export function presenterRoutes(rt: Runtime): {
             headless: body.headless === true,
             settleMaxMs: cfg.recording.settleMaxMs,
             suppressDomOverlay: () => rt.presenterRecorder.isOverlaySuppressed(),
+            isHudActive: () => rt.presenterRecorder.isRecording(),
             onHudOverlay: (payload) => updateFloatingHud(payload),
             onTargetBox: (sceneId, cue, box) => {
               rt.presenterRecorder.recordTargetBox(sceneId, cue, box);
@@ -707,7 +747,6 @@ export function presenterRoutes(rt: Runtime): {
           if (!page) {
             throw new Error("launch the presenter browser before starting a manual recording");
           }
-          const windowMetrics = await rt.presenterBrowser.readWindowMetrics();
           const chromiumPid = rt.presenterBrowser.chromiumPid();
           const headed = rt.presenterBrowser.isHeaded();
           const status = await rt.presenterRecorder.start({
@@ -717,10 +756,23 @@ export function presenterRoutes(rt: Runtime): {
             config: rt.getConfig(),
             headed,
             ...(chromiumPid !== undefined ? { chromiumPid } : {}),
-            ...(windowMetrics ? { windowMetrics } : {}),
+            readWindowMetrics: () => rt.presenterBrowser.readWindowMetrics(),
             prepareCleanCapture: () => rt.presenterBrowser.prepareCleanCapture(),
             onScroll: () => {
               void rt.presenterBrowser.syncOverlay({ recordGeometry: false }).catch(() => {});
+            },
+            onCaptureFailed: (failedTakeId, reason) => {
+              invalidateHud();
+              rt.bus.publish(
+                "presenter.recording",
+                {
+                  ...rt.presenterRecorder.status(),
+                  aborted: true,
+                  error: reason,
+                  message: `manual recording ${failedTakeId} aborted: ${reason}`,
+                },
+                p.slug,
+              );
             },
             ...(body.backend ? { backend: body.backend as PresenterCaptureBackend } : {}),
             ...(body.normalizeAudio !== undefined
@@ -790,11 +842,19 @@ export function presenterRoutes(rt: Runtime): {
         return rt.presenter.withLock(async () => {
           const p = requireProject(body.project);
           try {
+            // Validate takeId BEFORE hiding the active recording's floating HUD so a stale stop/abort
+            // request can never dismiss a live recording's HUD!
+            const activeTakeId = rt.presenterRecorder.activeTakeId();
+            if (takeId && activeTakeId && takeId !== activeTakeId) {
+              throw new Error(
+                `${wantAbort ? "abort" : "stop"} request is for "${takeId}", but active recording is "${activeTakeId}"`,
+              );
+            }
             if (wantAbort) {
-              updateFloatingHud(null);
               const aborted = await rt.presenterRecorder.abort(abortReason, {
                 ...(takeId ? { takeId } : {}),
               });
+              if (aborted) invalidateHud();
               const curStatus = rt.presenterRecorder.status();
               if (aborted) {
                 rt.bus.publish(
@@ -813,7 +873,7 @@ export function presenterRoutes(rt: Runtime): {
               }
               return { ok: true, aborted, recording: curStatus };
             }
-            updateFloatingHud(null);
+            invalidateHud();
             const result = await rt.presenterRecorder.stop({
               ...(takeId ? { takeId } : {}),
               onProgress: (stage, detail) => {

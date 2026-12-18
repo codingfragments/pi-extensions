@@ -9,15 +9,24 @@
  * - Borderless transparent `NSWindow` with `ignoresMouseEvents = true` (100% click-through)
  *   and `sharingType = .none` (excluded from macOS `ScreenCaptureKit`, OBS, QuickTime).
  * - Exits immediately when `stdin` closes (parent died) or on `SIGTERM`/`SIGINT`.
+ *
+ * Lifecycle guarantees:
+ * - Single-flight `startPromise` + monotonic `daemonGen` prevent overlapping `start()` calls
+ *   from spawning orphaned children or letting an old child's exit clobber a newer daemon.
+ * - Async `stdin` error handler prevents uncaught `EPIPE` crashes.
+ * - Newline-delimited `READY\n` protocol parser; secondary-display-aware callout placement.
  */
 
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { swiftcPath } from "./hotkey-macos.ts";
 import type { Rect } from "./macos-geometry.ts";
+
+const execFileAsync = promisify(execFile);
 
 export interface HudSupportInfo {
   available: boolean;
@@ -130,8 +139,14 @@ final class HudController {
         let primaryH = NSScreen.screens.first?.frame.height ?? 1080
         let pad: CGFloat = 10
         let pillBand: CGFloat = label.isEmpty ? 0 : 40
-        let pillAbove = qY >= 46
-        // Compute AppKit window frame enclosing ring + halo + callout pill
+
+        // Find the display containing the target rect so secondary monitors above/below primary place the pill cleanly.
+        let targetAppKitY = primaryH - (qY + qH)
+        let targetCenter = NSPoint(x: qX + qW / 2, y: targetAppKitY + qH / 2)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(targetCenter) }) ?? NSScreen.screens.first
+        let spaceAbove = screen.map { $0.visibleFrame.maxY - (targetAppKitY + qH) } ?? qY
+        let pillAbove = spaceAbove >= 46
+
         let winTopQ = qY - pad - (pillAbove ? pillBand : 0)
         let winLeftQ = qX - pad
         let winW = max(qW + pad * 2, label.isEmpty ? 20 : 340)
@@ -226,7 +241,7 @@ export function hudSupportInfo(): HudSupportInfo {
   return { available: true, platform: process.platform };
 }
 
-/** Compile (or reuse cached) macOS floating HUD helper binary under `~/.cache/demo-recording/`. */
+/** Synchronous binary compile/cache helper (kept for direct tests). */
 export function ensureMacOsHudBinary(cacheDir?: string): string {
   const compiler = swiftcPath();
   if (!compiler) throw new Error("macOS /usr/bin/swiftc is not available on this host");
@@ -257,6 +272,47 @@ export function ensureMacOsHudBinary(cacheDir?: string): string {
   }
 }
 
+const hudCompileFlight = new Map<string, Promise<string>>();
+
+/** Non-blocking single-flight compile/cache helper for runtime server use. */
+export async function ensureMacOsHudBinaryAsync(cacheDir?: string): Promise<string> {
+  const compiler = swiftcPath();
+  if (!compiler) throw new Error("macOS /usr/bin/swiftc is not available on this host");
+  const dir = cacheDir ?? path.join(os.homedir(), ".cache", "demo-recording");
+  const binPath = path.join(dir, `presenter-hud-${HUD_SOURCE_HASH}`);
+  if (fs.existsSync(binPath)) return binPath;
+
+  const existing = hudCompileFlight.get(binPath);
+  if (existing) return existing;
+
+  const task = (async () => {
+    fs.mkdirSync(dir, { recursive: true });
+    const srcTmp = path.join(dir, `.presenter-hud-${process.pid}-${crypto.randomUUID()}.swift`);
+    const binTmp = path.join(dir, `.presenter-hud-${process.pid}-${crypto.randomUUID()}.bin`);
+    try {
+      await fs.promises.writeFile(srcTmp, MACOS_HUD_SWIFT, "utf8");
+      await execFileAsync(
+        compiler,
+        ["-O", "-framework", "AppKit", "-framework", "QuartzCore", srcTmp, "-o", binTmp],
+        { timeout: 30_000 },
+      );
+      await fs.promises.chmod(binTmp, 0o755);
+      try {
+        await fs.promises.rename(binTmp, binPath);
+      } catch {
+        if (!fs.existsSync(binPath)) throw new Error("failed to install compiled HUD helper");
+      }
+      return binPath;
+    } finally {
+      fs.rmSync(srcTmp, { force: true });
+      fs.rmSync(binTmp, { force: true });
+      hudCompileFlight.delete(binPath);
+    }
+  })();
+  hudCompileFlight.set(binPath, task);
+  return task;
+}
+
 export interface StartHudOptions {
   cacheDir?: string;
   readyTimeoutMs?: number;
@@ -267,15 +323,28 @@ export interface StartHudOptions {
 /** Lifecycle-managed macOS capture-excluded floating HUD process (`stdin` JSON-lines protocol). */
 export class MacOsHudDaemon {
   private child: ChildProcess | undefined;
+  private childExitPromise: Promise<void> | undefined;
   private ready = false;
-  private stopping = false;
+  private daemonGen = 0;
+  private startFlight: Promise<void> | undefined;
 
   isRunning(): boolean {
-    return Boolean(this.ready && this.child && this.child.exitCode === null && !this.child.killed);
+    return Boolean(
+      this.ready &&
+        this.child &&
+        this.child.exitCode === null &&
+        this.child.signalCode === null &&
+        !this.child.killed,
+    );
   }
 
-  private terminateChild(ch: ChildProcess): Promise<void> {
-    if (ch.exitCode !== null) return Promise.resolve();
+  private terminateChild(ch: ChildProcess, exitPromise?: Promise<void>): Promise<void> {
+    if (ch.exitCode !== null || ch.signalCode !== null) return Promise.resolve();
+    const waitExit =
+      exitPromise ??
+      new Promise<void>((resolve) => {
+        ch.once("exit", () => resolve());
+      });
     return new Promise<void>((resolve) => {
       const killTimer = setTimeout(() => {
         try {
@@ -285,18 +354,8 @@ export class MacOsHudDaemon {
         }
         resolve();
       }, 1000);
-      ch.once("exit", () => {
-        clearTimeout(killTimer);
-        resolve();
-      });
-      try {
-        ch.stdin?.write('{"action":"quit"}\n');
-        ch.stdin?.end();
-      } catch {
-        // fallback to signal
-      }
-      setTimeout(() => {
-        if (ch.exitCode === null) {
+      const sigTermTimer = setTimeout(() => {
+        if (ch.exitCode === null && ch.signalCode === null) {
           try {
             ch.kill("SIGTERM");
           } catch {
@@ -304,77 +363,147 @@ export class MacOsHudDaemon {
           }
         }
       }, 150);
+      void waitExit.finally(() => {
+        clearTimeout(killTimer);
+        clearTimeout(sigTermTimer);
+        resolve();
+      });
+      try {
+        if (ch.stdin?.writable && !ch.stdin.destroyed) {
+          ch.stdin.write('{"action":"quit"}\n');
+          ch.stdin.end();
+        }
+      } catch {
+        // fallback to SIGTERM
+      }
     });
   }
 
+  /**
+   * Single-flight start: concurrent callers share one startup attempt; `stop()` invalidates
+   * `daemonGen` so an interrupted startup always kills its child and never leaves an orphan.
+   */
   async start(opts: StartHudOptions = {}): Promise<void> {
     if (this.isRunning()) return;
-    await this.stop();
-    this.stopping = false;
+    if (this.startFlight) return this.startFlight;
 
-    const ch = opts.spawnOverride
-      ? opts.spawnOverride()
-      : spawn(ensureMacOsHudBinary(opts.cacheDir), [], {
-          stdio: ["pipe", "pipe", "pipe"],
+    const myGen = ++this.daemonGen;
+    const flight = (async () => {
+      const prevChild = this.child;
+      const prevExit = this.childExitPromise;
+      this.child = undefined;
+      this.childExitPromise = undefined;
+      this.ready = false;
+      if (prevChild) {
+        await this.terminateChild(prevChild, prevExit);
+      }
+      if (this.daemonGen !== myGen) {
+        throw new Error("macOS HUD start cancelled");
+      }
+
+      const binPath = opts.spawnOverride ? "" : await ensureMacOsHudBinaryAsync(opts.cacheDir);
+      if (this.daemonGen !== myGen) {
+        throw new Error("macOS HUD start cancelled");
+      }
+
+      const ch = opts.spawnOverride
+        ? opts.spawnOverride()
+        : spawn(binPath, [], { stdio: ["pipe", "pipe", "pipe"] });
+      // Prevent uncaught async EPIPE errors on writable pipe.
+      ch.stdin?.on("error", () => {});
+
+      const exitPromise = new Promise<void>((resolve) => {
+        if (ch.exitCode !== null || ch.signalCode !== null) resolve();
+        else ch.once("exit", () => resolve());
+      });
+
+      if (this.daemonGen !== myGen) {
+        await this.terminateChild(ch, exitPromise);
+        throw new Error("macOS HUD start cancelled");
+      }
+
+      this.child = ch;
+      this.childExitPromise = exitPromise;
+      this.ready = false;
+
+      const timeoutMs = opts.readyTimeoutMs ?? 4000;
+      let stderr = "";
+      let lineBuf = "";
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (err) {
+            if (this.daemonGen === myGen && this.child === ch) {
+              this.ready = false;
+              this.child = undefined;
+              this.childExitPromise = undefined;
+            }
+            void this.terminateChild(ch, exitPromise).finally(() => reject(err));
+          } else if (this.daemonGen !== myGen || this.child !== ch) {
+            void this.terminateChild(ch, exitPromise).finally(() =>
+              reject(new Error("macOS HUD start superseded")),
+            );
+          } else {
+            this.ready = true;
+            resolve();
+          }
+        };
+
+        const timer = setTimeout(() => {
+          done(new Error(`macOS HUD helper timed out waiting for READY (${timeoutMs} ms)`));
+        }, timeoutMs);
+
+        ch.stderr?.on("data", (chunk: Buffer) => {
+          stderr = (stderr + chunk.toString("utf8")).slice(-2000);
         });
-    this.child = ch;
-    this.ready = false;
-
-    const timeoutMs = opts.readyTimeoutMs ?? 4000;
-    let stderr = "";
-    let stdoutBuf = "";
-
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const done = (err?: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (err) {
-          this.ready = false;
-          if (this.child === ch) this.child = undefined;
-          void this.terminateChild(ch).finally(() => reject(err));
-        } else {
-          this.ready = true;
-          resolve();
-        }
-      };
-
-      const timer = setTimeout(() => {
-        done(new Error(`macOS HUD helper timed out waiting for READY (${timeoutMs} ms)`));
-      }, timeoutMs);
-
-      ch.stderr?.on("data", (chunk: Buffer) => {
-        stderr = (stderr + chunk.toString("utf8")).slice(-2000);
+        ch.stdout?.on("data", (chunk: Buffer) => {
+          lineBuf += chunk.toString("utf8");
+          const parts = lineBuf.split("\n");
+          lineBuf = parts.pop() ?? "";
+          for (const raw of parts) {
+            if (raw.trim() === "READY") {
+              done();
+              return;
+            }
+          }
+        });
+        ch.once("error", (err) => done(err));
+        ch.once("exit", (code, sig) => {
+          if (!settled) {
+            done(
+              new Error(
+                `macOS HUD helper exited before READY (code=${code}, sig=${sig})${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+              ),
+            );
+            return;
+          }
+          // Only update shared state if this child is STILL the active daemon generation!
+          if (this.daemonGen === myGen && this.child === ch) {
+            this.ready = false;
+            this.child = undefined;
+            this.childExitPromise = undefined;
+            opts.onUnexpectedExit?.(code, sig);
+          }
+        });
       });
-      ch.stdout?.on("data", (chunk: Buffer) => {
-        stdoutBuf += chunk.toString("utf8");
-        if (stdoutBuf.includes("READY")) {
-          done();
-        }
-      });
-      ch.once("error", (err) => done(err));
-      ch.once("exit", (code, sig) => {
-        if (!settled) {
-          done(
-            new Error(
-              `macOS HUD helper exited before READY (code=${code}, sig=${sig})${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
-            ),
-          );
-          return;
-        }
-        const wasStopping = this.stopping;
-        this.ready = false;
-        if (this.child === ch) this.child = undefined;
-        if (!wasStopping) {
-          opts.onUnexpectedExit?.(code, sig);
-        }
-      });
-    });
+    })();
+
+    this.startFlight = flight;
+    try {
+      await flight;
+    } finally {
+      if (this.startFlight === flight) {
+        this.startFlight = undefined;
+      }
+    }
   }
 
   show(payload: HudShowPayload): void {
-    if (!this.isRunning() || !this.child?.stdin?.writable) return;
+    if (!this.isRunning() || !this.child?.stdin?.writable || this.child.stdin.destroyed) return;
     const label = (payload.label ?? "").replace(/\s+/g, " ").trim().slice(0, 72);
     const accent =
       payload.accent && /^#[0-9a-fA-F]{6}$/.test(payload.accent.trim())
@@ -397,7 +526,7 @@ export class MacOsHudDaemon {
   }
 
   hide(): void {
-    if (!this.isRunning() || !this.child?.stdin?.writable) return;
+    if (!this.isRunning() || !this.child?.stdin?.writable || this.child.stdin.destroyed) return;
     try {
       this.child.stdin.write('{"action":"hide"}\n');
     } catch {
@@ -406,13 +535,18 @@ export class MacOsHudDaemon {
   }
 
   async stop(): Promise<void> {
-    this.stopping = true;
+    this.daemonGen += 1;
+    const pending = this.startFlight;
     const ch = this.child;
+    const exitP = this.childExitPromise;
     this.child = undefined;
+    this.childExitPromise = undefined;
     this.ready = false;
     if (ch) {
-      await this.terminateChild(ch);
+      await this.terminateChild(ch, exitP);
     }
-    this.stopping = false;
+    if (pending) {
+      await pending.catch(() => {});
+    }
   }
 }

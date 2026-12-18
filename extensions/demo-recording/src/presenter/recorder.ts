@@ -62,7 +62,7 @@ import { type AudioChunkAck, PresenterAudioReceiver, sliceSceneAudio } from "./a
 import {
   MacOsSckSession,
   type SckCapability,
-  probeSckCapability,
+  probeSckCapabilityAsync,
   resolvePresenterBackend,
 } from "./capture-macos.ts";
 import {
@@ -88,16 +88,19 @@ export interface ManualRecordingOptions {
   headed?: boolean;
   /** OS PID of the root Chromium process (used by macOS ScreenCaptureKit). */
   chromiumPid?: number;
-  /** Current outer window + viewport metrics (used for ScreenCaptureKit viewport cropping). */
+  /** Current outer window + viewport metrics (or async reader invoked AFTER viewport setup). */
   windowMetrics?: WindowMetrics;
+  readWindowMetrics?: () => Promise<WindowMetrics | undefined>;
   /** Override capture viewport CSS dimensions (default 1280×720). */
   viewport?: { width: number; height: number; dpr?: number };
   /** Hook called right before capture starts to invalidate pending overlays and verify clean DOM. */
   prepareCleanCapture?: () => Promise<void>;
   /** Hook invoked after debounced page scroll so the floating macOS HUD can re-align. */
   onScroll?: () => void;
+  /** Hook invoked if native capture dies unexpectedly mid-recording so the server can abort cleanly. */
+  onCaptureFailed?: (takeId: string, reason: string) => void;
   /** Test seam: override ScreenCaptureKit capability probe. */
-  probeSck?: () => SckCapability;
+  probeSck?: () => SckCapability | Promise<SckCapability>;
   /** Test seam: override ScreenCaptureKit child spawner. */
   sckSpawnOverride?: (args: string[]) => ChildProcess;
   /** Test seam: override Whisper word transcription. */
@@ -569,14 +572,29 @@ export class PresenterRecorderManager {
     }
 
     const requestedBackend = opts.backend ?? config.presenter.recording.backend;
-    const probe = opts.probeSck ? opts.probeSck() : probeSckCapability();
-    const resolved = resolvePresenterBackend(requestedBackend, {
-      headed: opts.headed === true,
-      ...(opts.chromiumPid !== undefined ? { pid: opts.chromiumPid } : {}),
-      probe,
-    });
-    let backend: "cdp" | "screencapturekit" = resolved.backend;
-    let fallbackReason = resolved.fallbackReason;
+    const isHeaded = opts.headed === true;
+    // Bypass native ScreenCaptureKit probing entirely for explicit CDP or headless runs (no event-loop cost!).
+    let backend: "cdp" | "screencapturekit" = "cdp";
+    let fallbackReason: string | undefined;
+    if (requestedBackend !== "cdp") {
+      const probe: SckCapability =
+        !isHeaded && requestedBackend === "auto"
+          ? {
+              available: false,
+              screenRecordingGranted: false,
+              reason: "presenter browser is headless",
+            }
+          : opts.probeSck
+            ? await opts.probeSck()
+            : await probeSckCapabilityAsync();
+      const resolved = resolvePresenterBackend(requestedBackend, {
+        headed: isHeaded,
+        ...(opts.chromiumPid !== undefined ? { pid: opts.chromiumPid } : {}),
+        probe,
+      });
+      backend = resolved.backend;
+      fallbackReason = resolved.fallbackReason;
+    }
     const normalizeAudio = opts.normalizeAudio ?? config.presenter.recording.normalizeAudio;
     const showCursor = opts.showCursor ?? config.presenter.recording.showCursor;
     const captureAppAudio = opts.captureAppAudio ?? config.presenter.recording.captureAppAudio;
@@ -592,20 +610,34 @@ export class PresenterRecorderManager {
     let audio: PresenterAudioReceiver | undefined;
 
     try {
-      // Lock capture viewport for pixel-exact annotation mapping.
-      const existingVp = page.viewportSize();
-      const width =
-        opts.viewport?.width ??
-        opts.windowMetrics?.innerWidth ??
-        existingVp?.width ??
-        DEFAULT_MANUAL_VIEWPORT.width;
-      const height =
-        opts.viewport?.height ??
-        opts.windowMetrics?.innerHeight ??
-        existingVp?.height ??
-        DEFAULT_MANUAL_VIEWPORT.height;
-      const dpr = opts.viewport?.dpr ?? opts.windowMetrics?.dpr ?? 1;
-      await page.setViewportSize({ width, height });
+      // For CDP or explicit viewport overrides, lock viewport size cleanly; for headed ScreenCaptureKit
+      // without an explicit override, keep the real OS window viewport (avoiding Playwright `viewport: null`
+      // emulation mismatch where CSS viewport shrinks without resizing the native OS window!).
+      if (opts.viewport || backend === "cdp") {
+        const existingVp = page.viewportSize();
+        const reqW = opts.viewport?.width ?? existingVp?.width ?? DEFAULT_MANUAL_VIEWPORT.width;
+        const reqH = opts.viewport?.height ?? existingVp?.height ?? DEFAULT_MANUAL_VIEWPORT.height;
+        await page.setViewportSize({ width: reqW, height: reqH });
+      }
+
+      // Measure trustworthy window & viewport geometry AFTER viewport setup!
+      const liveMetrics = opts.readWindowMetrics
+        ? await opts.readWindowMetrics()
+        : opts.windowMetrics;
+      const vpNow = page.viewportSize();
+      const width = Math.round(
+        liveMetrics?.innerWidth ??
+          opts.viewport?.width ??
+          vpNow?.width ??
+          DEFAULT_MANUAL_VIEWPORT.width,
+      );
+      const height = Math.round(
+        liveMetrics?.innerHeight ??
+          opts.viewport?.height ??
+          vpNow?.height ??
+          DEFAULT_MANUAL_VIEWPORT.height,
+      );
+      const dpr = opts.viewport?.dpr ?? liveMetrics?.dpr ?? 1;
 
       // Invalidate pending overlay lookups, clear DOM overlay, and verify zero overlay hosts remain.
       if (opts.prepareCleanCapture) {
@@ -636,48 +668,67 @@ export class PresenterRecorderManager {
       let sourceSizeHint: { w: number; h: number } | undefined;
 
       if (backend === "screencapturekit") {
-        const win: WindowMetrics = opts.windowMetrics ?? {
-          screenX: 0,
-          screenY: 0,
-          outerWidth: width,
-          outerHeight: height,
-          innerWidth: width,
-          innerHeight: height,
-          dpr,
-        };
-        const crop = computeViewportSourceRect({
-          ...win,
-          innerWidth: width,
-          innerHeight: height,
-        });
-        const sckSize = computeSckOutputSize(crop, dpr, {
-          ...(config.capture.maxWidth ? { maxWidth: config.capture.maxWidth } : {}),
-          ...(config.capture.maxHeight ? { maxHeight: config.capture.maxHeight } : {}),
-        });
-        const candidate = new MacOsSckSession();
-        try {
-          const startedSck = await candidate.start({
-            pid: opts.chromiumPid as number,
-            outFile: path.join(takeDir, "raw.mp4"),
-            fps,
-            crop,
-            width: sckSize.width,
-            height: sckSize.height,
-            showCursor,
-            ...(captureAppAudio ? { appAudioFile: path.join(takeDir, "app-audio.wav") } : {}),
-            ...(opts.sckSpawnOverride ? { spawnOverride: opts.sckSpawnOverride } : {}),
-          });
-          sck = candidate;
-          t0 = startedSck.t0;
-          sourceSizeHint = { w: startedSck.width, h: startedSck.height };
-        } catch (sckErr) {
-          await candidate.abort().catch(() => {});
+        // Never fabricate window bounds for ScreenCaptureKit — require measured outer/inner geometry!
+        const metricsError = !liveMetrics
+          ? "could not measure Chromium outer window bounds for ScreenCaptureKit crop"
+          : liveMetrics.outerWidth < liveMetrics.innerWidth ||
+              liveMetrics.outerHeight < liveMetrics.innerHeight
+            ? `measured viewport (${liveMetrics.innerWidth}x${liveMetrics.innerHeight}) exceeds outer OS window (${liveMetrics.outerWidth}x${liveMetrics.outerHeight})`
+            : undefined;
+        if (metricsError) {
           if (requestedBackend === "screencapturekit") {
-            throw sckErr;
+            throw new Error(`ScreenCaptureKit capture unavailable: ${metricsError}`);
           }
-          // Under `auto`, fall back cleanly to CDP if window capture failed (e.g. minimized/other Space).
           backend = "cdp";
-          fallbackReason = `ScreenCaptureKit failed to start (${(sckErr as Error).message}); fell back to CDP`;
+          fallbackReason = `${metricsError}; fell back to CDP`;
+        } else {
+          const win = liveMetrics as WindowMetrics;
+          const crop = computeViewportSourceRect(win);
+          const sckSize = computeSckOutputSize(crop, dpr, {
+            ...(config.capture.maxWidth ? { maxWidth: config.capture.maxWidth } : {}),
+            ...(config.capture.maxHeight ? { maxHeight: config.capture.maxHeight } : {}),
+          });
+          const titleHint = await page.title().catch(() => "");
+          const candidate = new MacOsSckSession();
+          try {
+            const startedSck = await candidate.start({
+              pid: opts.chromiumPid as number,
+              outFile: path.join(takeDir, "raw.mp4"),
+              fps,
+              crop,
+              windowBounds: {
+                x: win.screenX,
+                y: win.screenY,
+                w: win.outerWidth,
+                h: win.outerHeight,
+              },
+              ...(titleHint ? { titleHint } : {}),
+              width: sckSize.width,
+              height: sckSize.height,
+              showCursor,
+              ...(captureAppAudio ? { appAudioFile: path.join(takeDir, "app-audio.wav") } : {}),
+              onUnexpectedExit: (reason) => {
+                if (this.active?.takeId !== takeId) return;
+                void this.abort(`ScreenCaptureKit terminated unexpectedly: ${reason}`).finally(
+                  () => {
+                    opts.onCaptureFailed?.(takeId, reason);
+                  },
+                );
+              },
+              ...(opts.sckSpawnOverride ? { spawnOverride: opts.sckSpawnOverride } : {}),
+            });
+            sck = candidate;
+            t0 = startedSck.t0;
+            sourceSizeHint = { w: startedSck.width, h: startedSck.height };
+          } catch (sckErr) {
+            await candidate.abort().catch(() => {});
+            if (requestedBackend === "screencapturekit") {
+              throw sckErr;
+            }
+            // Under `auto`, fall back cleanly to CDP if window capture failed (e.g. minimized/ambiguous window).
+            backend = "cdp";
+            fallbackReason = `ScreenCaptureKit failed to start (${(sckErr as Error).message}); fell back to CDP`;
+          }
         }
       }
 
@@ -1000,6 +1051,7 @@ export class PresenterRecorderManager {
       opts.onProgress?.("capturing", `stopping ${rec.backend} capture`);
       let captureT0 = rec.t0;
       let captureEndTs = Date.now();
+      let measuredDurationMs: number | undefined;
       let encodeMs = 0;
       let captureStats: Record<string, unknown> = {};
       let sourceSize: { w: number; h: number } = rec.sourceSizeHint ?? {
@@ -1007,6 +1059,7 @@ export class PresenterRecorderManager {
         h: rec.viewport.height,
       };
       let appAudioFile: string | undefined;
+      let appAudioOffsetMs = 0;
 
       if (rec.sck) {
         let sckRes: Awaited<ReturnType<MacOsSckSession["stop"]>>;
@@ -1018,8 +1071,10 @@ export class PresenterRecorderManager {
           this.stopping = false;
         }
         captureEndTs = sckRes.endTs;
+        measuredDurationMs = sckRes.durationMs;
         appAudioFile = sckRes.appAudioFile;
-        const sckDurMs = Math.max(200, captureEndTs - captureT0);
+        appAudioOffsetMs = sckRes.appAudioOffsetMs;
+        const sckDurMs = Math.max(200, measuredDurationMs);
         captureStats = {
           frames: sckRes.frames,
           durationMs: sckDurMs,
@@ -1059,7 +1114,7 @@ export class PresenterRecorderManager {
         }
       }
 
-      const durationMs = Math.max(200, captureEndTs - captureT0);
+      const durationMs = Math.max(200, measuredDurationMs ?? captureEndTs - captureT0);
       const lastVisit = rec.visits.at(-1);
       if (lastVisit && lastVisit.end === undefined) lastVisit.end = durationMs;
       const scenes = canonicalizeSceneSpans(rec.visits, durationMs);
@@ -1074,13 +1129,13 @@ export class PresenterRecorderManager {
         `${JSON.stringify(scenes, null, 2)}\n`,
       );
 
-      // Finalize mic audio -> mic.wav (mixing optional native app audio if ScreenCaptureKit captured it)
+      // Finalize mic audio -> mic.wav (mixing optional native app audio aligned by first-frame PTS offset)
       opts.onProgress?.("audio", "finalizing microphone track");
       const finalizedAudio = await rec.audio.finalize({
         takeT0: captureT0,
         durationMs,
         normalize: rec.normalizeAudio,
-        ...(appAudioFile ? { appAudioFile } : {}),
+        ...(appAudioFile ? { appAudioFile, appAudioOffsetMs } : {}),
       });
 
       const suggestedCuts = suggestCutRanges(rec.cutMarkers, durationMs);

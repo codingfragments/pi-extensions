@@ -221,8 +221,13 @@ export class PresenterFollowObserver {
   private async readViewportKey(page: Page): Promise<string | undefined> {
     return page
       .evaluate(() => {
-        const w = globalThis as unknown as { innerWidth?: number; innerHeight?: number };
-        return `${w.innerWidth ?? 0}x${w.innerHeight ?? 0}`;
+        const w = globalThis as unknown as {
+          innerWidth?: number;
+          innerHeight?: number;
+          screenX?: number;
+          screenY?: number;
+        };
+        return `${w.innerWidth ?? 0}x${w.innerHeight ?? 0}@${w.screenX ?? 0},${w.screenY ?? 0}`;
       })
       .catch(() => undefined);
   }

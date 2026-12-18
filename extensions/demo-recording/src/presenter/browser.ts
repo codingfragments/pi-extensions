@@ -45,11 +45,13 @@ export interface LaunchPresenterBrowserOptions {
   cooldownMs?: number;
   pollMs?: number;
   onClosed?: () => void;
-  /** Return true while a manual recording is active so DOM overlays are NEVER painted into the captured page. */
+  /** Return true while DOM overlays MUST be suppressed (starting, recording, or stopping). */
   suppressDomOverlay?: () => boolean;
+  /** Return true ONLY while a live recording is actively capturing and eligible to show the floating HUD. */
+  isHudActive?: () => boolean;
   /**
    * Optional floating HUD callback (macOS capture-excluded NSWindow): invoked when
-   * `suppressDomOverlay()` is true so the presenter still sees live overlays while
+   * `isHudActive()` is true so the presenter still sees live overlays while
    * the captured page DOM stays 100% clean. Passing `null` hides the HUD.
    */
   onHudOverlay?: (opts: { box: Box; label: string; accent?: string } | null) => void;
@@ -111,6 +113,7 @@ export class PresenterBrowserManager {
   private closing = false;
   private headed = false;
   private suppressDomOverlay: (() => boolean) | undefined;
+  private isHudActive: (() => boolean) | undefined;
   private onHudOverlay:
     | ((opts: { box: Box; label: string; accent?: string } | null) => void)
     | undefined;
@@ -258,6 +261,7 @@ export class PresenterBrowserManager {
       this.settleMaxMs = opts.settleMaxMs ?? 2500;
       this.headed = !headless;
       this.suppressDomOverlay = opts.suppressDomOverlay;
+      this.isHudActive = opts.isHudActive;
       this.onHudOverlay = opts.onHudOverlay;
       this.onTargetBox = opts.onTargetBox;
       this.onObserverAdvance = opts.onObserverAdvance;
@@ -344,12 +348,19 @@ export class PresenterBrowserManager {
     const snap = session.snapshot();
     const targetCue = snap.currentCue;
     const suppressed = this.suppressDomOverlay?.() === true;
-    const wantOverlay = snap.overlays && !suppressed;
+    const hudEligible = this.isHudActive ? this.isHudActive() : suppressed;
+    const wantDomOverlay = snap.overlays && !suppressed;
+    const wantHudOverlay = snap.overlays && suppressed && hudEligible && Boolean(this.onHudOverlay);
 
-    // Immediately clear any existing overlay when OFF or suppressed during recording so the DOM is 100% clean
-    if (!wantOverlay) {
+    // Immediately clear any existing DOM overlay when OFF or suppressed during recording.
+    // Separate timeline geometry logging (`recordGeometry`) from floating HUD refresh (`wantHudOverlay`)
+    // so scroll/resize/window-move refreshes still move or hide the floating HUD!
+    if (!wantDomOverlay) {
       await clearPresenterOverlay(page);
-      if (!recordGeometry) return;
+      if (!wantHudOverlay) {
+        this.onHudOverlay?.(null);
+        if (!recordGeometry) return;
+      }
     }
 
     // Pure read-only geometry lookup (ZERO DOM mutation!), then strictly validate generation before ANY write!
@@ -375,13 +386,33 @@ export class PresenterBrowserManager {
       this.onTargetBox?.(fresh.currentScene.id, targetCue, box);
     }
     // Paint directly using the already-resolved box:
-    // - While recording (`suppressed === true`), NEVER inject DOM overlays; route to floating macOS HUD instead!
+    // - While recording (`isSuppressed === true`), NEVER inject DOM overlays; route to floating macOS HUD
+    //   ONLY when recording is actively capturing (`isHudActive`) and after revalidating generations!
     // - Outside recording, hide floating HUD and paint/clear DOM normally.
     const isSuppressed = this.suppressDomOverlay?.() === true;
     const label = targetCue.emphasis || (targetCue.mark ? `@${targetCue.mark}` : targetCue.title);
     if (isSuppressed) {
       await clearPresenterOverlay(page);
-      if (fresh.overlays && box) {
+      // Revalidate generations AND active recording state AFTER the async DOM clear!
+      if (
+        this.browserGen !== myBrowserGen ||
+        this.overlayGen !== myOverlayGen ||
+        this.page !== page ||
+        this.boundSession !== session ||
+        page.isClosed()
+      ) {
+        return;
+      }
+      const afterClear = session.snapshot();
+      const stillHudEligible = this.isHudActive
+        ? this.isHudActive()
+        : this.suppressDomOverlay?.() === true;
+      if (
+        afterClear.currentCue.id === targetCue.id &&
+        afterClear.overlays &&
+        stillHudEligible &&
+        box
+      ) {
         this.onHudOverlay?.({
           box,
           label,

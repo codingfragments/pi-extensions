@@ -127,6 +127,12 @@ test("windowTitleMatchesHint rejects contradictory substring sibling titles and 
   assert.equal(windowTitleMatchesHint("Dashboard - Google Chrome for Testing", "Dashboard"), true);
   // Contradictory sibling containing "Dashboard" as a substring MUST be rejected!
   assert.equal(windowTitleMatchesHint("Private Dashboard — Chromium", "Dashboard"), false);
+  // Missing/blank candidate window title MUST be rejected when a non-empty hint is supplied (fail-closed)!
+  assert.equal(windowTitleMatchesHint(undefined, "Dashboard"), false);
+  assert.equal(windowTitleMatchesHint("", "Dashboard"), false);
+  assert.equal(windowTitleMatchesHint("   ", "Dashboard"), false);
+  // Empty hint stays optional
+  assert.equal(windowTitleMatchesHint(undefined, ""), true);
   // Titles differing only beyond character 120 MUST be rejected (no truncation)!
   const prefix = "A".repeat(130);
   assert.equal(windowTitleMatchesHint(`${prefix} Secret — Chromium`, `${prefix} Managed`), false);

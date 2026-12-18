@@ -181,7 +181,7 @@ func windowTitleMatchesHint(_ windowTitle: String?, hint: String) -> Bool {
     let h = hint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if h.isEmpty { return true }
     let wt = (windowTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if wt.isEmpty { return true }
+    if wt.isEmpty { return false }
     return normalizeBrowserWindowTitle(wt) == h
 }
 
@@ -936,7 +936,7 @@ export function windowTitleMatchesHint(
   const hint = titleHint.trim().toLowerCase();
   if (!hint) return true;
   let wt = (windowTitle ?? "").trim();
-  if (!wt) return true;
+  if (!wt) return false;
   const suffixes = [
     " - Google Chrome for Testing",
     " – Google Chrome for Testing",

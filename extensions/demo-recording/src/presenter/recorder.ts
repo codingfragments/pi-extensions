@@ -749,6 +749,7 @@ export class PresenterRecorderManager {
         normalizeAudio: rec.normalizeAudio,
         cutMarkers: rec.cutMarkers,
         suggestedCuts,
+        layout: { snapshots: rec.layout.count },
         layoutSnapshots: rec.layout.count,
         status: "ok",
       };

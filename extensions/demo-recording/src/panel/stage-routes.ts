@@ -10,6 +10,7 @@ import path from "node:path";
 import { reviewScenes } from "../analysis/review.ts";
 import { readAnalysis } from "../analysis/take.ts";
 import { compareVersions } from "../compare/facts.ts";
+import { readManualTakeCuts } from "../presenter/recorder.ts";
 import { listFixSets } from "../qa/fixes.ts";
 import { answerQuestion, readQuestions } from "../questions.ts";
 import { type FailedTake, readFailedTake, recommendationDraft } from "../recorder/failure.ts";
@@ -511,6 +512,33 @@ export function stageRoutes(deps: StageRouteDeps): {
                       }
                     ).parallel ?? null
                   );
+                } catch {
+                  return null;
+                }
+              })(),
+              // Live Presenter manual take details (Item 36b)
+              manual: (() => {
+                try {
+                  const j = JSON.parse(fs.readFileSync(path.join(dir, "take.json"), "utf8")) as {
+                    source?: string;
+                    captureBackend?: string;
+                    hasAudio?: boolean;
+                    manualVoVersion?: number;
+                    wordsTranscribed?: number;
+                  };
+                  if (j.source !== "manual") return null;
+                  const cutInfo = readManualTakeCuts(p.dir, t.id);
+                  const micPath = path.join(dir, "mic.wav");
+                  return {
+                    backend: j.captureBackend ?? "cdp",
+                    hasAudio: Boolean(j.hasAudio),
+                    audio: fs.existsSync(micPath) ? rel(p.dir, micPath) : null,
+                    voVersion: j.manualVoVersion ?? null,
+                    wordsTranscribed: j.wordsTranscribed ?? 0,
+                    cutMarkers: cutInfo.cutMarkers,
+                    cuts: cutInfo.cuts,
+                    cutsSaved: cutInfo.saved,
+                  };
                 } catch {
                   return null;
                 }

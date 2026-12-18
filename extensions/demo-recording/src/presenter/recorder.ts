@@ -42,6 +42,7 @@ import {
   suggestCutRanges,
 } from "../edit/coupled.ts";
 import type { Timeline } from "../edit/timeline.ts";
+import { ffmpeg } from "../media/ffmpeg.ts";
 import { type Box, EventLog, type TakeEvent, readEvents } from "../recorder/events.ts";
 import { LayoutRecorder, captureLayout } from "../recorder/layout.ts";
 import type { SceneSpan } from "../recorder/runner.ts";
@@ -577,16 +578,15 @@ export class PresenterRecorderManager {
     let backend: "cdp" | "screencapturekit" = "cdp";
     let fallbackReason: string | undefined;
     if (requestedBackend !== "cdp") {
-      const probe: SckCapability =
-        !isHeaded && requestedBackend === "auto"
-          ? {
-              available: false,
-              screenRecordingGranted: false,
-              reason: "presenter browser is headless",
-            }
-          : opts.probeSck
-            ? await opts.probeSck()
-            : await probeSckCapabilityAsync();
+      const probe: SckCapability = !isHeaded
+        ? {
+            available: false,
+            screenRecordingGranted: false,
+            reason: "presenter browser is headless",
+          }
+        : opts.probeSck
+          ? await opts.probeSck()
+          : await probeSckCapabilityAsync();
       const resolved = resolvePresenterBackend(requestedBackend, {
         headed: isHeaded,
         ...(opts.chromiumPid !== undefined ? { pid: opts.chromiumPid } : {}),
@@ -666,6 +666,7 @@ export class PresenterRecorderManager {
       const fps = config.fps;
       let t0 = 0;
       let sourceSizeHint: { w: number; h: number } | undefined;
+      let sckPrematureFailure: string | undefined;
 
       if (backend === "screencapturekit") {
         // Never fabricate window bounds for ScreenCaptureKit — require measured outer/inner geometry!
@@ -691,9 +692,10 @@ export class PresenterRecorderManager {
           const titleHint = await page.title().catch(() => "");
           const candidate = new MacOsSckSession();
           try {
+            // Write native VFR output to `raw-vfr.mp4`; normalized to exact CFR `raw.mp4` on stop!
             const startedSck = await candidate.start({
               pid: opts.chromiumPid as number,
-              outFile: path.join(takeDir, "raw.mp4"),
+              outFile: path.join(takeDir, "raw-vfr.mp4"),
               fps,
               crop,
               windowBounds: {
@@ -708,6 +710,8 @@ export class PresenterRecorderManager {
               showCursor,
               ...(captureAppAudio ? { appAudioFile: path.join(takeDir, "app-audio.wav") } : {}),
               onUnexpectedExit: (reason) => {
+                // Latch premature exit even if it happens BEFORE `this.active = rec` is assigned!
+                sckPrematureFailure = reason;
                 if (this.active?.takeId !== takeId) return;
                 void this.abort(`ScreenCaptureKit terminated unexpectedly: ${reason}`).finally(
                   () => {
@@ -793,6 +797,12 @@ export class PresenterRecorderManager {
       }
       await page.evaluate(PASSIVE_OBSERVER_SCRIPT).catch(() => {});
       page.on("framenavigated", navListener);
+
+      // Re-check latched premature SCK crash BEFORE committing `this.active` so a helper that died
+      // during binding/init-script installation NEVER publishes an active dead recording!
+      if (sckPrematureFailure) {
+        throw new Error(`ScreenCaptureKit terminated during startup: ${sckPrematureFailure}`);
+      }
 
       const rec: ActiveManualCapture = {
         gen: myGen,
@@ -1075,6 +1085,40 @@ export class PresenterRecorderManager {
         appAudioFile = sckRes.appAudioFile;
         appAudioOffsetMs = sckRes.appAudioOffsetMs;
         const sckDurMs = Math.max(200, measuredDurationMs);
+        // Normalize sparse VFR ScreenCaptureKit footage to exact CFR `raw.mp4` so downstream
+        // piecewise trimming (`src/edit/render.ts`) always has dense frames across static stretches!
+        opts.onProgress?.("encoding", `normalizing ${rec.takeId}/raw.mp4 to ${rec.fps} fps CFR`);
+        const rawVideo = path.join(rec.takeDir, "raw.mp4");
+        const cfrStart = Date.now();
+        await ffmpeg(
+          [
+            "-i",
+            sckRes.rawVideo,
+            "-vf",
+            `fps=${rec.fps},tpad=stop_mode=clone:stop_duration=0.5`,
+            "-t",
+            (sckDurMs / 1000).toFixed(3),
+            "-fps_mode",
+            "cfr",
+            "-r",
+            String(rec.fps),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-an",
+            rawVideo,
+          ],
+          opts.signal ? { signal: opts.signal } : {},
+        );
+        encodeMs = Date.now() - cfrStart;
+        fs.rmSync(sckRes.rawVideo, { force: true });
         captureStats = {
           frames: sckRes.frames,
           durationMs: sckDurMs,

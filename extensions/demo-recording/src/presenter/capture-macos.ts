@@ -167,7 +167,9 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     var audioWriter: AVAssetWriter?
     var audioInput: AVAssetWriterInput?
 
+    var videoWriterInitialized = false
     var startedSession = false
+    var audioWriterInitialized = false
     var audioStarted = false
     var stopping = false
     var frameCount = 0
@@ -211,33 +213,44 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         }
         if let expected = args.windowBounds {
             let tol: CGFloat = 12.0
-            let matched = samePid.filter { w in
+            var matched = samePid.filter { w in
                 abs(w.frame.origin.x - expected.origin.x) <= tol &&
                 abs(w.frame.origin.y - expected.origin.y) <= tol &&
                 abs(w.frame.width - expected.width) <= tol &&
                 abs(w.frame.height - expected.height) <= tol
             }
+            // Reject any candidate whose available title contradicts a non-empty managed-page title hint
+            // (prevents capturing a same-bounds sibling window when the managed page is minimized/hidden!).
+            if let hint = args.titleHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+                matched = matched.filter { w in
+                    let wt = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return wt.isEmpty || wt.localizedCaseInsensitiveContains(hint)
+                }
+            }
             if matched.count == 1, let only = matched.first {
                 return only
             }
             if matched.count > 1 {
-                if let hint = args.titleHint, !hint.isEmpty {
-                    let byTitle = matched.filter { ($0.title ?? "").contains(hint) }
-                    if byTitle.count == 1, let exact = byTitle.first { return exact }
-                }
                 throw NSError(domain: "SckRecorder", code: 5, userInfo: [
                     NSLocalizedDescriptionKey: "ambiguous Chromium windows matching bounds (\\(matched.count) candidates)",
                 ])
             }
             throw NSError(domain: "SckRecorder", code: 6, userInfo: [
-                NSLocalizedDescriptionKey: "no Chromium window matched managed page bounds \\(expected)",
+                NSLocalizedDescriptionKey: "no Chromium window matched managed page bounds/title \\(expected)",
             ])
         }
-        if samePid.count == 1, let only = samePid.first {
+        var filtered = samePid
+        if let hint = args.titleHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            filtered = filtered.filter { w in
+                let wt = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return wt.isEmpty || wt.localizedCaseInsensitiveContains(hint)
+            }
+        }
+        if filtered.count == 1, let only = filtered.first {
             return only
         }
         throw NSError(domain: "SckRecorder", code: 5, userInfo: [
-            NSLocalizedDescriptionKey: "multiple Chromium windows (\\(samePid.count)) share pid \\(args.pid) and --window-bounds was not provided",
+            NSLocalizedDescriptionKey: "multiple or unmatched Chromium windows (\\(filtered.count) of \\(samePid.count)) for pid \\(args.pid)",
         ])
     }
 
@@ -250,13 +263,12 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let target = try selectTargetWindow(from: content.windows)
 
-        // Validate crop fits inside actual SCWindow frame (reject invalid crop instead of silently shifting annotations!).
+        // Validate crop fits strictly inside actual SCWindow frame (ZERO silent clamping!).
         if args.crop.width > 0 && args.crop.height > 0 {
-            let tol: CGFloat = 6.0
             if args.crop.origin.x < 0 ||
                args.crop.origin.y < 0 ||
-               args.crop.maxX > target.frame.width + tol ||
-               args.crop.maxY > target.frame.height + tol {
+               args.crop.maxX > target.frame.width ||
+               args.crop.maxY > target.frame.height {
                 throw NSError(domain: "SckRecorder", code: 7, userInfo: [
                     NSLocalizedDescriptionKey: "viewport crop \\(args.crop) exceeds Chromium window frame \\(target.frame)",
                 ])
@@ -320,12 +332,7 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         let filter = SCContentFilter(desktopIndependentWindow: target)
         let cfg = SCStreamConfiguration()
         if args.crop.width > 0 && args.crop.height > 0 {
-            cfg.sourceRect = CGRect(
-                x: args.crop.origin.x,
-                y: args.crop.origin.y,
-                width: min(args.crop.width, target.frame.width - args.crop.origin.x),
-                height: min(args.crop.height, target.frame.height - args.crop.origin.y)
-            )
+            cfg.sourceRect = args.crop
         }
         cfg.width = args.width
         cfg.height = args.height
@@ -363,25 +370,35 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             let vw = videoWriter
             let vi = videoInput
             let adaptor = pixelAdaptor
-            let alreadyStarted = startedSession
+            let writerInit = videoWriterInitialized
             stateLock.unlock()
             if isStopping { return }
             guard let vw = vw, let vi = vi, let adaptor = adaptor else { return }
 
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            if !alreadyStarted {
+            if !writerInit {
                 guard vw.startWriting() else {
                     failCapture(vw.error?.localizedDescription ?? "failed to start H.264 video writer")
                     return
                 }
                 vw.startSession(atSourceTime: pts)
+                stateLock.lock()
+                videoWriterInitialized = true
+                stateLock.unlock()
+            }
+            if vw.status == .failed {
+                failCapture(vw.error?.localizedDescription ?? "H.264 video writer entered failed state")
+                return
             }
             guard vi.isReadyForMoreMediaData else { return }
             guard adaptor.append(imgBuf, withPresentationTime: pts) else {
                 failCapture(vw.error?.localizedDescription ?? "H.264 video append failed")
                 return
             }
-            let copy = copyPixelBuffer(imgBuf)
+            guard let copy = copyPixelBuffer(imgBuf) else {
+                failCapture("failed to retain copy of captured video frame")
+                return
+            }
             let nowEpoch = Int64(Date().timeIntervalSince1970 * 1000.0)
             let nowUp = ProcessInfo.processInfo.systemUptime
             var emitReady = false
@@ -394,7 +411,7 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                 emitReady = true
             }
             lastVideoPts = pts
-            if let c = copy { lastPixelBuffer = c }
+            lastPixelBuffer = copy
             frameCount += 1
             stateLock.unlock()
             if emitReady {
@@ -406,26 +423,38 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             let isStopping = stopping || fatalError != nil
             let aw = audioWriter
             let ai = audioInput
+            let aInit = audioWriterInitialized
             let aStarted = audioStarted
             stateLock.unlock()
             if isStopping { return }
             guard let aw = aw, let ai = ai else { return }
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            if !aStarted {
+            if !aInit {
                 guard aw.startWriting() else {
                     failCapture(aw.error?.localizedDescription ?? "failed to start app-audio WAV writer")
                     return
                 }
                 aw.startSession(atSourceTime: pts)
                 stateLock.lock()
-                audioStarted = true
-                firstAudioPts = pts
+                audioWriterInitialized = true
                 stateLock.unlock()
             }
-            if ai.isReadyForMoreMediaData {
-                if !ai.append(sampleBuffer) {
-                    failCapture(aw.error?.localizedDescription ?? "app-audio WAV append failed")
+            if aw.status == .failed {
+                failCapture(aw.error?.localizedDescription ?? "app-audio WAV writer entered failed state")
+                return
+            }
+            guard ai.isReadyForMoreMediaData else { return }
+            guard ai.append(sampleBuffer) else {
+                failCapture(aw.error?.localizedDescription ?? "app-audio WAV append failed")
+                return
+            }
+            if !aStarted {
+                stateLock.lock()
+                if !audioStarted {
+                    audioStarted = true
+                    firstAudioPts = pts
                 }
+                stateLock.unlock()
             }
         }
     }
@@ -496,16 +525,30 @@ final class SckRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         var finalDurationMs = Int64(round(elapsedSec * 1000.0))
         if let vw = vw, let vi = vi, let adaptor = adaptor, let fPts = fPts {
             let intendedEndPts = CMTimeAdd(fPts, CMTime(seconds: elapsedSec, preferredTimescale: 600))
-            if let lastBuf = lastBuf, let lPts = lPts, CMTimeCompare(intendedEndPts, lPts) > 0 {
-                // Wait briefly if input needs room, then append the static tail frame.
+            if let lPts = lPts, CMTimeCompare(intendedEndPts, lPts) > 0 {
+                guard let lastBuf = lastBuf else {
+                    vw.cancelWriting()
+                    fputs("ERROR missing retained tail frame for static capture extension\\n", stderr)
+                    fflush(stderr)
+                    return false
+                }
                 var tries = 0
-                while !vi.isReadyForMoreMediaData && tries < 20 {
+                while !vi.isReadyForMoreMediaData && tries < 30 {
+                    if vw.status == .failed {
+                        fputs("ERROR H.264 writer failed before tail frame: \\(vw.error?.localizedDescription ?? "unknown")\\n", stderr)
+                        fflush(stderr)
+                        return false
+                    }
                     try? await Task.sleep(nanoseconds: 10_000_000)
                     tries += 1
                 }
-                if vi.isReadyForMoreMediaData && adaptor.append(lastBuf, withPresentationTime: intendedEndPts) {
-                    count += 1
+                guard vi.isReadyForMoreMediaData && adaptor.append(lastBuf, withPresentationTime: intendedEndPts) else {
+                    vw.cancelWriting()
+                    fputs("ERROR failed to append static tail frame: \\(vw.error?.localizedDescription ?? "not ready")\\n", stderr)
+                    fflush(stderr)
+                    return false
                 }
+                count += 1
             }
             let sessionEndPts = CMTimeAdd(intendedEndPts, CMTime(value: 1, timescale: CMTimeScale(args.fps)))
             vw.endSession(atSourceTime: sessionEndPts)
@@ -875,25 +918,28 @@ export function parseSckReadyLine(line: string): SckCaptureStartResult | undefin
   return { t0, width, height };
 }
 
-/** Pure helper: parse a complete newline-terminated `DONE` protocol line. */
+/** Pure helper: parse a complete newline-terminated 4-field `DONE` protocol line. */
 export function parseSckDoneLine(
   line: string,
-): { endTs: number; frames: number; durationMs?: number; appAudioOffsetMs: number } | undefined {
-  const m = /^DONE (\d+) (\d+)(?: (\d+)(?: (-?\d+))?)?$/.exec(line.trim());
+): { endTs: number; frames: number; durationMs: number; appAudioOffsetMs: number } | undefined {
+  const m = /^DONE (\d+) (\d+) (\d+) (-?\d+)$/.exec(line.trim());
   if (!m) return undefined;
   const endTs = Number(m[1]);
   const frames = Number(m[2]);
-  const durationMs = m[3] !== undefined ? Number(m[3]) : undefined;
-  const appAudioOffsetMs = m[4] !== undefined ? Number(m[4]) : 0;
-  if (!Number.isFinite(endTs) || endTs <= 0 || !Number.isFinite(frames) || frames < 0) {
+  const durationMs = Number(m[3]);
+  const appAudioOffsetMs = Number(m[4]);
+  if (
+    !Number.isFinite(endTs) ||
+    endTs <= 0 ||
+    !Number.isFinite(frames) ||
+    frames < 0 ||
+    !Number.isFinite(durationMs) ||
+    durationMs <= 0 ||
+    !Number.isFinite(appAudioOffsetMs)
+  ) {
     return undefined;
   }
-  return {
-    endTs,
-    frames,
-    ...(durationMs !== undefined && Number.isFinite(durationMs) ? { durationMs } : {}),
-    appAudioOffsetMs: Number.isFinite(appAudioOffsetMs) ? appAudioOffsetMs : 0,
-  };
+  return { endTs, frames, durationMs, appAudioOffsetMs };
 }
 
 /** Manages one live macOS ScreenCaptureKit capture child process. */
@@ -1083,13 +1129,9 @@ export class MacOsSckSession {
       },
     );
 
-    // Wait briefly for stdout buffer flush before inspecting DONE.
+    // Wait briefly for stdout buffer flush (strictly newline-terminated DONE only — never parse truncated trailing buffers).
     if (stdoutDone) {
       await Promise.race([stdoutDone, new Promise<void>((r) => setTimeout(r, 300))]);
-    }
-    // Check any final unterminated line only after process exit.
-    if (!this.doneLine && this.lineBuf.trim()) {
-      this.doneLine = parseSckDoneLine(this.lineBuf);
     }
 
     const tail = this.stderrBuf.trim();

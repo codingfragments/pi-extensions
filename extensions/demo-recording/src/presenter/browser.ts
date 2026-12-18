@@ -140,20 +140,41 @@ export class PresenterBrowserManager {
     return (root ?? rows[0])?.pid;
   }
 
-  /** Read outer OS window bounds and CSS viewport size for HUD / ScreenCaptureKit crop math. */
+  /** Read outer OS window bounds and CSS viewport size for HUD / ScreenCaptureKit crop math (returns undefined when incomplete). */
   async readWindowMetrics(): Promise<WindowMetrics | undefined> {
     const page = this.page;
     if (!page || page.isClosed()) return undefined;
     try {
-      return (await page.evaluate(`(() => ({
-        screenX: Number(window.screenX) || 0,
-        screenY: Number(window.screenY) || 0,
-        outerWidth: Number(window.outerWidth) || Number(window.innerWidth) || 1280,
-        outerHeight: Number(window.outerHeight) || Number(window.innerHeight) || 720,
-        innerWidth: Number(window.innerWidth) || 1280,
-        innerHeight: Number(window.innerHeight) || 720,
-        dpr: Number(window.devicePixelRatio) || 1,
-      }))()`)) as WindowMetrics;
+      const raw = (await page.evaluate(`(() => ({
+        screenX: window.screenX,
+        screenY: window.screenY,
+        outerWidth: window.outerWidth,
+        outerHeight: window.outerHeight,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        dpr: window.devicePixelRatio,
+      }))()`)) as Partial<WindowMetrics> | undefined;
+      if (!raw) return undefined;
+      const nums = [
+        raw.screenX,
+        raw.screenY,
+        raw.outerWidth,
+        raw.outerHeight,
+        raw.innerWidth,
+        raw.innerHeight,
+        raw.dpr,
+      ];
+      if (nums.some((n) => typeof n !== "number" || !Number.isFinite(n))) return undefined;
+      if (
+        (raw.outerWidth as number) <= 0 ||
+        (raw.outerHeight as number) <= 0 ||
+        (raw.innerWidth as number) <= 0 ||
+        (raw.innerHeight as number) <= 0 ||
+        (raw.dpr as number) <= 0
+      ) {
+        return undefined;
+      }
+      return raw as WindowMetrics;
     } catch {
       return undefined;
     }

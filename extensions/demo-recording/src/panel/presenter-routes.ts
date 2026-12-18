@@ -190,7 +190,11 @@ export function presenterRoutes(rt: Runtime): {
     void (async () => {
       try {
         const metrics = await rt.presenterBrowser.readWindowMetrics();
-        if (hudOpGen !== myGen || !metrics || !rt.presenterRecorder.isRecording()) return;
+        if (hudOpGen !== myGen) return;
+        if (!metrics || !rt.presenterRecorder.isRecording()) {
+          rt.presenterHud.hide();
+          return;
+        }
         const rect = cssBoxToQuartzRect(payload.box, metrics);
         if (!rect) {
           rt.presenterHud.hide();
@@ -199,7 +203,8 @@ export function presenterRoutes(rt: Runtime): {
         if (!rt.presenterHud.isRunning()) {
           await rt.presenterHud.start();
         }
-        if (hudOpGen !== myGen || !rt.presenterRecorder.isRecording()) {
+        if (hudOpGen !== myGen) return;
+        if (!rt.presenterRecorder.isRecording()) {
           rt.presenterHud.hide();
           return;
         }
@@ -210,7 +215,9 @@ export function presenterRoutes(rt: Runtime): {
           ...(payload.accent ? { accent: payload.accent } : {}),
         });
       } catch (err) {
-        hudError = err instanceof Error ? err.message : String(err);
+        if (hudOpGen === myGen) {
+          hudError = err instanceof Error ? err.message : String(err);
+        }
       }
     })();
   };
@@ -786,6 +793,15 @@ export function presenterRoutes(rt: Runtime): {
           });
           // Resolve initial cue target geometry right away under overlay suppression (DOM stays 100% clean!).
           await rt.presenterBrowser.syncOverlay({ recordGeometry: true }).catch(() => {});
+          // Revalidate that capture did not crash during initial overlay sync before publishing started!
+          if (
+            !rt.presenterRecorder.isRecording() ||
+            rt.presenterRecorder.activeTakeId() !== status.takeId
+          ) {
+            throw new Error(
+              `manual recording ${status.takeId ?? ""} failed immediately after start`,
+            );
+          }
           rt.bus.publish(
             "presenter.recording",
             {

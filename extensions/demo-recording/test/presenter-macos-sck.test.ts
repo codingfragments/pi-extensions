@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { defaultConfig } from "../src/config.ts";
 import { defaultProbes, runDoctor } from "../src/doctor.ts";
-import { ffmpeg } from "../src/media/ffmpeg.ts";
+import { ffmpeg, ffprobe } from "../src/media/ffmpeg.ts";
 import {
   MacOsSckSession,
   ensureMacOsSckBinary,
@@ -124,6 +124,9 @@ test("MacOsSckSession lifecycle (cross-platform mock): READY/STOP/DONE handshake
 test("MacOsSckSession rejects post-READY crash, missing DONE, 0 frames, and malformed protocol lines", async () => {
   assert.equal(parseSckReadyLine("READY 1700 1920"), undefined);
   assert.equal(parseSckReadyLine("READY 1700 0 1080"), undefined);
+  // Strict 4-field DONE required (rejects truncated/legacy 2-field DONE!)
+  assert.equal(parseSckDoneLine("DONE 1700001000 30"), undefined);
+  assert.equal(parseSckDoneLine("DONE 1700001000 30 0 0"), undefined);
   assert.deepEqual(parseSckDoneLine("DONE 1700001000 30 1000 -45"), {
     endTs: 1700001000,
     frames: 30,
@@ -214,6 +217,30 @@ test("MacOsSckSession rejects post-READY crash, missing DONE, 0 frames, and malf
         ),
     });
     await assert.rejects(() => s3.stop(), /captured 0 frames/);
+    // 4. Unterminated DONE without trailing newline rejects!
+    const s4 = new MacOsSckSession();
+    await s4.start({
+      pid: 1,
+      outFile: outMp4,
+      fps: 30,
+      crop: { x: 0, y: 0, w: 640, h: 360 },
+      width: 640,
+      height: 360,
+      showCursor: true,
+      spawnOverride: () =>
+        spawn(
+          process.execPath,
+          [
+            "-e",
+            `const fs = require("node:fs");
+             fs.writeFileSync(${JSON.stringify(outMp4)}, Buffer.alloc(1024, 1));
+             process.stdout.write("READY 1700000000000 640 360\\n");
+             process.stdin.on("data", () => { process.stdout.write("DONE 1700000001000 30 1000 0"); process.exit(0); });`,
+          ],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        ),
+    });
+    await assert.rejects(() => s4.stop(), /without DONE confirmation/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -277,14 +304,28 @@ test("PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     await page.setContent("<html><body><h1>SCK Test</h1><button>Go</button></body></html>");
 
-    // Prepare real synthetic H.264 MP4 and 48kHz WAV fixtures that our mock SCK helper writes on stop!
-    const fixtureMp4 = path.join(tmp, "fixture.mp4");
+    // Prepare a genuinely SPARSE VFR H.264 MP4 (frames ONLY at t=0s and t=4s, mimicking a 4s static screen!)
+    // plus a 48 kHz WAV app-audio fixture so we verify CFR normalization + coupled cut inside the static period!
+    const png0 = path.join(tmp, "f0.png");
+    const png1 = path.join(tmp, "f1.png");
+    await ffmpeg(["-f", "lavfi", "-i", "color=c=navy:s=1280x720:d=0.1", "-frames:v", "1", png0]);
+    await ffmpeg(["-f", "lavfi", "-i", "color=c=teal:s=1280x720:d=0.1", "-frames:v", "1", png1]);
+    const ffconcat = path.join(tmp, "vfr.ffconcat");
+    fs.writeFileSync(
+      ffconcat,
+      `ffconcat version 1.0\nfile '${png0}'\nduration 4.0\nfile '${png1}'\nduration 0.1\nfile '${png1}'\n`,
+    );
+    const fixtureMp4 = path.join(tmp, "fixture-vfr.mp4");
     const fixtureAppWav = path.join(tmp, "fixture-app.wav");
     await ffmpeg([
       "-f",
-      "lavfi",
+      "concat",
+      "-safe",
+      "0",
       "-i",
-      "color=c=navy:s=1280x720:r=15:d=1.5",
+      ffconcat,
+      "-fps_mode",
+      "vfr",
       "-c:v",
       "libx264",
       "-pix_fmt",
@@ -295,7 +336,7 @@ test("PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4
       "-f",
       "lavfi",
       "-i",
-      "sine=frequency=520:duration=1.5",
+      "sine=frequency=520:duration=3.5",
       "-ac",
       "1",
       "-ar",
@@ -349,7 +390,7 @@ test("PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4
                process.stdout.write("READY ${t0} 1280 720\\n");
                process.stdin.on("data", (d) => {
                  if (d.toString().includes("STOP")) {
-                   process.stdout.write("DONE ${t0 + 1500} 22\\n");
+                   process.stdout.write("DONE ${t0 + 4000} 2 4000 250\\n");
                    process.exit(0);
                  }
                });`,
@@ -371,14 +412,33 @@ test("PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4
     assert.equal(meta1.mixedAppAudio, true);
     assert.equal(meta1.status, "ok");
 
+    // Build coupled edit WITH A CUT INSIDE THE 0..4s STATIC PERIOD ([1000..2000]) AND ACTUALLY RENDER DRAFT!
     const editRes = await buildManualTakeEdit({
       projectDir: proj.dir,
       config: cfg,
       takeId: fin.takeId,
-      cuts: [],
-      renderDraft: false,
+      cuts: [{ startMs: 1000, endMs: 2000, note: "cut inside static period" }],
+      renderDraft: true,
     });
     assert.equal(editRes.timeline.coupled, true);
+    assert.equal(editRes.timeline.totals.fullMs, 3000);
+    assert.ok(editRes.draft);
+    const v0 = editRes.draft.variants[0];
+    assert.ok(v0);
+    const draftMp4 = path.join(proj.dir, v0.dir, v0.files.full);
+    assert.ok(fs.existsSync(draftMp4));
+    // Verify CFR raw.mp4 is exact 4.0s (dense CFR from 2-frame sparse VFR) AND draft includes title card + exact 3.0s cut!
+    const rawProbed = await ffprobe(path.join(fin.takeDir, "raw.mp4"));
+    assert.ok(
+      rawProbed.duration >= 3.85 && rawProbed.duration <= 4.15,
+      `expected CFR raw.mp4 ~4.0s, got ${rawProbed.duration}s`,
+    );
+    const probed = await ffprobe(draftMp4);
+    // Neutral brand title card (~3.3s) + 3.0s retained coupled footage = ~6.3s (1.0s excised from 4.0s static period!)
+    assert.ok(
+      probed.duration >= 5.5 && probed.duration <= 7.0,
+      `expected rendered draft ~6.3s (title card + 3.0s cut from 4.0s sparse VFR), got ${probed.duration}s`,
+    );
 
     // 2. Runtime auto-fallback: SCK helper crashes at startup -> `auto` falls back cleanly to CDP!
     const st2 = await recorder.start({

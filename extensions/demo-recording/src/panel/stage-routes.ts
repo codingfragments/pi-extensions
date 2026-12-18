@@ -73,7 +73,13 @@ export interface StageRouteDeps {
  * What happened to a take, in one word: `complete`; `recording` while a recording job runs on it; `interrupted` when it never finished and nothing records it any more
  * (pi was closed or the browser hung: its take.json still says "recording" or "captured"); `failed`; `cancelled`.
  */
-const DISCARDABLE_STATUSES = new Set(["recording", "captured", "failed", "cancelled"]);
+const DISCARDABLE_STATUSES = new Set([
+  "recording",
+  "captured",
+  "finalizing",
+  "failed",
+  "cancelled",
+]);
 
 export function runState(
   status: string | undefined,

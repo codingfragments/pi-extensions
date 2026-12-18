@@ -404,20 +404,23 @@ export function presenterRoutes(rt: Runtime): {
               rt.presenterRecorder.recordCue(nextSnap.currentScene.id, nextSnap.currentCue);
             },
             onClosed: () => {
-              if (rt.presenterRecorder.isBusy()) {
+              if (rt.presenterRecorder.isRecording()) {
                 void rt.presenterRecorder
                   .abort("presenter browser closed unexpectedly")
-                  .finally(() => {
-                    rt.bus.publish(
-                      "presenter.recording",
-                      {
-                        state: "idle",
-                        aborted: true,
-                        message: "manual recording aborted: presenter browser window closed",
-                      },
-                      p.slug,
-                    );
-                  });
+                  .then((aborted) => {
+                    if (aborted) {
+                      rt.bus.publish(
+                        "presenter.recording",
+                        {
+                          ...rt.presenterRecorder.status(),
+                          aborted: true,
+                          message: "manual recording aborted: presenter browser window closed",
+                        },
+                        p.slug,
+                      );
+                    }
+                  })
+                  .catch(() => {});
               }
               if (rt.presenter.active() !== session) return;
               session.setBrowserStatus(false, "closed");
@@ -693,9 +696,39 @@ export function presenterRoutes(rt: Runtime): {
           }
           takeId = body.takeId.trim();
         }
+        if (body.abort !== undefined && typeof body.abort !== "boolean") {
+          throw new Error('"abort" must be a boolean');
+        }
+        const wantAbort = body.abort === true;
+        const abortReason =
+          typeof body.reason === "string" && body.reason.trim()
+            ? body.reason.trim().slice(0, 200)
+            : "cancelled";
         return rt.presenter.withLock(async () => {
           const p = requireProject(body.project);
           try {
+            if (wantAbort) {
+              const aborted = await rt.presenterRecorder.abort(abortReason, {
+                ...(takeId ? { takeId } : {}),
+              });
+              const curStatus = rt.presenterRecorder.status();
+              if (aborted) {
+                rt.bus.publish(
+                  "presenter.recording",
+                  {
+                    ...curStatus,
+                    aborted: true,
+                    by: "panel",
+                    message: `manual recording ${takeId ?? ""} cancelled (${abortReason})`.trim(),
+                  },
+                  p.slug,
+                );
+                if (rt.presenter.active()) {
+                  rt.presenter.publishCurrent("recording cancelled");
+                }
+              }
+              return { ok: true, aborted, recording: curStatus };
+            }
             const result = await rt.presenterRecorder.stop({
               ...(takeId ? { takeId } : {}),
               onProgress: (stage, detail) => {
@@ -741,10 +774,11 @@ export function presenterRoutes(rt: Runtime): {
             }
             return { ok: true, result, recording: rt.presenterRecorder.status() };
           } catch (err) {
+            // Publish the recorder's ACTUAL status (never falsely publish "idle" on a rejected stale takeId!).
             rt.bus.publish(
               "presenter.recording",
               {
-                state: "idle",
+                ...rt.presenterRecorder.status(),
                 error: err instanceof Error ? err.message : String(err),
                 by: "panel",
                 message: `manual recording stop failed: ${err instanceof Error ? err.message : String(err)}`,

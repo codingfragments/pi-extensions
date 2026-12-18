@@ -73,6 +73,17 @@ export function writeVo(
   return { version: stored.version, file: stored.file, text: normalized, validated };
 }
 
+/** Strip `kind: recorded` from front matter so an edited copy becomes a normal synthetic-ready VO. */
+export function stripRecordedKind(text: string): string {
+  return text.replace(/^---\n([\s\S]*?)\n---/, (whole, fm: string) => {
+    const cleaned = fm
+      .split("\n")
+      .filter((line) => !/^kind:\s*recorded\s*$/.test(line))
+      .join("\n");
+    return `---\n${cleaned}\n---`;
+  });
+}
+
 /** The script text with one section's body replaced (pure). Throws when the section is not in it. */
 export function replaceVoSection(
   text: string,
@@ -80,7 +91,7 @@ export function replaceVoSection(
   body: string,
   label = "this version",
 ): string {
-  const lines = text.split("\n");
+  const lines = stripRecordedKind(text).split("\n");
   const start = lines.findIndex(
     (l) =>
       l.startsWith("## ") &&

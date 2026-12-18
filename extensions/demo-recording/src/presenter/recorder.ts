@@ -25,6 +25,7 @@ import type { CDPSession, Frame, Page } from "playwright";
 import type { ScriptWord } from "../align/align.ts";
 import type { TimedWord } from "../align/onset.ts";
 import { type TakeAnalysis, analyzeTake, readAnalysis } from "../analysis/take.ts";
+import { annotationVersions, readAnnotations } from "../annotations/file.ts";
 import {
   type CaptureResult,
   Screencast,
@@ -54,6 +55,7 @@ import {
   whisperWords,
 } from "../tts/synthesize.ts";
 import { writeVo } from "../vo/store.ts";
+import { readState } from "../workdir/state.ts";
 import { createNextNumberedDir, writeFileAtomic, writeNextVersion } from "../workdir/versioning.ts";
 import { type AudioChunkAck, PresenterAudioReceiver, sliceSceneAudio } from "./audio.ts";
 import type { PresenterCue } from "./model.ts";
@@ -811,10 +813,23 @@ export class PresenterRecorderManager {
     });
   }
 
-  /** Abort an active recording cleanly (e.g. if the browser closes unexpectedly). */
-  async abort(reason = "cancelled"): Promise<void> {
+  /**
+   * Abort an active recording cleanly (e.g. startup rollback, explicit cancel, or unexpected browser close).
+   * Returns `true` ONLY when an active recording was actually aborted.
+   */
+  async abort(reason = "cancelled", opts: { takeId?: string } = {}): Promise<boolean> {
     const rec = this.active;
-    if (!rec) return;
+    if (!rec) {
+      if (opts.takeId) {
+        throw new Error(`no active manual recording "${opts.takeId}" to abort`);
+      }
+      return false;
+    }
+    if (opts.takeId && opts.takeId !== rec.takeId) {
+      throw new Error(
+        `abort request is for "${opts.takeId}", but active recording is "${rec.takeId}"`,
+      );
+    }
     this.active = undefined;
     this.stopping = true;
     this.gen += 1;
@@ -839,6 +854,7 @@ export class PresenterRecorderManager {
       } catch {
         // best effort
       }
+      return true;
     } finally {
       this.stopping = false;
     }
@@ -871,6 +887,8 @@ export class PresenterRecorderManager {
     this.finalizingTakeId = rec.takeId;
 
     let completed = false;
+    let captureStopped = false;
+    let cdpDetached = false;
     try {
       try {
         rec.page.off("framenavigated", rec.navListener);
@@ -885,8 +903,10 @@ export class PresenterRecorderManager {
       let capture: CaptureResult;
       try {
         capture = await rec.screencast.stop(true);
+        captureStopped = true;
       } finally {
         await rec.cdp.detach().catch(() => {});
+        cdpDetached = true;
         this.stopping = false;
       }
 
@@ -934,8 +954,8 @@ export class PresenterRecorderManager {
           ? { w: capture.stats.width, h: capture.stats.height }
           : { w: rec.viewport.width, h: rec.viewport.height };
 
-      // Provisional status: "ok" (required by analyzeTake) with `finalizing: true` — any error
-      // below MUST flip status back to "failed" in catch so no broken take stays stuck as "ok"!
+      // Keep public status as `"finalizing"` (NOT `"ok"`) until analysis, slicing, Whisper,
+      // VO script, and manifest are ALL committed — prevents premature approval or orphaned `"ok"` on crash!
       const takeMeta: Record<string, unknown> = {
         schema: 1,
         take: rec.takeId,
@@ -961,17 +981,16 @@ export class PresenterRecorderManager {
         suggestedCuts,
         layout: { snapshots: rec.layout.count },
         layoutSnapshots: rec.layout.count,
-        finalizing: true,
-        status: "ok",
+        status: "finalizing",
       };
       writeFileAtomic(
         path.join(rec.takeDir, "take.json"),
         `${JSON.stringify(takeMeta, null, 2)}\n`,
       );
 
-      // Analyze take (keyframes + motion + analysis.json)
+      // Analyze provisional finalizing take (keyframes + motion + analysis.json)
       opts.onProgress?.("analyzing", "extracting keyframes and scene analysis");
-      const analysis = await analyzeTake(rec.takeDir, { keyframes: true });
+      const analysis = await analyzeTake(rec.takeDir, { keyframes: true, allowFinalizing: true });
 
       // Slice per-scene 0-based WAVs
       opts.onProgress?.("slicing", "slicing per-scene audio");
@@ -1042,8 +1061,8 @@ export class PresenterRecorderManager {
         `${JSON.stringify(manifest, null, 2)}\n`,
       );
 
-      // Commit final complete take.json ONLY after VO + manifest are safely persisted.
-      takeMeta.finalizing = undefined;
+      // Commit final `status: "ok"` take.json ONLY after VO + manifest are safely persisted.
+      takeMeta.status = "ok";
       takeMeta.finishedAt = new Date().toISOString();
       takeMeta.manualVoVersion = storedVo.version;
       takeMeta.wordsTranscribed = words.length;
@@ -1078,7 +1097,6 @@ export class PresenterRecorderManager {
           if (fs.existsSync(metaPath)) {
             const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
             meta.status = "failed";
-            meta.finalizing = undefined;
             meta.finishedAt = new Date().toISOString();
             meta.error = err instanceof Error ? err.message : String(err);
             writeFileAtomic(metaPath, `${JSON.stringify(meta, null, 2)}\n`);
@@ -1089,6 +1107,12 @@ export class PresenterRecorderManager {
       }
       throw err;
     } finally {
+      if (!captureStopped) {
+        await rec.screencast.stop(true).catch(() => {});
+      }
+      if (!cdpDetached) {
+        await rec.cdp.detach().catch(() => {});
+      }
       this.stopping = false;
       this.finalizingTakeId = undefined;
     }
@@ -1318,9 +1342,20 @@ export async function buildManualTakeEdit(
 
   let draft: RenderRecord | undefined;
   if (opts.renderDraft !== false) {
-    // Omit `annotations: null` so `planRender` automatically preserves any existing compatible
-    // annotations (including PII redactions!) when re-trimming, while rendering cleanly
-    // unannotated on the first build when no annotations exist yet.
+    // Explicitly resolve an annotation version compatible with THIS take + VO:
+    // preserves compatible annotations (including PII redactions!) on re-trim, while
+    // passing `null` when no compatible annotations exist (never colliding with another
+    // take's annotation version on `state.line.annotations`!).
+    const state = readState(opts.projectDir);
+    const lineAnnV = state?.line.annotations;
+    const isCompat = (v: number): boolean => {
+      const f = readAnnotations(opts.projectDir, v);
+      return Boolean(f && f.take === opts.takeId && f.basedOn.vo === voVersion);
+    };
+    const compatAnn =
+      lineAnnV !== undefined && isCompat(lineAnnV)
+        ? lineAnnV
+        : annotationVersions(opts.projectDir).reverse().find(isCompat);
     draft = await runRender({
       projectDir: opts.projectDir,
       config: opts.config,
@@ -1328,6 +1363,7 @@ export async function buildManualTakeEdit(
         kind: "draft",
         by: "panel",
         timeline: stored.version,
+        annotations: compatAnn ?? null,
       },
       ...(opts.signal ? { signal: opts.signal } : {}),
     });

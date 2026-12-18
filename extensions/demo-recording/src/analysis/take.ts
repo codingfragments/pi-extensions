@@ -163,10 +163,10 @@ async function keyframe(video: string, t: number, file: string): Promise<void> {
 
 export async function analyzeTake(
   takeDir: string,
-  opts: { keyframes?: boolean } = {},
+  opts: { keyframes?: boolean; allowFinalizing?: boolean } = {},
 ): Promise<TakeAnalysis> {
   const meta = JSON.parse(fs.readFileSync(path.join(takeDir, "take.json"), "utf8"));
-  if (meta.status !== "ok")
+  if (meta.status !== "ok" && !(opts.allowFinalizing && meta.status === "finalizing"))
     throw new Error(`take ${path.basename(takeDir)} is not complete (status: ${meta.status})`);
   const video = path.join(takeDir, "raw.mp4");
   const events = readEvents(path.join(takeDir, "events.jsonl"));

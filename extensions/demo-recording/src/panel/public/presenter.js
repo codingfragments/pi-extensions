@@ -6,7 +6,15 @@
 //     zoomable reference screenshot, collapsible VO script, cut-marker logger & hotkeys drawer.
 import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
 import { copyText, media, post, useApi } from "./core.js";
-import { errorToast, toast } from "./dialog.js";
+import { confirmAsk, errorToast, toast } from "./dialog.js";
+import {
+  abortRemoteRecordingRun,
+  getMicSnapshot,
+  startManualRecordingRun,
+  stopManualRecordingRun,
+  subscribeMicStore,
+  syncMicStoreWithServer,
+} from "./presenter-mic-store.js";
 
 const STRIP_MIN_WIDTH = 800;
 const STRIP_FEATURES = "popup=yes,width=1400,height=175,resizable=yes";
@@ -58,27 +66,6 @@ function parseQueryInt(v, allowZero = false) {
   return re.test(String(v).trim()) ? Number(v) : undefined;
 }
 
-function blobToBase64(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("failed to read audio chunk"));
-    reader.onload = () => {
-      const s = typeof reader.result === "string" ? reader.result : "";
-      const comma = s.indexOf(",");
-      resolve(comma >= 0 ? s.slice(comma + 1) : s);
-    };
-    reader.readAsDataURL(blob);
-  });
-}
-
-function pickAudioMime() {
-  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
-    return undefined;
-  }
-  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
-  return candidates.find((m) => MediaRecorder.isTypeSupported(m));
-}
-
 export function Presenter({ events, popout = false, layoutHint, query = {} }) {
   const apiState = useApi("/api/presenter-state", events, /^(presenter|project)\./);
   const data = apiState.data;
@@ -91,33 +78,23 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
   const [canStripHere, setCanStripHere] = useState(() => window.innerWidth >= STRIP_MIN_WIDTH);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
-  const [recBusy, setRecBusy] = useState(false);
   const [mics, setMics] = useState([]);
   const [micId, setMicId] = useState("default");
-  const [vuLevel, setVuLevel] = useState(0);
-  const [localRecTakeId, setLocalRecTakeId] = useState(null);
-  const [localMicActive, setLocalMicActive] = useState(false);
-  const [audioUploadError, setAudioUploadError] = useState(null);
-  const [lastManualTake, setLastManualTake] = useState(null);
+  const [micSnap, setMicSnap] = useState(() => getMicSnapshot());
   const [showScript, setShowScript] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [cutNote, setCutNote] = useState("");
   const dataRef = useRef(data);
   dataRef.current = data;
-  const mediaRef = useRef({
-    takeId: null,
-    serverConfirmed: false,
-    recorder: null,
-    stream: null,
-    audioCtx: null,
-    rafId: 0,
-    seq: 0,
-    startedAtMs: 0,
-    mimeType: "",
-    failed: false,
-    uploadError: null,
-    uploadChain: Promise.resolve(),
-  });
+
+  useEffect(() => {
+    setMicSnap(getMicSnapshot());
+    return subscribeMicStore(setMicSnap);
+  }, []);
+
+  useEffect(() => {
+    syncMicStoreWithServer(data);
+  }, [data?.active, data?.recording?.state, data?.recording?.takeId]);
 
   useEffect(() => {
     const sync = () => {
@@ -131,10 +108,17 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
 
   // Smooth 500 ms live timer tick while unpaused or actively recording
   const isRecording = data?.recording?.state === "recording";
-  const isStarting = data?.recording?.state === "starting";
-  const isFinalizing = data?.recording?.state === "finalizing";
+  const isStarting = data?.recording?.state === "starting" || micSnap.starting;
+  const isFinalizing = data?.recording?.state === "finalizing" || micSnap.stopping;
+  const recBusy = micSnap.starting || micSnap.stopping;
   const recLocked = isRecording || isStarting || isFinalizing || recBusy;
-  const ownsLocalRec = Boolean(localRecTakeId && data?.recording?.takeId === localRecTakeId);
+  const ownsLocalRec = Boolean(
+    micSnap.takeId && (!data?.recording?.takeId || data.recording.takeId === micSnap.takeId),
+  );
+  const localMicActive = micSnap.micActive;
+  const vuLevel = micSnap.vuLevel;
+  const audioUploadError = micSnap.uploadError;
+  const lastManualTake = micSnap.lastManualTake;
 
   useEffect(() => {
     if (!data?.active || (data.paused && !isRecording)) return undefined;
@@ -142,18 +126,6 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     const id = setInterval(() => setNow(Date.now()), 500);
     return () => clearInterval(id);
   }, [data?.active, data?.paused, data?.snapshotAt, isRecording]);
-
-  // Warn before closing/reloading ONLY the Companion window that actively owns a live recording.
-  useEffect(() => {
-    if (!isRecording || !ownsLocalRec) return undefined;
-    const onBeforeUnload = (e) => {
-      e.preventDefault();
-      e.returnValue = "A live manual recording is in progress.";
-      return e.returnValue;
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [isRecording, ownsLocalRec]);
 
   // Discover available audio input devices (best-effort; labels populate once mic permission is granted).
   const refreshMics = async () => {
@@ -177,332 +149,55 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     return () => md.removeEventListener("devicechange", refreshMics);
   }, []);
 
-  /** Idempotent local mic + recorder teardown; optionally waits for pending uploads before release. */
-  const stopLocalMic = async ({ flushUploads = true } = {}) => {
-    const m = mediaRef.current;
-    if (m.rafId) {
-      cancelAnimationFrame(m.rafId);
-      m.rafId = 0;
-    }
-    setVuLevel(0);
-    setLocalMicActive(false);
-
-    const rec = m.recorder;
-    const stream = m.stream;
-    const audioCtx = m.audioCtx;
-    m.recorder = null;
-    m.stream = null;
-    m.audioCtx = null;
-
-    if (rec && rec.state !== "inactive") {
-      if (!flushUploads) {
-        m.failed = true;
-        rec.ondataavailable = null;
-      }
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 2500);
-        rec.addEventListener(
-          "stop",
-          () => {
-            clearTimeout(timer);
-            resolve();
-          },
-          { once: true },
-        );
-        try {
-          rec.stop();
-        } catch {
-          clearTimeout(timer);
-          resolve();
-        }
-      });
-    }
-    // Always release hardware mic tracks promptly (never block track release on a stuck upload!).
-    if (stream) {
-      for (const track of stream.getTracks()) {
-        track.onended = null;
-        track.stop();
-      }
-    }
-    if (audioCtx) {
-      await audioCtx.close().catch(() => {});
-    }
-    if (flushUploads && !m.failed) {
-      await m.uploadChain.catch(() => {});
-    }
-    const err = m.uploadError;
-    m.takeId = null;
-    m.serverConfirmed = false;
-    setLocalRecTakeId(null);
-    return { uploadError: err };
-  };
-
-  // Tear down local mic hardware immediately if the server stops, aborts, or replaces the recording!
-  useEffect(() => {
-    const m = mediaRef.current;
-    const owned = m.takeId;
-    if (!owned) return;
-    const serverState = data?.recording?.state;
-    const serverTake = data?.recording?.takeId;
-    if (data?.active && serverState === "recording" && serverTake === owned) {
-      m.serverConfirmed = true;
-      return;
-    }
-    if (!data?.active || (serverTake && serverTake !== owned)) {
-      void stopLocalMic({ flushUploads: false });
-      return;
-    }
-    if (m.serverConfirmed && serverState !== "recording") {
-      void stopLocalMic({ flushUploads: false });
-    }
-  }, [data?.active, data?.recording?.state, data?.recording?.takeId]);
-
-  useEffect(
-    () => () => {
-      void stopLocalMic({ flushUploads: false });
-    },
-    [],
-  );
-
   const startManualRecording = async () => {
     if (!data?.active) return;
     if (!data.browserActive) {
       toast("Launch the app window first before starting a recording", { kind: "warn" });
       return;
     }
-    setRecBusy(true);
-    setLastManualTake(null);
-    setAudioUploadError(null);
-    let stream = null;
-    let audioCtx = null;
-    let recorder = null;
-    let serverStartedTakeId = null;
     try {
-      // Preflight mic & MediaRecorder BEFORE starting server video capture so setup failures
-      // never leave an orphaned server take or waste opening frames on a permission prompt.
-      if (micId !== "none") {
-        if (typeof MediaRecorder === "undefined") {
-          toast("Browser MediaRecorder is unavailable — recording video only", { kind: "warn" });
-        } else if (navigator.mediaDevices?.getUserMedia) {
-          try {
-            stream = await navigator.mediaDevices.getUserMedia({
-              audio: {
-                ...(micId && micId !== "default" ? { deviceId: { exact: micId } } : {}),
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-              },
-            });
-            void refreshMics();
-            const mimeType = pickAudioMime();
-            recorder = mimeType
-              ? new MediaRecorder(stream, { mimeType })
-              : new MediaRecorder(stream);
-          } catch (micErr) {
-            if (stream) {
-              for (const t of stream.getTracks()) t.stop();
-              stream = null;
-            }
-            recorder = null;
-            toast(
-              `Mic unavailable (${micErr?.message ?? "permission denied"}) — recording video only`,
-              { kind: "warn" },
-            );
-          }
-        }
-      }
-
-      const startRes = await post("/api/presenter-record-start", { project: data.project });
-      const takeId = startRes?.recording?.takeId;
-      if (!takeId) throw new Error("server did not return a recording takeId");
-      serverStartedTakeId = takeId;
-
-      const m = mediaRef.current;
-      m.takeId = takeId;
-      m.serverConfirmed = false;
-      m.seq = 0;
-      m.failed = false;
-      m.uploadError = null;
-      m.uploadChain = Promise.resolve();
-      setLocalRecTakeId(takeId);
-
-      if (stream && recorder) {
-        m.stream = stream;
-        m.recorder = recorder;
-        m.mimeType = recorder.mimeType || pickAudioMime() || "audio/webm";
-
-        // Detect dropped/unplugged mic tracks immediately.
-        for (const track of stream.getAudioTracks()) {
-          track.onended = () => {
-            if (mediaRef.current.takeId !== takeId) return;
-            const msg = "Microphone input ended unexpectedly during recording";
-            mediaRef.current.failed = true;
-            mediaRef.current.uploadError = msg;
-            setAudioUploadError(msg);
-            setLocalMicActive(false);
-            toast(msg, { kind: "error" });
-          };
-        }
-
-        recorder.onerror = (ev) => {
-          if (mediaRef.current.takeId !== takeId) return;
-          const msg = `Microphone recorder error: ${ev?.error?.message ?? "unknown error"}`;
-          mediaRef.current.failed = true;
-          mediaRef.current.uploadError = msg;
-          setAudioUploadError(msg);
-          setLocalMicActive(false);
-          toast(msg, { kind: "error" });
-        };
-
-        // Live Web Audio VU meter (~15–30 Hz level readout)
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (Ctx) {
-          audioCtx = new Ctx();
-          m.audioCtx = audioCtx;
-          const src = audioCtx.createMediaStreamSource(stream);
-          const analyser = audioCtx.createAnalyser();
-          analyser.fftSize = 256;
-          src.connect(analyser);
-          const samples = new Uint8Array(analyser.fftSize);
-          const tickVu = () => {
-            if (!mediaRef.current.audioCtx || mediaRef.current.takeId !== takeId) return;
-            analyser.getByteTimeDomainData(samples);
-            let sum = 0;
-            for (let i = 0; i < samples.length; i++) {
-              const v = (samples[i] - 128) / 128;
-              sum += v * v;
-            }
-            const rms = Math.sqrt(sum / samples.length);
-            setVuLevel(Math.min(100, Math.round(rms * 280)));
-            mediaRef.current.rafId = requestAnimationFrame(tickVu);
-          };
-          m.rafId = requestAnimationFrame(tickVu);
-        }
-
-        recorder.ondataavailable = (ev) => {
-          if (!ev.data || ev.data.size === 0) return;
-          if (mediaRef.current.failed || mediaRef.current.takeId !== takeId) return;
-          const mySeq = m.seq++;
-          const blob = ev.data;
-          const proj = data.project;
-          const startedAt = mySeq === 0 ? m.startedAtMs : undefined;
-          const mime = m.mimeType;
-          m.uploadChain = m.uploadChain.then(async () => {
-            if (mediaRef.current.failed || mediaRef.current.takeId !== takeId) return;
-            const b64 = await blobToBase64(blob);
-            let lastErr = null;
-            for (let attempt = 0; attempt < 2; attempt++) {
-              try {
-                await post("/api/presenter-record-audio-chunk", {
-                  project: proj,
-                  takeId,
-                  seq: mySeq,
-                  data: b64,
-                  mimeType: mime,
-                  ...(startedAt !== undefined ? { startedAtMs: startedAt } : {}),
-                });
-                return;
-              } catch (err) {
-                lastErr = err;
-                // Only retry once for transient network failures; sequence/state errors fail fast.
-                if (
-                  attempt === 0 &&
-                  !/out-of-order|belongs to|no active/i.test(String(err?.message ?? ""))
-                ) {
-                  await new Promise((r) => setTimeout(r, 150));
-                  continue;
-                }
-                break;
-              }
-            }
-            const msg = `Microphone upload failed at chunk ${mySeq}: ${lastErr?.message ?? String(lastErr)}`;
-            mediaRef.current.failed = true;
-            mediaRef.current.uploadError = msg;
-            setAudioUploadError(msg);
-            toast(msg, { kind: "error" });
-          });
-        };
-        m.startedAtMs = Date.now();
-        recorder.start(1000);
-        setLocalMicActive(true);
-      } else {
-        setLocalMicActive(false);
-      }
-
-      toast(
-        stream && recorder
-          ? `Recording ${takeId} with live microphone (DOM overlays hidden from capture)`
-          : `Recording ${takeId} (video only)`,
-        { kind: "ok" },
-      );
-      apiState.reload();
+      await startManualRecordingRun({
+        project: data.project,
+        micId,
+        onRefreshMics: () => void refreshMics(),
+        onReload: () => apiState.reload(),
+      });
     } catch (e) {
-      await stopLocalMic({ flushUploads: false });
-      if (audioCtx) await audioCtx.close().catch(() => {});
-      if (stream) {
-        for (const t of stream.getTracks()) t.stop();
-      }
-      if (serverStartedTakeId) {
-        // Roll back server capture cleanly if MediaRecorder startup threw after server start.
-        await post("/api/presenter-record-stop", {
-          project: data.project,
-          takeId: serverStartedTakeId,
-        }).catch(() => {});
-      }
       errorToast(e, "start manual recording");
-      apiState.reload();
-    } finally {
-      setRecBusy(false);
     }
   };
 
   const stopManualRecording = async () => {
     if (!data?.active) return;
-    const serverTakeId = data.recording?.takeId;
-    if (serverTakeId && localRecTakeId && serverTakeId !== localRecTakeId) {
-      toast("Active recording belongs to a different take — refreshing state", { kind: "warn" });
-      apiState.reload();
-      return;
-    }
-    if (serverTakeId && !localRecTakeId) {
-      toast(
-        "This recording's microphone is owned by another Companion window — stop it from that window so mic audio flushes cleanly",
-        { kind: "warn" },
-      );
-      return;
-    }
-    setRecBusy(true);
     try {
-      const { uploadError } = await stopLocalMic({ flushUploads: true });
-      const res = await post("/api/presenter-record-stop", {
+      await stopManualRecordingRun({
         project: data.project,
-        ...(serverTakeId ? { takeId: serverTakeId } : {}),
+        serverTakeId: data.recording?.takeId,
+        onReload: () => apiState.reload(),
       });
-      const fin = res?.result;
-      if (fin) {
-        setLastManualTake({ ...fin, uploadError: uploadError ?? null });
-        if (uploadError) {
-          toast(
-            `${fin.takeId} saved with incomplete mic audio (${uploadError}) — review in Recording tab`,
-            { kind: "warn" },
-          );
-        } else if (fin.transcriptionStatus === "failed") {
-          toast(
-            `Saved ${fin.takeId} with mic audio, but local Whisper transcription failed (${fin.transcriptionError ?? "check uv"})`,
-            { kind: "warn" },
-          );
-        } else {
-          toast(
-            `Saved ${fin.takeId} (${(fin.durationMs / 1000).toFixed(1)} s, VO v${fin.voVersion}) — open Recording tab to review cuts & build edit`,
-            { kind: "ok" },
-          );
-        }
-      }
     } catch (e) {
       errorToast(e, "stop manual recording");
-    } finally {
-      apiState.reload();
-      setRecBusy(false);
+    }
+  };
+
+  const cancelOrphanedRecording = async () => {
+    if (!data?.active) return;
+    const takeId = data.recording?.takeId;
+    const ok = await confirmAsk({
+      title: `Cancel ${takeId ?? "recording"}?`,
+      text: "This aborts the active capture without saving a completed take.",
+      confirmLabel: "Cancel recording",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await abortRemoteRecordingRun({
+        project: data.project,
+        takeId,
+        onReload: () => apiState.reload(),
+      });
+    } catch (e) {
+      errorToast(e, "cancel manual recording");
     }
   };
 
@@ -781,7 +476,9 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     : null;
 
   const recButton = isRecording
-    ? html`<button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="record-stop" disabled=${recBusy || !ownsLocalRec} title=${ownsLocalRec ? "Stop recording and finalize take" : "Stop recording from the Companion window capturing the microphone"} onClick=${stopManualRecording}>● Stop & save (${fmtClock(recElapsedMs)})</button>`
+    ? ownsLocalRec
+      ? html`<button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="record-stop" disabled=${recBusy} onClick=${stopManualRecording}>● Stop & save (${fmtClock(recElapsedMs)})</button>`
+      : html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="record-cancel-remote" disabled=${recBusy} title="Abort an orphaned recording from another window without saving" onClick=${cancelOrphanedRecording}>Cancel ${data.recording?.takeId ?? "recording"}…</button>`
     : html`<button class="ds-btn ds-btn--primary ds-btn--sm" type="button" data-act="record-start" disabled=${recLocked || !data.browserActive} title=${data.browserActive ? "Record clean app screen + microphone into a standard take" : "Launch the app window first"} onClick=${startManualRecording}>${isFinalizing ? "Finalizing…" : isStarting ? "Starting…" : "● Record take"}</button>`;
 
   const uploadErrorBanner = audioUploadError
@@ -806,6 +503,8 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
           <span class="ds-small ds-muted">(${fmtClock(liveTotalMs)})</span>
           ${recButton}
           ${vuBar}
+          ${audioUploadError ? html`<span class="ds-badge" data-tone="err" data-audio-upload-error title=${audioUploadError}>Audio error</span>` : null}
+          ${lastManualTake && !isRecording ? html`<a class="ds-badge" data-tone=${lastManualTake.uploadError || lastManualTake.transcriptionStatus === "failed" ? "warn" : "ok"} data-manual-take-ready=${lastManualTake.takeId} href=${recTakeNum ? `#/recording/v${recTakeNum}` : "#/recording"} target=${popout ? "_blank" : undefined}>${lastManualTake.takeId} saved →</a>` : null}
         </div>
         <strong class="ds-small ds-presenter-ellip">${scene.title}</strong>
         <div class="ds-presenter-progress" aria-label="Deck progress"><span style=${`inline-size:${pct}%`}></span></div>

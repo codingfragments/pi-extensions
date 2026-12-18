@@ -27,6 +27,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { TakeAnalysis } from "../src/analysis/take.ts";
 import { annotationContext } from "../src/annotations/context.ts";
+import { writeAnnotations } from "../src/annotations/file.ts";
 import { resolveAnnotations } from "../src/annotations/resolve.ts";
 import type { AnnotationFile } from "../src/annotations/types.ts";
 import { defaultConfig } from "../src/config.ts";
@@ -40,6 +41,7 @@ import {
   totalCutMs,
   updateCutAt,
 } from "../src/panel/public/cut-trim-core.js";
+import { assertApprovable } from "../src/panel/version-actions.ts";
 import {
   buildRecordedVoArtifacts,
   canonicalizeSceneSpans,
@@ -51,8 +53,9 @@ import { readEvents } from "../src/recorder/events.ts";
 import { readLayout } from "../src/recorder/layout.ts";
 import { Runtime } from "../src/runtime.ts";
 import { writeStoryboard } from "../src/storyboard/store.ts";
+import { listTakes } from "../src/tools/take.ts";
 import { readManifest } from "../src/tts/synthesize.ts";
-import { readVo } from "../src/vo/store.ts";
+import { editVoSection, readVo, voVersions } from "../src/vo/store.ts";
 import { ensureProject } from "../src/workdir/layout.ts";
 import { acceptStage } from "../src/workdir/state.ts";
 
@@ -603,6 +606,24 @@ test(
       assert.equal(resolved.items.length, 2);
       assert.ok(resolved.items[0]?.box && resolved.items[0].box.w > 20);
 
+      // Put an approved annotation v1 for take-001 on the production line to verify cross-take draft compatibility (#4)!
+      const storedAnn1 = writeAnnotations(proj.dir, {
+        basedOn: { vo: 1 },
+        take: "take-001",
+        items: annFile.items,
+      });
+      acceptStage(proj.dir, "annotations", storedAnn1.version);
+
+      // Editing a recorded VO strips `kind: recorded` so the new copy is TTS-ready while v1 stays immutable (#8)!
+      const editedVo = editVoSection(
+        proj.dir,
+        1,
+        "01-overview",
+        "Revoiced overview [@emea-filtered] filtered to EMEA.",
+      );
+      assert.equal(readVo(proj.dir, 1)?.validated.script.kind, "recorded");
+      assert.equal(editedVo.validated.script.kind, undefined);
+
       // 9. Video-only (no mic) manual recording -> coupled edit -> Draft -> QA integrity passes cleanly!
       const s2Start = await apiPost("presenter-record-start", {
         project: "manual-e2e",
@@ -649,8 +670,18 @@ test(
         `video-only manual draft should have zero QA integrity blockers, got: ${JSON.stringify(qaItems)}`,
       );
 
-      // 10. Whisper failure preserves mic audio cleanly and reports transcriptionStatus = "failed"!
+      // 10. Provisional `status: "finalizing"` cannot be approved mid-transcription (#3), AND Whisper failure reports cleanly!
+      let releaseTranscribe!: () => void;
+      let reachedTranscribe!: () => void;
+      const enteredTranscribe = new Promise<void>((r) => {
+        reachedTranscribe = r;
+      });
+      const gateTranscribe = new Promise<void>((r) => {
+        releaseTranscribe = r;
+      });
       rt.presenterRecorder.transcribeSeam = async () => {
+        reachedTranscribe();
+        await gateTranscribe;
         throw new Error("simulated faster-whisper failure");
       };
       const s3Start = await apiPost("presenter-record-start", {
@@ -667,10 +698,29 @@ test(
         startedAtMs: Date.now(),
       });
       await page.waitForTimeout(400);
-      const s3Stop = await apiPost("presenter-record-stop", {
+      const stopPromise = apiPost("presenter-record-stop", {
         project: "manual-e2e",
         takeId: take3,
       });
+      try {
+        await Promise.race([
+          enteredTranscribe,
+          stopPromise.then(
+            () => {
+              throw new Error("stop finished before entering transcribeSeam");
+            },
+            (err) => {
+              throw err;
+            },
+          ),
+        ]);
+        const liveMeta3 = listTakes(proj.dir).find((t) => t.id === take3);
+        assert.equal(liveMeta3?.status, "finalizing");
+        assert.throws(() => assertApprovable(proj.dir, "recording", 3));
+      } finally {
+        releaseTranscribe();
+      }
+      const s3Stop = await stopPromise;
       const res3 = s3Stop.result as {
         hasAudio: boolean;
         voVersion: number;
@@ -682,6 +732,24 @@ test(
       assert.match(res3.transcriptionError ?? "", /simulated faster-whisper failure/);
       const manifest3 = readManifest(proj.dir, res3.voVersion);
       assert.deepEqual(manifest3?.models, ["whisper-failed"]);
+
+      // 10b. Explicit abort mode (`abort: true`) cancels without creating a completed take or consuming a VO version (#7)!
+      const voCountBeforeAbort = voVersions(proj.dir).length;
+      const abortStart = await apiPost("presenter-record-start", {
+        project: "manual-e2e",
+        viewport: { width: 1280, height: 720 },
+      });
+      const abortedTake = (abortStart.recording as { takeId: string }).takeId;
+      await page.waitForTimeout(250);
+      const abortedRes = await apiPost("presenter-record-stop", {
+        project: "manual-e2e",
+        takeId: abortedTake,
+        abort: true,
+        reason: "startup rollback test",
+      });
+      assert.equal(abortedRes.aborted, true);
+      assert.equal(voVersions(proj.dir).length, voCountBeforeAbort);
+      assert.equal(listTakes(proj.dir).find((t) => t.id === abortedTake)?.status, "failed");
 
       // 11. Real Companion browser UI with live WebAudio MediaStream: Record -> real MediaRecorder WebM/Opus chunks -> VU meter visible -> sidebar End session & Close app disabled -> Stop & save -> Recording tab Cut-Trim builds coupled edit!
       rt.presenterRecorder.transcribeSeam = async () => [{ w: "Live", s: 0.1, e: 0.4 }];
@@ -714,23 +782,30 @@ test(
         // Sidebar End session & Close app window MUST be disabled while recording!
         assert.equal(await uiPage.isDisabled('[data-act="presenter-stop"]'), true);
         assert.equal(await uiPage.isDisabled('[data-act="toggle-browser"]'), true);
-        await uiPage.waitForTimeout(1300); // let real MediaRecorder emit WebM/Opus chunk(s)
+        // Navigate away via hash route and return — mic stream & ownership MUST survive (#1)!
+        await uiPage.evaluate("window.location.hash = '#/recording'");
+        await uiPage.waitForTimeout(500);
+        await uiPage.evaluate("window.location.hash = '#/presenter'");
+        await uiPage.waitForSelector('[data-act="record-stop"]', { timeout: 5000 });
+        await uiPage.waitForSelector("[data-presenter-vu]", { timeout: 5000 });
+        assert.equal(await uiPage.isDisabled('[data-act="record-stop"]'), false);
+        await uiPage.waitForTimeout(1000); // let real MediaRecorder emit WebM/Opus chunk(s)
         await uiPage.click('[data-act="record-stop"]');
         await uiPage.waitForSelector("[data-manual-take-ready]", { timeout: 20_000 });
-        const take4 = await uiPage.getAttribute(
+        const take5 = await uiPage.getAttribute(
           "[data-manual-take-ready]",
           "data-manual-take-ready",
         );
-        assert.equal(take4, "take-004");
+        assert.equal(take5, "take-005");
         // Verify real WebM/Opus chunks were transcoded into mic.wav with hasAudio: true!
-        const meta4 = JSON.parse(
-          fs.readFileSync(path.join(proj.dir, "takes", "take-004", "take.json"), "utf8"),
+        const meta5 = JSON.parse(
+          fs.readFileSync(path.join(proj.dir, "takes", "take-005", "take.json"), "utf8"),
         ) as { hasAudio: boolean; status: string };
-        assert.equal(meta4.status, "ok");
-        assert.equal(meta4.hasAudio, true);
+        assert.equal(meta5.status, "ok");
+        assert.equal(meta5.hasAudio, true);
         // Navigate to Recording tab Cut-Trim UI and build coupled edit from the real button!
-        await uiPage.goto(`${panel.url}#/recording/v4`, { waitUntil: "domcontentloaded" });
-        await uiPage.waitForSelector('[data-manual-cut-trim="take-004"]', { timeout: 10_000 });
+        await uiPage.goto(`${panel.url}#/recording/v5`, { waitUntil: "domcontentloaded" });
+        await uiPage.waitForSelector('[data-manual-cut-trim="take-005"]', { timeout: 10_000 });
         await uiPage.click('[data-act="build-coupled-edit"]');
         await uiPage.waitForSelector("[data-coupled-edit-built]", { timeout: 20_000 });
       } finally {

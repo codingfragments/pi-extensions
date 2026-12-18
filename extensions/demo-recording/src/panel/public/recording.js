@@ -403,26 +403,26 @@ function ManualCutTrimPanel({ project, t, nowMs, onSeek, reload }) {
               ) => html`<div key=${i} class="ds-row-flex" style="flex-wrap:wrap;gap:var(--space-2);align-items:center" data-cut-row=${i}>
                 <span class="ds-small mono">Cut ${i + 1}</span>
                 <label class="ds-small">Start
-                  <input class="ds-input ds-cut-clock" aria-label=${`Cut ${i + 1} start`} value=${formatTrimClock(c.startMs)} onChange=${(
+                  <input class="ds-input ds-cut-clock" aria-label=${`Cut ${i + 1} start`} disabled=${busy} value=${formatTrimClock(c.startMs)} onChange=${(
                     e,
                   ) => {
                     const v = parseTrimClock(e.target.value);
                     if (v !== null) setCuts((prev) => updateCutAt(prev, i, { startMs: v }, dur));
                   }} />
                 </label>
-                <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="cut-start-now" onClick=${() => setCuts((prev) => updateCutAt(prev, i, { startMs: nowMs() }, dur))}>= playhead</button>
+                <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="cut-start-now" disabled=${busy} onClick=${() => setCuts((prev) => updateCutAt(prev, i, { startMs: nowMs() }, dur))}>= playhead</button>
                 <label class="ds-small">End
-                  <input class="ds-input ds-cut-clock" aria-label=${`Cut ${i + 1} end`} value=${formatTrimClock(c.endMs)} onChange=${(
+                  <input class="ds-input ds-cut-clock" aria-label=${`Cut ${i + 1} end`} disabled=${busy} value=${formatTrimClock(c.endMs)} onChange=${(
                     e,
                   ) => {
                     const v = parseTrimClock(e.target.value);
                     if (v !== null) setCuts((prev) => updateCutAt(prev, i, { endMs: v }, dur));
                   }} />
                 </label>
-                <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="cut-end-now" onClick=${() => setCuts((prev) => updateCutAt(prev, i, { endMs: nowMs() }, dur))}>= playhead</button>
-                <input class="ds-input ds-cut-note" placeholder="Note (optional)" aria-label=${`Cut ${i + 1} note`} value=${c.note ?? ""} onChange=${(e) => setCuts((prev) => updateCutAt(prev, i, { note: e.target.value }, dur))} />
+                <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="cut-end-now" disabled=${busy} onClick=${() => setCuts((prev) => updateCutAt(prev, i, { endMs: nowMs() }, dur))}>= playhead</button>
+                <input class="ds-input ds-cut-note" placeholder="Note (optional)" aria-label=${`Cut ${i + 1} note`} disabled=${busy} value=${c.note ?? ""} onChange=${(e) => setCuts((prev) => updateCutAt(prev, i, { note: e.target.value }, dur))} />
                 <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" onClick=${() => onSeek(c.startMs)}>Preview</button>
-                <button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="cut-remove" onClick=${() => setCuts((prev) => removeCutAt(prev, i))}>Remove</button>
+                <button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="cut-remove" disabled=${busy} onClick=${() => setCuts((prev) => removeCutAt(prev, i))}>Remove</button>
               </div>`,
             )}
           </div>`
@@ -430,8 +430,8 @@ function ManualCutTrimPanel({ project, t, nowMs, onSeek, reload }) {
     }
 
     <div class="ds-row-flex" style="flex-wrap:wrap;gap:var(--space-2);align-items:center">
-      <button class="ds-btn ds-btn--sm" type="button" data-act="add-cut-range" onClick=${() => setCuts((prev) => addCutAround(prev, nowMs(), dur, "retake"))}>+ Add cut around playhead</button>
-      ${cuts.length ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="clear-cuts" onClick=${() => setCuts([])}>Clear all cuts</button>` : null}
+      <button class="ds-btn ds-btn--sm" type="button" data-act="add-cut-range" disabled=${busy} onClick=${() => setCuts((prev) => addCutAround(prev, nowMs(), dur, "retake"))}>+ Add cut around playhead</button>
+      ${cuts.length ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="clear-cuts" disabled=${busy} onClick=${() => setCuts([])}>Clear all cuts</button>` : null}
       <span class="ds-grow"></span>
       <button class="ds-btn ds-btn--primary" type="button" data-act="build-coupled-edit" disabled=${busy || !m.voVersion} onClick=${buildEdit}>${busy ? "Building edit & draft…" : "Build coupled edit & draft"}</button>
     </div>

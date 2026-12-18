@@ -116,6 +116,7 @@ export function assertApprovable(projectDir: string, stage: Stage, version: numb
   }
   if (stage === "storyboard" && !readStoryboard(projectDir, version))
     throw new Error(`storyboard v${version} does not exist`);
+  if (stage === "recording") assertTakeComplete(projectDir, version);
   if (stage === "vo") {
     const vo = readVo(projectDir, version);
     if (!vo) throw new Error(`voice-over v${version} does not exist`);

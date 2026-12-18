@@ -84,7 +84,13 @@ export const LAYOUT_SCRIPT = `(() => {
   };
   const out = [];
   for (const el of document.body.querySelectorAll("*")) {
-    if (el.id === "__demo_rec_cursor" || el.closest("#__demo_rec_cursor")) continue;
+    if (
+      el.id === "__demo_rec_cursor" ||
+      el.closest("#__demo_rec_cursor") ||
+      el.id === "__demo_rec_presenter_overlay__" ||
+      el.closest("#__demo_rec_presenter_overlay__")
+    )
+      continue;
     if (["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "PATH"].includes(el.tagName.toUpperCase())) continue;
     const role = roleOf(el);
     const text = ownText(el);

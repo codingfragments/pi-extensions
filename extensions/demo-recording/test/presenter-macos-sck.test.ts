@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -294,115 +294,120 @@ test("doctor reports macOS native capture status accurately via sckProbe", async
   }
 });
 
-test("PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4 + app-audio mix) and auto-falls back to CDP on startup failure", async () => {
-  const pw = await import("playwright").catch(() => undefined);
-  if (!pw || !fs.existsSync(pw.chromium.executablePath())) return;
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-sck-e2e-"));
-  const cfg = defaultConfig(tmp);
-  cfg.root = path.join(tmp, "root");
-  cfg.fps = 15;
-  cfg.output = { width: 960, height: 540 };
-  const browser = await pw.chromium.launch({ headless: true });
-  try {
-    const proj = ensureProject(cfg.root, {
-      project: "sck-e2e",
-      appName: "SckApp",
-      appUrl: "http://127.0.0.1:9",
-    });
-    writeStoryboard(
-      proj.dir,
-      `title: "SCK E2E"\nstart_url: "/"\nscenes:\n  - id: 01-main\n    title: "Main"\n    goal: "Show main"\n    steps:\n      - do: click\n        target: { role: button, name: "Go" }\n        mark: go-clicked\n`,
-    );
-    const deck = buildPresenterDeck(proj.dir, {
-      appDir: path.join(cfg.root, "apps", "sckapp"),
-      storyboardVersion: 1,
-      projectSlug: "sck-e2e",
-    });
-    const session = new PresenterSession({ projectDir: proj.dir, deck });
-    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
-    await page.setContent("<html><body><h1>SCK Test</h1><button>Go</button></body></html>");
+const hasFfmpeg = spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0;
 
-    // Prepare a genuinely SPARSE VFR H.264 MP4 (frames ONLY at t=0s and t=4s, mimicking a 4s static screen!)
-    // plus a 48 kHz WAV app-audio fixture so we verify CFR normalization + coupled cut inside the static period!
-    const png0 = path.join(tmp, "f0.png");
-    const png1 = path.join(tmp, "f1.png");
-    await ffmpeg(["-f", "lavfi", "-i", "color=c=navy:s=1280x720:d=0.1", "-frames:v", "1", png0]);
-    await ffmpeg(["-f", "lavfi", "-i", "color=c=teal:s=1280x720:d=0.1", "-frames:v", "1", png1]);
-    const ffconcat = path.join(tmp, "vfr.ffconcat");
-    fs.writeFileSync(
-      ffconcat,
-      `ffconcat version 1.0\nfile '${png0}'\nduration 4.0\nfile '${png1}'\nduration 0.1\nfile '${png1}'\n`,
-    );
-    const fixtureMp4 = path.join(tmp, "fixture-vfr.mp4");
-    const fixtureAppWav = path.join(tmp, "fixture-app.wav");
-    await ffmpeg([
-      "-f",
-      "concat",
-      "-safe",
-      "0",
-      "-i",
-      ffconcat,
-      "-fps_mode",
-      "vfr",
-      "-c:v",
-      "libx264",
-      "-pix_fmt",
-      "yuv420p",
-      fixtureMp4,
-    ]);
-    await ffmpeg([
-      "-f",
-      "lavfi",
-      "-i",
-      "sine=frequency=520:duration=3.5",
-      "-ac",
-      "1",
-      "-ar",
-      "48000",
-      "-c:a",
-      "pcm_s16le",
-      fixtureAppWav,
-    ]);
+test(
+  "PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4 + app-audio mix) and auto-falls back to CDP on startup failure",
+  { skip: !hasFfmpeg && "needs ffmpeg" },
+  async () => {
+    const pw = await import("playwright").catch(() => undefined);
+    if (!pw || !fs.existsSync(pw.chromium.executablePath())) return;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-sck-e2e-"));
+    const cfg = defaultConfig(tmp);
+    cfg.root = path.join(tmp, "root");
+    cfg.fps = 15;
+    cfg.output = { width: 960, height: 540 };
+    const browser = await pw.chromium.launch({ headless: true });
+    try {
+      const proj = ensureProject(cfg.root, {
+        project: "sck-e2e",
+        appName: "SckApp",
+        appUrl: "http://127.0.0.1:9",
+      });
+      writeStoryboard(
+        proj.dir,
+        `title: "SCK E2E"\nstart_url: "/"\nscenes:\n  - id: 01-main\n    title: "Main"\n    goal: "Show main"\n    steps:\n      - do: click\n        target: { role: button, name: "Go" }\n        mark: go-clicked\n`,
+      );
+      const deck = buildPresenterDeck(proj.dir, {
+        appDir: path.join(cfg.root, "apps", "sckapp"),
+        storyboardVersion: 1,
+        projectSlug: "sck-e2e",
+      });
+      const session = new PresenterSession({ projectDir: proj.dir, deck });
+      const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+      await page.setContent("<html><body><h1>SCK Test</h1><button>Go</button></body></html>");
 
-    const recorder = new PresenterRecorderManager();
-    const grantedProbe = () => ({
-      available: true,
-      screenRecordingGranted: true,
-      osVersion: "15.2.0",
-    });
+      // Prepare a genuinely SPARSE VFR H.264 MP4 (frames ONLY at t=0s and t=4s, mimicking a 4s static screen!)
+      // plus a 48 kHz WAV app-audio fixture so we verify CFR normalization + coupled cut inside the static period!
+      const png0 = path.join(tmp, "f0.png");
+      const png1 = path.join(tmp, "f1.png");
+      await ffmpeg(["-f", "lavfi", "-i", "color=c=navy:s=1280x720:d=0.1", "-frames:v", "1", png0]);
+      await ffmpeg(["-f", "lavfi", "-i", "color=c=teal:s=1280x720:d=0.1", "-frames:v", "1", png1]);
+      const ffconcat = path.join(tmp, "vfr.ffconcat");
+      fs.writeFileSync(
+        ffconcat,
+        `ffconcat version 1.0\nfile '${png0}'\nduration 4.0\nfile '${png1}'\nduration 0.1\nfile '${png1}'\n`,
+      );
+      const fixtureMp4 = path.join(tmp, "fixture-vfr.mp4");
+      const fixtureAppWav = path.join(tmp, "fixture-app.wav");
+      await ffmpeg([
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        ffconcat,
+        "-fps_mode",
+        "vfr",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        fixtureMp4,
+      ]);
+      await ffmpeg([
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=520:duration=3.5",
+        "-ac",
+        "1",
+        "-ar",
+        "48000",
+        "-c:a",
+        "pcm_s16le",
+        fixtureAppWav,
+      ]);
 
-    // 1. Happy path: backend "auto" selects ScreenCaptureKit, mixes app-audio, produces valid coupled edit!
-    const st = await recorder.start({
-      projectDir: proj.dir,
-      session,
-      page,
-      config: cfg,
-      backend: "auto",
-      headed: true,
-      chromiumPid: 9999,
-      captureAppAudio: true,
-      windowMetrics: {
-        screenX: 50,
-        screenY: 50,
-        outerWidth: 1280,
-        outerHeight: 800,
-        innerWidth: 1280,
-        innerHeight: 720,
-        dpr: 1,
-      },
-      probeSck: grantedProbe,
-      transcribe: async () => [{ w: "Hello", s: 0.2, e: 0.6 }],
-      sckSpawnOverride: (cliArgs) => {
-        const outIdx = cliArgs.indexOf("--out");
-        const audioIdx = cliArgs.indexOf("--app-audio");
-        const outPath = cliArgs[outIdx + 1] as string;
-        const appAudioPath = audioIdx >= 0 ? (cliArgs[audioIdx + 1] as string) : "";
-        const t0 = Date.now();
-        return spawn(
-          process.execPath,
-          [
-            "-e",
-            `const fs = require("node:fs");
+      const recorder = new PresenterRecorderManager();
+      const grantedProbe = () => ({
+        available: true,
+        screenRecordingGranted: true,
+        osVersion: "15.2.0",
+      });
+
+      // 1. Happy path: backend "auto" selects ScreenCaptureKit, mixes app-audio, produces valid coupled edit!
+      const st = await recorder.start({
+        projectDir: proj.dir,
+        session,
+        page,
+        config: cfg,
+        backend: "auto",
+        headed: true,
+        chromiumPid: 9999,
+        captureAppAudio: true,
+        windowMetrics: {
+          screenX: 50,
+          screenY: 50,
+          outerWidth: 1280,
+          outerHeight: 800,
+          innerWidth: 1280,
+          innerHeight: 720,
+          dpr: 1,
+        },
+        probeSck: grantedProbe,
+        transcribe: async () => [{ w: "Hello", s: 0.2, e: 0.6 }],
+        sckSpawnOverride: (cliArgs) => {
+          const outIdx = cliArgs.indexOf("--out");
+          const audioIdx = cliArgs.indexOf("--app-audio");
+          const outPath = cliArgs[outIdx + 1] as string;
+          const appAudioPath = audioIdx >= 0 ? (cliArgs[audioIdx + 1] as string) : "";
+          const t0 = Date.now();
+          return spawn(
+            process.execPath,
+            [
+              "-e",
+              `const fs = require("node:fs");
                fs.copyFileSync(${JSON.stringify(fixtureMp4)}, ${JSON.stringify(outPath)});
                if (${JSON.stringify(appAudioPath)}) fs.copyFileSync(${JSON.stringify(fixtureAppWav)}, ${JSON.stringify(appAudioPath)});
                process.stdout.write("READY ${t0} 1280 720\\n");
@@ -412,130 +417,131 @@ test("PresenterRecorderManager wires ScreenCaptureKit backend (mocked native MP4
                    process.exit(0);
                  }
                });`,
-          ],
-          { stdio: ["pipe", "pipe", "pipe"] },
-        );
-      },
-    });
-    assert.equal(st.backend, "screencapturekit");
-    const fin = await recorder.stop();
-    assert.equal(fin.backend, "screencapturekit");
-    assert.equal(fin.hasAudio, true);
-    const meta1 = JSON.parse(fs.readFileSync(path.join(fin.takeDir, "take.json"), "utf8")) as {
-      captureBackend: string;
-      mixedAppAudio: boolean;
-      status: string;
-    };
-    assert.equal(meta1.captureBackend, "screencapturekit");
-    assert.equal(meta1.mixedAppAudio, true);
-    assert.equal(meta1.status, "ok");
+            ],
+            { stdio: ["pipe", "pipe", "pipe"] },
+          );
+        },
+      });
+      assert.equal(st.backend, "screencapturekit");
+      const fin = await recorder.stop();
+      assert.equal(fin.backend, "screencapturekit");
+      assert.equal(fin.hasAudio, true);
+      const meta1 = JSON.parse(fs.readFileSync(path.join(fin.takeDir, "take.json"), "utf8")) as {
+        captureBackend: string;
+        mixedAppAudio: boolean;
+        status: string;
+      };
+      assert.equal(meta1.captureBackend, "screencapturekit");
+      assert.equal(meta1.mixedAppAudio, true);
+      assert.equal(meta1.status, "ok");
 
-    // Build coupled edit WITH A CUT INSIDE THE 0..4s STATIC PERIOD ([1000..2000]) AND ACTUALLY RENDER DRAFT!
-    const editRes = await buildManualTakeEdit({
-      projectDir: proj.dir,
-      config: cfg,
-      takeId: fin.takeId,
-      cuts: [{ startMs: 1000, endMs: 2000, note: "cut inside static period" }],
-      renderDraft: true,
-    });
-    assert.equal(editRes.timeline.coupled, true);
-    assert.equal(editRes.timeline.totals.fullMs, 3000);
-    assert.ok(editRes.draft);
-    const v0 = editRes.draft.variants[0];
-    assert.ok(v0);
-    const draftMp4 = path.join(proj.dir, v0.dir, v0.files.full);
-    assert.ok(fs.existsSync(draftMp4));
-    // Verify CFR raw.mp4 is exact 4.0s AND has dense decoded video frames (~60 frames at 15 fps)!
-    const countVideoFrames = async (file: string): Promise<number> => {
-      const { stdout } = await run("ffprobe", [
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-count_frames",
-        "-show_entries",
-        "stream=nb_read_frames",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        file,
-      ]);
-      return Number.parseInt(stdout.trim(), 10);
-    };
-    const rawPath = path.join(fin.takeDir, "raw.mp4");
-    const rawProbed = await ffprobe(rawPath);
-    assert.ok(
-      rawProbed.duration >= 3.85 && rawProbed.duration <= 4.15,
-      `expected CFR raw.mp4 ~4.0s, got ${rawProbed.duration}s`,
-    );
-    const rawFrames = await countVideoFrames(rawPath);
-    assert.ok(
-      rawFrames >= 55 && rawFrames <= 65,
-      `expected ~60 CFR frames in 4.0s@15fps raw.mp4 (not sparse VFR), got ${rawFrames}`,
-    );
-    const probed = await ffprobe(draftMp4);
-    // Neutral brand title card (~3.3s) + 3.0s retained coupled footage = ~6.3s (1.0s excised from 4.0s static period!)
-    assert.ok(
-      probed.duration >= 5.5 && probed.duration <= 7.0,
-      `expected rendered draft ~6.3s (title card + 3.0s cut from 4.0s sparse VFR), got ${probed.duration}s`,
-    );
-    const draftFrames = await countVideoFrames(draftMp4);
-    assert.ok(
-      draftFrames >= 80 && draftFrames <= 110,
-      `expected ~95 decoded video frames in ~6.3s@15fps draft MP4, got ${draftFrames}`,
-    );
+      // Build coupled edit WITH A CUT INSIDE THE 0..4s STATIC PERIOD ([1000..2000]) AND ACTUALLY RENDER DRAFT!
+      const editRes = await buildManualTakeEdit({
+        projectDir: proj.dir,
+        config: cfg,
+        takeId: fin.takeId,
+        cuts: [{ startMs: 1000, endMs: 2000, note: "cut inside static period" }],
+        renderDraft: true,
+      });
+      assert.equal(editRes.timeline.coupled, true);
+      assert.equal(editRes.timeline.totals.fullMs, 3000);
+      assert.ok(editRes.draft);
+      const v0 = editRes.draft.variants[0];
+      assert.ok(v0);
+      const draftMp4 = path.join(proj.dir, v0.dir, v0.files.full);
+      assert.ok(fs.existsSync(draftMp4));
+      // Verify CFR raw.mp4 is exact 4.0s AND has dense decoded video frames (~60 frames at 15 fps)!
+      const countVideoFrames = async (file: string): Promise<number> => {
+        const { stdout } = await run("ffprobe", [
+          "-v",
+          "error",
+          "-select_streams",
+          "v:0",
+          "-count_frames",
+          "-show_entries",
+          "stream=nb_read_frames",
+          "-of",
+          "default=noprint_wrappers=1:nokey=1",
+          file,
+        ]);
+        return Number.parseInt(stdout.trim(), 10);
+      };
+      const rawPath = path.join(fin.takeDir, "raw.mp4");
+      const rawProbed = await ffprobe(rawPath);
+      assert.ok(
+        rawProbed.duration >= 3.85 && rawProbed.duration <= 4.15,
+        `expected CFR raw.mp4 ~4.0s, got ${rawProbed.duration}s`,
+      );
+      const rawFrames = await countVideoFrames(rawPath);
+      assert.ok(
+        rawFrames >= 55 && rawFrames <= 65,
+        `expected ~60 CFR frames in 4.0s@15fps raw.mp4 (not sparse VFR), got ${rawFrames}`,
+      );
+      const probed = await ffprobe(draftMp4);
+      // Neutral brand title card (~3.3s) + 3.0s retained coupled footage = ~6.3s (1.0s excised from 4.0s static period!)
+      assert.ok(
+        probed.duration >= 5.5 && probed.duration <= 7.0,
+        `expected rendered draft ~6.3s (title card + 3.0s cut from 4.0s sparse VFR), got ${probed.duration}s`,
+      );
+      const draftFrames = await countVideoFrames(draftMp4);
+      assert.ok(
+        draftFrames >= 80 && draftFrames <= 110,
+        `expected ~95 decoded video frames in ~6.3s@15fps draft MP4, got ${draftFrames}`,
+      );
 
-    // 2. Runtime auto-fallback: SCK helper crashes at startup -> `auto` falls back cleanly to CDP!
-    const st2 = await recorder.start({
-      projectDir: proj.dir,
-      session,
-      page,
-      config: cfg,
-      backend: "auto",
-      headed: true,
-      chromiumPid: 9999,
-      windowMetrics: {
-        screenX: 50,
-        screenY: 50,
-        outerWidth: 1280,
-        outerHeight: 800,
-        innerWidth: 1280,
-        innerHeight: 720,
-        dpr: 1,
-      },
-      probeSck: grantedProbe,
-      sckSpawnOverride: () =>
-        spawn(
-          process.execPath,
-          ["-e", 'process.stderr.write("window minimized\\n"); process.exit(1);'],
-          {
-            stdio: ["pipe", "pipe", "pipe"],
-          },
-        ),
-    });
-    assert.equal(st2.backend, "cdp");
-    assert.match(st2.fallbackReason ?? "", /window minimized/);
-    await recorder.abort("test done");
+      // 2. Runtime auto-fallback: SCK helper crashes at startup -> `auto` falls back cleanly to CDP!
+      const st2 = await recorder.start({
+        projectDir: proj.dir,
+        session,
+        page,
+        config: cfg,
+        backend: "auto",
+        headed: true,
+        chromiumPid: 9999,
+        windowMetrics: {
+          screenX: 50,
+          screenY: 50,
+          outerWidth: 1280,
+          outerHeight: 800,
+          innerWidth: 1280,
+          innerHeight: 720,
+          dpr: 1,
+        },
+        probeSck: grantedProbe,
+        sckSpawnOverride: () =>
+          spawn(
+            process.execPath,
+            ["-e", 'process.stderr.write("window minimized\\n"); process.exit(1);'],
+            {
+              stdio: ["pipe", "pipe", "pipe"],
+            },
+          ),
+      });
+      assert.equal(st2.backend, "cdp");
+      assert.match(st2.fallbackReason ?? "", /window minimized/);
+      await recorder.abort("test done");
 
-    // 3. Missing windowMetrics under explicit `screencapturekit` refuses instead of fabricating chrome=0!
-    await assert.rejects(
-      () =>
-        recorder.start({
-          projectDir: proj.dir,
-          session,
-          page,
-          config: cfg,
-          backend: "screencapturekit",
-          headed: true,
-          chromiumPid: 9999,
-          probeSck: grantedProbe,
-        }),
-      /could not measure Chromium outer window bounds/,
-    );
-  } finally {
-    await browser.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
+      // 3. Missing windowMetrics under explicit `screencapturekit` refuses instead of fabricating chrome=0!
+      await assert.rejects(
+        () =>
+          recorder.start({
+            projectDir: proj.dir,
+            session,
+            page,
+            config: cfg,
+            backend: "screencapturekit",
+            headed: true,
+            chromiumPid: 9999,
+            probeSck: grantedProbe,
+          }),
+        /could not measure Chromium outer window bounds/,
+      );
+    } finally {
+      await browser.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  },
+);
 
 test(
   "ScreenCaptureKit Swift helper compiles cleanly and answers --check non-intrusively (Darwin only)",

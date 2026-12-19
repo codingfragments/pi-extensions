@@ -17,17 +17,19 @@ import type { BrowserContext, Page } from "playwright";
 import { hasState, statePath } from "../auth/session.ts";
 import { type BoundedBrowser, launchBounded } from "../browser/bounded.ts";
 import { type Policy, loadPolicy } from "../browser/safety.ts";
+import type { Box } from "../recorder/events.ts";
 import { readStoryboard } from "../storyboard/store.ts";
 import type { Storyboard } from "../storyboard/types.ts";
 import { appDir } from "../workdir/layout.ts";
 import { type DriveCueResult, driveCueSteps, evaluatePresenterNavSafety } from "./driver.ts";
+import type { PresenterCue } from "./model.ts";
 import { PresenterFollowObserver } from "./observer.ts";
 import {
   clearPresenterOverlay,
   paintPresenterOverlay,
   resolvePresenterTargetBox,
 } from "./overlay.ts";
-import type { PresenterManager, PresenterSession } from "./session.ts";
+import type { PresenterManager, PresenterSession, PresenterStateSnapshot } from "./session.ts";
 
 export interface LaunchPresenterBrowserOptions {
   root: string;
@@ -41,6 +43,12 @@ export interface LaunchPresenterBrowserOptions {
   cooldownMs?: number;
   pollMs?: number;
   onClosed?: () => void;
+  /** Return true while a manual recording is active so DOM overlays are NEVER painted into the captured page. */
+  suppressDomOverlay?: () => boolean;
+  /** Invoked whenever a target box is resolved for the active cue (used by the manual recorder). */
+  onTargetBox?: (sceneId: string, cue: PresenterCue, box: Box) => void;
+  /** Invoked when Follow observer auto-advances to a new cue/scene (used by the manual recorder). */
+  onObserverAdvance?: (snap: PresenterStateSnapshot) => void;
 }
 
 async function teardownHandles(
@@ -93,6 +101,9 @@ export class PresenterBrowserManager {
   private drivingOpId = 0;
   private activeDriveOp = 0;
   private closing = false;
+  private suppressDomOverlay: (() => boolean) | undefined;
+  private onTargetBox: ((sceneId: string, cue: PresenterCue, box: Box) => void) | undefined;
+  private onObserverAdvance: ((snap: PresenterStateSnapshot) => void) | undefined;
 
   isOpen(): boolean {
     return Boolean(this.page && !this.page.isClosed() && this.bounded);
@@ -166,11 +177,12 @@ export class PresenterBrowserManager {
           const s = opts.manager.active();
           if (!s || s !== opts.session) return;
           try {
-            opts.manager.navigate("goto_cue", {
+            const nextSnap = opts.manager.navigate("goto_cue", {
               source: "observer",
               globalCueIndex: targetIdx,
               undoReason: reason,
             });
+            this.onObserverAdvance?.(nextSnap);
             void this.syncOverlay();
           } catch {
             // session stopped concurrently
@@ -197,6 +209,9 @@ export class PresenterBrowserManager {
       this.appBaseUrl = baseUrl;
       this.accentColor = opts.accentColor;
       this.settleMaxMs = opts.settleMaxMs ?? 2500;
+      this.suppressDomOverlay = opts.suppressDomOverlay;
+      this.onTargetBox = opts.onTargetBox;
+      this.onObserverAdvance = opts.onObserverAdvance;
       this.closing = false;
 
       let handledClose = false;
@@ -245,6 +260,23 @@ export class PresenterBrowserManager {
   }
 
   /**
+   * Invalidate any in-flight overlay resolution, remove any live DOM overlay host, and verify
+   * zero overlay DOM nodes remain before capture starts (Item 36b).
+   */
+  async prepareCleanCapture(): Promise<void> {
+    this.overlayGen += 1;
+    const page = this.page;
+    if (!page || page.isClosed()) return;
+    await clearPresenterOverlay(page);
+    const remaining = await page.evaluate(
+      "Boolean(document.getElementById('__demo_rec_presenter_overlay__'))",
+    );
+    if (remaining) {
+      throw new Error("failed to clear presenter DOM overlay before starting capture");
+    }
+  }
+
+  /**
    * Resolve & record visible target geometry INDEPENDENTLY of overlay visibility, and
    * paint ONLY when `overlays === true` (strictly clear when `false`), protected by
    * `overlayGen` & `browserGen` so out-of-order async resolutions never paint stale overlays!
@@ -260,9 +292,10 @@ export class PresenterBrowserManager {
 
     const snap = session.snapshot();
     const targetCue = snap.currentCue;
-    const wantOverlay = snap.overlays;
+    const suppressed = this.suppressDomOverlay?.() === true;
+    const wantOverlay = snap.overlays && !suppressed;
 
-    // Immediately clear any existing overlay when OFF so the DOM is clean without waiting for resolution
+    // Immediately clear any existing overlay when OFF or suppressed during recording so the DOM is 100% clean
     if (!wantOverlay) {
       await clearPresenterOverlay(page);
       if (!recordGeometry) return;
@@ -288,9 +321,11 @@ export class PresenterBrowserManager {
       } catch {
         // session stopped
       }
+      this.onTargetBox?.(fresh.currentScene.id, targetCue, box);
     }
-    // Paint directly using the already-resolved box (no second async lookup!) or clear cleanly
-    if (fresh.overlays && box) {
+    // Paint directly using the already-resolved box ONLY when overlays are ON and NOT suppressed by recording
+    const allowPaint = fresh.overlays && this.suppressDomOverlay?.() !== true;
+    if (allowPaint && box) {
       const label = targetCue.emphasis || (targetCue.mark ? `@${targetCue.mark}` : targetCue.title);
       await paintPresenterOverlay(page, { box, label, accent: this.accentColor });
     } else {

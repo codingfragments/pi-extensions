@@ -23,6 +23,8 @@ export interface TakeInfo {
   storyboardVersion: number;
   durationMs?: number;
   startedAt?: string;
+  /** `"manual"` for Live Presenter recorded takes; omitted/`"automated"` for runner takes. */
+  source?: string;
 }
 
 export function listTakes(projectDir: string): TakeInfo[] {
@@ -43,6 +45,7 @@ export function listTakes(projectDir: string): TakeInfo[] {
         storyboardVersion: m.storyboardVersion,
         durationMs: m.durationMs,
         startedAt: m.startedAt,
+        ...(typeof m.source === "string" ? { source: m.source } : {}),
       });
     } catch {
       // ignore corrupt take.json so one damaged take never breaks the list

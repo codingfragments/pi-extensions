@@ -6,7 +6,15 @@
 //     zoomable reference screenshot, collapsible VO script, cut-marker logger & hotkeys drawer.
 import { html, useEffect, useRef, useState } from "/vendor/preact-htm.module.js";
 import { copyText, media, post, useApi } from "./core.js";
-import { errorToast, toast } from "./dialog.js";
+import { confirmAsk, errorToast, toast } from "./dialog.js";
+import {
+  abortRemoteRecordingRun,
+  getMicSnapshot,
+  startManualRecordingRun,
+  stopManualRecordingRun,
+  subscribeMicStore,
+  syncMicStoreWithServer,
+} from "./presenter-mic-store.js";
 
 const STRIP_MIN_WIDTH = 800;
 const STRIP_FEATURES = "popup=yes,width=1400,height=175,resizable=yes";
@@ -70,11 +78,23 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
   const [canStripHere, setCanStripHere] = useState(() => window.innerWidth >= STRIP_MIN_WIDTH);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
+  const [mics, setMics] = useState([]);
+  const [micId, setMicId] = useState("default");
+  const [micSnap, setMicSnap] = useState(() => getMicSnapshot());
   const [showScript, setShowScript] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [cutNote, setCutNote] = useState("");
   const dataRef = useRef(data);
   dataRef.current = data;
+
+  useEffect(() => {
+    setMicSnap(getMicSnapshot());
+    return subscribeMicStore(setMicSnap);
+  }, []);
+
+  useEffect(() => {
+    syncMicStoreWithServer(data);
+  }, [data?.active, data?.recording?.state, data?.recording?.takeId]);
 
   useEffect(() => {
     const sync = () => {
@@ -86,13 +106,101 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
     return () => window.removeEventListener("resize", sync);
   }, [layoutPref]);
 
-  // Smooth 500 ms live timer tick while unpaused
+  // Smooth 500 ms live timer tick while unpaused or actively recording
+  const isRecording = data?.recording?.state === "recording";
+  const isStarting = data?.recording?.state === "starting" || micSnap.starting;
+  const isFinalizing = data?.recording?.state === "finalizing" || micSnap.stopping;
+  const recBusy = micSnap.starting || micSnap.stopping;
+  const recLocked = isRecording || isStarting || isFinalizing || recBusy;
+  const ownsLocalRec = Boolean(
+    micSnap.takeId && (!data?.recording?.takeId || data.recording.takeId === micSnap.takeId),
+  );
+  const localMicActive = micSnap.micActive;
+  const vuLevel = micSnap.vuLevel;
+  const audioUploadError = micSnap.uploadError;
+  const lastManualTake = micSnap.lastManualTake;
+
   useEffect(() => {
-    if (!data?.active || data.paused) return undefined;
+    if (!data?.active || (data.paused && !isRecording)) return undefined;
     setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 500);
     return () => clearInterval(id);
-  }, [data?.active, data?.paused, data?.snapshotAt]);
+  }, [data?.active, data?.paused, data?.snapshotAt, isRecording]);
+
+  // Discover available audio input devices (best-effort; labels populate once mic permission is granted).
+  const refreshMics = async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const inputs = list
+        .filter((d) => d.kind === "audioinput")
+        .map((d, idx) => ({ id: d.deviceId, label: d.label || `Microphone ${idx + 1}` }));
+      setMics(inputs);
+    } catch {
+      // ignore if permissions API blocks enumeration
+    }
+  };
+
+  useEffect(() => {
+    void refreshMics();
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return undefined;
+    md.addEventListener("devicechange", refreshMics);
+    return () => md.removeEventListener("devicechange", refreshMics);
+  }, []);
+
+  const startManualRecording = async () => {
+    if (!data?.active) return;
+    if (!data.browserActive) {
+      toast("Launch the app window first before starting a recording", { kind: "warn" });
+      return;
+    }
+    try {
+      await startManualRecordingRun({
+        project: data.project,
+        runId: data.runId,
+        micId,
+        onRefreshMics: () => void refreshMics(),
+        onReload: () => apiState.reload(),
+      });
+    } catch (e) {
+      errorToast(e, "start manual recording");
+    }
+  };
+
+  const stopManualRecording = async () => {
+    if (!data?.active) return;
+    try {
+      await stopManualRecordingRun({
+        project: data.project,
+        serverTakeId: data.recording?.takeId,
+        onReload: () => apiState.reload(),
+      });
+    } catch (e) {
+      errorToast(e, "stop manual recording");
+    }
+  };
+
+  const cancelOrphanedRecording = async () => {
+    if (!data?.active) return;
+    const takeId = data.recording?.takeId;
+    const ok = await confirmAsk({
+      title: `Cancel ${takeId ?? "recording"}?`,
+      text: "This aborts the active capture without saving a completed take.",
+      confirmLabel: "Cancel recording",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await abortRemoteRecordingRun({
+        project: data.project,
+        takeId,
+        onReload: () => apiState.reload(),
+      });
+    } catch (e) {
+      errorToast(e, "cancel manual recording");
+    }
+  };
 
   // Independent Undo expiry timer — fires even while pacing timer is paused!
   useEffect(() => {
@@ -341,25 +449,75 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
 
   const webhookCurl = `curl -sS -X POST "${data.webhookEndpoint}" \\\n  -H "Authorization: Bearer <PANEL_TOKEN>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"action":"next","source":"webhook"}'`;
 
+  const recElapsedMs =
+    isRecording && data.recording?.startedAt
+      ? Math.max(0, now - Date.parse(data.recording.startedAt))
+      : 0;
+  const recTakeNum = lastManualTake?.takeId
+    ? Number(String(lastManualTake.takeId).replace(/^take-0*/, ""))
+    : null;
+
+  const micControl = html`<select class="ds-input ds-presenter-mic" aria-label="Microphone input" data-presenter-mic disabled=${recLocked} value=${micId} onChange=${(e) => setMicId(e.target.value)}>
+    <option value="default">Default microphone</option>
+    ${mics.map((m) => html`<option key=${m.id} value=${m.id}>${m.label}</option>`)}
+    <option value="none">No mic (video only)</option>
+  </select>`;
+
+  const vuBar = isRecording
+    ? localMicActive
+      ? html`<span class="ds-presenter-vu" title="Live microphone level" data-presenter-vu>
+          <span class="ds-small ds-muted">Mic</span>
+          <span class="ds-presenter-vu-track">
+            <span class="ds-presenter-vu-fill" data-hot=${vuLevel > 85 ? "true" : undefined} style=${`inline-size:${vuLevel}%`}></span>
+          </span>
+        </span>`
+      : ownsLocalRec
+        ? html`<span class="ds-badge" data-tone="neutral" data-presenter-video-only>Video only</span>`
+        : html`<span class="ds-badge" data-tone="info" data-presenter-remote-rec>Mic in another window</span>`
+    : null;
+
+  const recButton = isRecording
+    ? ownsLocalRec
+      ? html`<button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="record-stop" disabled=${recBusy} onClick=${stopManualRecording}>● Stop & save (${fmtClock(recElapsedMs)})</button>`
+      : html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="record-cancel-remote" disabled=${recBusy} title="Abort an orphaned recording from another window without saving" onClick=${cancelOrphanedRecording}>Cancel ${data.recording?.takeId ?? "recording"}…</button>`
+    : html`<button class="ds-btn ds-btn--primary ds-btn--sm" type="button" data-act="record-start" disabled=${recLocked || !data.browserActive} title=${data.browserActive ? "Record clean app screen + microphone into a standard take" : "Launch the app window first"} onClick=${startManualRecording}>${isFinalizing ? "Finalizing…" : isStarting ? "Starting…" : "● Record take"}</button>`;
+
+  const uploadErrorBanner = audioUploadError
+    ? html`<div class="ds-notice" data-tone="err" data-audio-upload-error><span><strong>Audio warning:</strong> ${audioUploadError}</span></div>`
+    : null;
+
+  const savedBanner = lastManualTake
+    ? html`<div class="ds-notice" data-tone=${lastManualTake.uploadError || lastManualTake.transcriptionStatus === "failed" ? "warn" : "ok"} data-manual-take-ready=${lastManualTake.takeId}>
+        <span><strong>${lastManualTake.takeId}</strong> saved (${fmtClock(lastManualTake.durationMs)} · VO v${lastManualTake.voVersion}${lastManualTake.cutMarkers?.length ? ` · ${lastManualTake.cutMarkers.length} cut marker(s)` : ""}${lastManualTake.uploadError ? " · mic upload interrupted" : lastManualTake.transcriptionStatus === "failed" ? " · Whisper failed" : ""})</span>
+        <span class="ds-grow"></span>
+        <a class="ds-btn ds-btn--primary ds-btn--sm" href=${recTakeNum ? `#/recording/v${recTakeNum}` : "#/recording"} target=${popout ? "_blank" : undefined}>Review & build edit →</a>
+      </div>`
+    : null;
+
   // ---------- WIDE STRIP LAYOUT (~15% screen height, >= 800px wide) ----------
   if (layout === "strip") {
     return html`<div class="ds-root ds-presenter-strip" data-presenter-active data-presenter-layout="strip">
       <div class="ds-presenter-col">
-        <div class="ds-row-flex" style="gap:var(--space-2);align-items:baseline">
+        <div class="ds-row-flex" style="gap:var(--space-2);align-items:baseline;flex-wrap:wrap">
           <span class="ds-badge" data-tone="accent">S${data.sceneIdx + 1}/${data.deck.scenes.length} · C${data.cueIdx + 1}/${scene.cues.length}</span>
           <span class="ds-presenter-timer" data-pace=${scenePace} data-presenter-timer>${fmtClock(liveSceneMs)} / ${fmtClock(scene.estimatedMs)}</span>
           <span class="ds-small ds-muted">(${fmtClock(liveTotalMs)})</span>
+          ${recButton}
+          ${vuBar}
+          ${audioUploadError ? html`<span class="ds-badge" data-tone="err" data-audio-upload-error title=${audioUploadError}>Audio error</span>` : null}
+          ${lastManualTake && !isRecording ? html`<a class="ds-badge" data-tone=${lastManualTake.uploadError || lastManualTake.transcriptionStatus === "failed" ? "warn" : "ok"} data-manual-take-ready=${lastManualTake.takeId} href=${recTakeNum ? `#/recording/v${recTakeNum}` : "#/recording"} target=${popout ? "_blank" : undefined}>${lastManualTake.takeId} saved →</a>` : null}
         </div>
         <strong class="ds-small ds-presenter-ellip">${scene.title}</strong>
         <div class="ds-presenter-progress" aria-label="Deck progress"><span style=${`inline-size:${pct}%`}></span></div>
         <div class="ds-row-flex" style="gap:var(--space-1);flex-wrap:wrap">
-          <button class="ds-chip" type="button" data-act="toggle-browser" aria-pressed=${data.browserActive} disabled=${busy} onClick=${toggleBrowser}>${data.browserActive ? "App: ON" : "Launch app"}</button>
+          <button class="ds-chip" type="button" data-act="toggle-browser" aria-pressed=${data.browserActive} disabled=${busy || recLocked} onClick=${toggleBrowser}>${data.browserActive ? "App: ON" : "Launch app"}</button>
           <button class="ds-chip" type="button" data-act="toggle-mode" aria-pressed=${data.mode === "drive"} onClick=${() => sendNav("set_mode", { mode: data.mode === "drive" ? "follow" : "drive" })}>${data.mode === "drive" ? "Drive" : "Follow"}</button>
           ${data.mode === "follow" ? html`<button class="ds-chip" type="button" data-act="toggle-auto" aria-pressed=${data.autoProceed} onClick=${() => sendNav("set_auto_proceed", { autoProceed: !data.autoProceed })}>Auto: ${data.autoProceed ? "ON" : "OFF"}</button>` : null}
           <button class="ds-chip" type="button" data-act="toggle-overlays" aria-pressed=${data.overlays} onClick=${() => sendNav("toggle_overlays")}>Overlays: ${data.overlays ? "ON" : "OFF"}</button>
           ${data.hotkeySupport?.available ? html`<button class="ds-chip" type="button" data-act="toggle-hotkeys" aria-pressed=${data.hotkeysActive} disabled=${busy} onClick=${toggleHotkeys}>Keys: ${data.hotkeysActive ? "ON" : "OFF"}</button>` : null}
+          ${micControl}
           <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="switch-layout" title="Switch to vertical sidebar layout" onClick=${() => setLayoutPref("sidebar")}>Sidebar</button>
-          <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="presenter-stop" disabled=${busy} onClick=${stopSession}>Stop</button>
+          <button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="presenter-stop" disabled=${busy || recLocked} onClick=${stopSession}>End session</button>
         </div>
       </div>
 
@@ -412,7 +570,7 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
             : html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="popout-strip" onClick=${() => popOut("strip")}>Pop out Strip ↗</button>`
         }
         ${!popout && canStripHere ? html`<button class="ds-btn ds-btn--ghost ds-btn--sm" type="button" data-act="popout-strip" onClick=${() => popOut("strip")}>Pop out Strip ↗</button>` : null}
-        <button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="presenter-stop" disabled=${busy} onClick=${stopSession}>Stop & save</button>
+        <button class="ds-btn ds-btn--danger ds-btn--sm" type="button" data-act="presenter-stop" disabled=${busy || recLocked} title=${recLocked ? "Stop the active recording before ending the presenter session" : "End presenter session and save timeline"} onClick=${stopSession}>End session</button>
       </div>
 
       <div class="ds-presenter-progress" aria-label="Deck progress"><span style=${`inline-size:${pct}%`}></span></div>
@@ -421,13 +579,22 @@ export function Presenter({ events, popout = false, layoutHint, query = {} }) {
         <select class="ds-input" aria-label="Jump to scene" data-scene-jump value=${String(data.sceneIdx)} onChange=${(e) => sendNav("goto_scene", { sceneIndex: Number(e.target.value) })}>
           ${data.deck.scenes.map((s) => html`<option key=${s.id} value=${String(s.index)}>${s.index + 1}. ${s.title}</option>`)}
         </select>
-        <button class="ds-chip" type="button" data-act="toggle-browser" aria-pressed=${data.browserActive} disabled=${busy} onClick=${toggleBrowser}>${data.browserActive ? "Close app window" : "Launch app & follow/drive"}</button>
+        <button class="ds-chip" type="button" data-act="toggle-browser" aria-pressed=${data.browserActive} disabled=${busy || recLocked} onClick=${toggleBrowser}>${data.browserActive ? "Close app window" : "Launch app & follow/drive"}</button>
         <button class="ds-chip" type="button" data-act="toggle-mode" aria-pressed=${data.mode === "drive"} onClick=${() => sendNav("set_mode", { mode: data.mode === "drive" ? "follow" : "drive" })}>Mode: ${data.mode === "drive" ? "Drive / Assist" : "Follow"}</button>
         ${data.mode === "follow" ? html`<button class="ds-chip" type="button" data-act="toggle-auto" aria-pressed=${data.autoProceed} onClick=${() => sendNav("set_auto_proceed", { autoProceed: !data.autoProceed })}>Auto-proceed: ${data.autoProceed ? "ON" : "OFF"}</button>` : null}
         <button class="ds-chip" type="button" data-act="toggle-overlays" aria-pressed=${data.overlays} onClick=${() => sendNav("toggle_overlays")}>Live overlays: ${data.overlays ? "ON" : "OFF"}</button>
         <button class="ds-chip" type="button" data-act="toggle-hotkeys" aria-pressed=${data.hotkeysActive} disabled=${busy || !data.hotkeySupport?.available} title=${data.hotkeySupport?.reason ?? "Toggle macOS Carbon global hotkeys"} onClick=${toggleHotkeys}>Global hotkeys: ${data.hotkeysActive ? "ON" : "OFF"}</button>
       </div>
 
+      <div class="ds-row-flex" style="flex-wrap:wrap;gap:var(--space-2);align-items:center">
+        ${recButton}
+        ${micControl}
+        ${vuBar}
+        ${isRecording ? html`<span class="ds-badge" data-tone="warn" data-recording-clean>Clean capture (DOM overlays off)</span>` : null}
+      </div>
+
+      ${uploadErrorBanner}
+      ${savedBanner}
       ${data.browserStatus ? html`<div class="ds-small ds-muted" data-browser-status>Browser: <strong>${data.browserStatus}</strong></div>` : null}
       ${undoVisible ? html`<div class="ds-notice" data-tone="info"><span>Auto-advanced (${data.undoWindow.reason})</span><span class="ds-grow"></span><button class="ds-btn ds-btn--sm" type="button" data-act="presenter-undo" onClick=${() => sendNav("undo")}>Undo</button></div>` : null}
     </div>

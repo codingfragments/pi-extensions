@@ -99,6 +99,7 @@ export const STEPS = {
   "presenter.exported": { class: "quiet" },
   "presenter.hotkeys": { class: "quiet" },
   "presenter.polished": { class: "quiet" },
+  "presenter.recording": { class: "quiet" },
   "presenter.state": { class: "quiet" },
   "project.archived": { class: "quiet" },
   "project.created": { class: "quiet" },

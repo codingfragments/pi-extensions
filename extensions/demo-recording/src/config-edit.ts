@@ -146,6 +146,14 @@ export const CONFIG_DOCS: Record<string, string> = {
     "Maximum QA auto-fix passes allowed inside one Autopilot lease before pausing for you (0 to 5, default 2).",
   "autopilot.maxTtsChars":
     "Default TTS character spend cap for one Autopilot lease (0 to 200000, default 25000). Exceeding it stops Autopilot cleanly.",
+  "presenter.recording.backend":
+    'Capture backend for Live Presenter manual recordings: "auto" (currently uses Playwright CDP screencast; native macOS ScreenCaptureKit lands in PR 2), "cdp", or "screencapturekit" (PR 2).',
+  "presenter.recording.normalizeAudio":
+    "Apply gentle high-pass filtering and EBU R128 loudness normalization (ffmpeg loudnorm) to live microphone recordings (default true).",
+  "presenter.recording.showCursor":
+    "Include the OS cursor when recording a manual Live Presenter run with ScreenCaptureKit (default true).",
+  "presenter.recording.captureAppAudio":
+    "Also capture browser/app audio alongside the microphone when supported by the native macOS capture backend (default false).",
 };
 
 /** Env vars that override keys (highest layer). */

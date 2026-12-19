@@ -41,6 +41,10 @@ export interface Timeline {
     silenceMs: number;
     worstDriftMs: number;
   };
+  /** True when built as a coupled 1:1 A/V edit from a live manual recording (Item 36b). */
+  coupled?: boolean;
+  /** User-confirmed take-time cut ranges excised identically from video and audio. */
+  cuts?: { startMs: number; endMs: number; note?: string }[];
 }
 
 const CARD_PAD_MS = 500;

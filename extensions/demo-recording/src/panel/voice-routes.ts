@@ -184,6 +184,12 @@ export function voiceRoutes(rt: Runtime): { post: Record<string, PostRoute> } {
       "vo-generate": async (body) => {
         const p = requireProject();
         const version = versionOf(body);
+        const existingVo = readVo(p.dir, version);
+        if (existingVo?.validated.script.kind === "recorded") {
+          throw new Error(
+            `voice-over v${version} is a live manual recording — write a new voice-over script version if you want to replace your live voice with TTS`,
+          );
+        }
         const { estimate } = await voiceEstimate(rt, version);
         if (body.confirm !== true)
           return { planned: true, estimate, summary: formatEstimate(estimate) };

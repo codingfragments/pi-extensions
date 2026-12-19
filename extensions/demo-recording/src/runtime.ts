@@ -63,6 +63,7 @@ import { voiceListRoutes } from "./panel/voice-list-routes.ts";
 import { voiceRoutes } from "./panel/voice-routes.ts";
 import { PresenterBrowserManager } from "./presenter/browser.ts";
 import { MacOsHotkeyDaemon } from "./presenter/hotkey-macos.ts";
+import { PresenterRecorderManager } from "./presenter/recorder.ts";
 import { PresenterManager } from "./presenter/session.ts";
 import { resolvePresenterExportDir } from "./presenter/store.ts";
 import { appendProfile, profileEntryFromEvent } from "./profile/store.ts";
@@ -271,10 +272,11 @@ export class Runtime {
   readonly jobs = new Jobs();
   /** What the user has allowed the Director to spend (P1a). */
   readonly grants = new GrantStore();
-  /** Server-owned live presenter companion session, macOS Carbon hotkey daemon & Playwright browser (Item 36). */
+  /** Server-owned live presenter companion session, macOS Carbon hotkey daemon, Playwright browser & manual recorder (Item 36 / 36b). */
   readonly presenter: PresenterManager;
   readonly presenterHotkeys = new MacOsHotkeyDaemon();
   readonly presenterBrowser = new PresenterBrowserManager();
+  readonly presenterRecorder = new PresenterRecorderManager();
   /** What the Director is doing right now, from pi's events (P1a A2). */
   readonly director = new DirectorTracker((type, data, slug = this.activeSlug) =>
     this.bus.publish(type, data, slug),
@@ -291,6 +293,7 @@ export class Runtime {
     this.agent = agent;
     this.presenter = new PresenterManager(this.bus);
     this.presenter.registerCleanup(async () => {
+      await this.presenterRecorder.abort("cancelled").catch(() => {});
       await this.presenterHotkeys.stop().catch(() => {});
       await this.presenterBrowser.close().catch(() => {});
     });
@@ -692,7 +695,8 @@ export class Runtime {
     });
     const brand = brandRoutes(this);
     const stages = stageRoutes({
-      recording: () => !!this.jobs.running("record"),
+      recording: () => !!this.jobs.running("record") || this.presenterRecorder.isBusy(),
+      activeTakeId: () => this.presenterRecorder.activeTakeId(),
       defaultWorkers: () => this.getConfig().recording.workers,
       grant: (kind, project, target) => {
         this.grants.issue(kind, project, target, "panel");
@@ -821,7 +825,10 @@ export class Runtime {
         getState: () => this.snapshot(),
         get: tables.get,
         post: tables.post,
-        postMaxBody: { "feedback-shot": FEEDBACK_SHOT_MAX_BODY },
+        postMaxBody: {
+          "feedback-shot": FEEDBACK_SHOT_MAX_BODY,
+          "presenter-record-audio-chunk": 5 * 1024 * 1024,
+        },
         media: () => {
           const root = this.getConfig().root;
           const p = this.activeProject();

@@ -55,6 +55,8 @@ export interface VoSection {
 
 export interface VoScript {
   take: string;
+  /** Optional `"recorded"` marker for voice-overs transcribed from a live manual recording (Item 36b). */
+  kind?: "recorded";
   sections: VoSection[];
 }
 
@@ -130,6 +132,8 @@ export function parseVo(text: string): VoScript {
   if (!m) throw new Error("voice-over: missing front matter (---\\ntake: take-NNN\\n---)");
   const take = /^take:\s*(take-\d+)\s*$/m.exec(m[1] as string)?.[1];
   if (!take) throw new Error("voice-over: front matter needs `take: take-NNN`");
+  const kindRaw = /^kind:\s*([a-z-]+)\s*$/m.exec(m[1] as string)?.[1];
+  const kind = kindRaw === "recorded" ? ("recorded" as const) : undefined;
   // HTML comments are notes for the writer (e.g. from the template), never spoken —
   // except `<!-- confidence: N — why -->`, the agent's view of its section (D77).
   const rest = text
@@ -180,7 +184,7 @@ export function parseVo(text: string): VoScript {
       ...(confidence ? { confidence } : {}),
     });
   }
-  return { take, sections };
+  return { take, ...(kind ? { kind } : {}), sections };
 }
 
 export function splitSegments(body: string): VoSegment[] {

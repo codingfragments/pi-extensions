@@ -10,6 +10,7 @@ import path from "node:path";
 import { reviewScenes } from "../analysis/review.ts";
 import { readAnalysis } from "../analysis/take.ts";
 import { compareVersions } from "../compare/facts.ts";
+import { readManualTakeCuts } from "../presenter/recorder.ts";
 import { listFixSets } from "../qa/fixes.ts";
 import { answerQuestion, readQuestions } from "../questions.ts";
 import { type FailedTake, readFailedTake, recommendationDraft } from "../recorder/failure.ts";
@@ -60,6 +61,8 @@ export interface StageRouteDeps {
   publish: (type: string, data: Record<string, unknown>, project?: string) => void;
   /** Is a recording job running right now (then the newest unfinished take is the one being recorded, not an interrupted one)? */
   recording?: () => boolean;
+  /** Exact take id currently starting, recording, or finalizing (e.g. Live Presenter manual take). */
+  activeTakeId?: () => string | undefined;
   /** Default parallel recording workers from Config (`recording.workers`, 1..4). */
   defaultWorkers?: () => number;
   /** The user just confirmed a spend in the panel (P1a): allow exactly that. Absent in tests that don't need it. */
@@ -70,7 +73,13 @@ export interface StageRouteDeps {
  * What happened to a take, in one word: `complete`; `recording` while a recording job runs on it; `interrupted` when it never finished and nothing records it any more
  * (pi was closed or the browser hung: its take.json still says "recording" or "captured"); `failed`; `cancelled`.
  */
-const DISCARDABLE_STATUSES = new Set(["recording", "captured", "failed", "cancelled"]);
+const DISCARDABLE_STATUSES = new Set([
+  "recording",
+  "captured",
+  "finalizing",
+  "failed",
+  "cancelled",
+]);
 
 export function runState(
   status: string | undefined,
@@ -428,6 +437,7 @@ export function stageRoutes(deps: StageRouteDeps): {
         };
         const all = listTakes(p.dir);
         const running = deps.recording?.() ?? false;
+        const activeId = deps.activeTakeId?.();
         const newest = all.at(-1)?.id;
         const takes = all
           .filter((t) => sb === undefined || t.storyboardVersion === sb)
@@ -442,7 +452,7 @@ export function stageRoutes(deps: StageRouteDeps): {
               version: n,
               status: t.status,
               // what happened to it, in one word of one vocabulary (R3-16): complete, recording (now), interrupted (it never finished and nothing records it), failed, cancelled
-              state: runState(t.status, running && t.id === newest),
+              state: runState(t.status, t.id === activeId || (running && t.id === newest)),
               storyboardVersion: t.storyboardVersion,
               durationMs: t.durationMs ?? null,
               startedAt: t.startedAt ?? null,
@@ -511,6 +521,37 @@ export function stageRoutes(deps: StageRouteDeps): {
                       }
                     ).parallel ?? null
                   );
+                } catch {
+                  return null;
+                }
+              })(),
+              // Live Presenter manual take details (Item 36b)
+              manual: (() => {
+                try {
+                  const j = JSON.parse(fs.readFileSync(path.join(dir, "take.json"), "utf8")) as {
+                    source?: string;
+                    captureBackend?: string;
+                    hasAudio?: boolean;
+                    manualVoVersion?: number;
+                    wordsTranscribed?: number;
+                    transcriptionStatus?: string;
+                    transcriptionError?: string;
+                  };
+                  if (j.source !== "manual") return null;
+                  const cutInfo = readManualTakeCuts(p.dir, t.id);
+                  const micPath = path.join(dir, "mic.wav");
+                  return {
+                    backend: j.captureBackend ?? "cdp",
+                    hasAudio: Boolean(j.hasAudio),
+                    audio: fs.existsSync(micPath) ? rel(p.dir, micPath) : null,
+                    voVersion: j.manualVoVersion ?? null,
+                    wordsTranscribed: j.wordsTranscribed ?? 0,
+                    transcriptionStatus: j.transcriptionStatus ?? (j.hasAudio ? "ok" : "skipped"),
+                    transcriptionError: j.transcriptionError ?? null,
+                    cutMarkers: cutInfo.cutMarkers,
+                    cuts: cutInfo.cuts,
+                    cutsSaved: cutInfo.saved,
+                  };
                 } catch {
                   return null;
                 }

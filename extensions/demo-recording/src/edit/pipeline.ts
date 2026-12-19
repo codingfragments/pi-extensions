@@ -22,6 +22,7 @@ import { readVo } from "../vo/store.ts";
 import { readApp } from "../workdir/layout.ts";
 import { readState, requireSelected } from "../workdir/state.ts";
 import { writeNextVersion } from "../workdir/versioning.ts";
+import { type CutRange, buildCoupledTimeline } from "./coupled.ts";
 import { type SceneFit, sceneFits } from "./fit.ts";
 import { PieceProgress } from "./progress.ts";
 import { type RenderBrand, type RenderJob, fullJob, renderJob, sceneJob } from "./render.ts";
@@ -397,6 +398,32 @@ export async function renderVariant(o: {
   };
 }
 
+/** Read persisted manual cut ranges (or take.json suggestedCuts) for coupled edit rebuilds. */
+function persistedManualCuts(takeDir: string): { cuts: CutRange[]; silent: boolean } {
+  let silent = false;
+  let suggested: CutRange[] = [];
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(takeDir, "take.json"), "utf8")) as {
+      hasAudio?: boolean;
+      suggestedCuts?: CutRange[];
+    };
+    if (meta.hasAudio === false) silent = true;
+    if (Array.isArray(meta.suggestedCuts)) suggested = meta.suggestedCuts;
+  } catch {
+    // ignore
+  }
+  const cutsFile = path.join(takeDir, "manual-cuts.json");
+  if (fs.existsSync(cutsFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cutsFile, "utf8")) as { cuts?: CutRange[] };
+      if (Array.isArray(parsed.cuts)) return { cuts: parsed.cuts, silent };
+    } catch {
+      // ignore
+    }
+  }
+  return { cuts: suggested, silent };
+}
+
 /** The sync edit itself: accepted VO + its voice + the take analysis → edit/timeline.vN.json. */
 export function buildEdit(o: {
   projectDir: string;
@@ -417,12 +444,23 @@ export function buildEdit(o: {
   if (!analysis) throw new Error(`${vo.validated.script.take} has not been analyzed`);
   if (!fs.existsSync(path.join(takeDir, "raw.mp4")))
     throw new Error(`${vo.validated.script.take}/raw.mp4 is missing`);
-  const timeline = buildTimeline(
-    analysis,
-    manifest,
-    { fps: o.config.fps, size: o.config.output },
-    hintsOf(vo.validated.script),
-  );
+  const isRecorded = vo.validated.script.kind === "recorded" || manifest.engine === "human-mic";
+  const timeline = isRecorded
+    ? (() => {
+        const mc = persistedManualCuts(takeDir);
+        return buildCoupledTimeline(
+          analysis,
+          manifest,
+          { fps: o.config.fps, size: o.config.output },
+          { cuts: mc.cuts, silent: mc.silent || manifest.models.includes("silent") },
+        );
+      })()
+    : buildTimeline(
+        analysis,
+        manifest,
+        { fps: o.config.fps, size: o.config.output },
+        hintsOf(vo.validated.script),
+      );
   const stored = writeNextVersion(
     path.join(o.projectDir, "edit"),
     "timeline.v",
@@ -468,14 +506,27 @@ export function voiceFit(
 ): SceneFit[] | undefined {
   const manifest = readManifest(projectDir, voVersion);
   if (!manifest) return undefined;
-  const analysis = readAnalysis(path.join(projectDir, "takes", manifest.take));
+  const takeDir = path.join(projectDir, "takes", manifest.take);
+  const analysis = readAnalysis(takeDir);
   if (!analysis) return undefined;
-  const timeline = buildTimeline(
-    analysis,
-    manifest,
-    { fps: config.fps, size: config.output },
-    hintsOf(readVo(projectDir, voVersion)?.validated.script ?? { take: "", sections: [] }),
-  );
+  const voScript = readVo(projectDir, voVersion)?.validated.script;
+  const isRecorded = voScript?.kind === "recorded" || manifest.engine === "human-mic";
+  const timeline = isRecorded
+    ? (() => {
+        const mc = persistedManualCuts(takeDir);
+        return buildCoupledTimeline(
+          analysis,
+          manifest,
+          { fps: config.fps, size: config.output },
+          { cuts: mc.cuts, silent: mc.silent || manifest.models.includes("silent") },
+        );
+      })()
+    : buildTimeline(
+        analysis,
+        manifest,
+        { fps: config.fps, size: config.output },
+        hintsOf(voScript ?? { take: "", sections: [] }),
+      );
   const voiceSec = Object.fromEntries(
     Object.values(manifest.sections).map((s) => [s.key, s.durationSec]),
   );

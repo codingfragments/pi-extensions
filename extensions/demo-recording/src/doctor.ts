@@ -24,6 +24,8 @@ import {
   visionRoleModelStatus,
   visionWarning,
 } from "./models.ts";
+import { type SckCapability, probeSckCapability } from "./presenter/capture-macos.ts";
+import { hudSupportInfo } from "./presenter/hud-macos.ts";
 
 export type CheckStatus = "pass" | "warn" | "fail";
 
@@ -51,6 +53,8 @@ export interface DoctorProbes {
   /** The config files in play (default: the global file only), for the environment-override check. */
   files?: LayerFiles;
   home?: string;
+  /** Optional override for macOS ScreenCaptureKit probe (tests). */
+  sckProbe?: () => SckCapability;
 }
 
 const GiB = 1024 ** 3;
@@ -291,6 +295,31 @@ export async function runDoctor(
         "researcher lane model",
         "warn",
         `${laneSpecs.join(" → ")} (can't verify image capability without pi's model registry — run /demo doctor inside pi)`,
+      );
+    }
+  }
+
+  // Optional macOS native ScreenCaptureKit & floating HUD readiness (Item 36b PR 2).
+  if (process.platform === "darwin" || p.sckProbe) {
+    const sck = p.sckProbe ? p.sckProbe() : probeSckCapability();
+    const hud = hudSupportInfo();
+    if (sck.available && sck.screenRecordingGranted) {
+      add(
+        "macOS native capture",
+        "pass",
+        `ScreenCaptureKit ready (macOS ${sck.osVersion ?? "13+"}), floating HUD ${hud.available ? "ready" : "unavailable"}`,
+      );
+    } else if (sck.available && !sck.screenRecordingGranted) {
+      add(
+        "macOS native capture",
+        "warn",
+        `${sck.reason ?? "Screen Recording permission not granted"} (CDP fallback still works; floating HUD ${hud.available ? "ready" : "unavailable"})`,
+      );
+    } else {
+      add(
+        "macOS native capture",
+        "warn",
+        `${sck.reason ?? "ScreenCaptureKit unavailable"} (using CDP screencast fallback)`,
       );
     }
   }

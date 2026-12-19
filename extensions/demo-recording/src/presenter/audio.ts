@@ -45,6 +45,8 @@ export interface FinalizeAudioOptions {
   normalize?: boolean;
   /** Optional path to native app/browser audio WAV to mix under the mic track. */
   appAudioFile?: string;
+  /** Offset of the first native app-audio sample relative to video frame 0 (ms). */
+  appAudioOffsetMs?: number;
 }
 
 export interface FinalizedAudio {
@@ -285,11 +287,15 @@ export class PresenterAudioReceiver {
     }
 
     if (!hasMic && hasApp) {
+      const appFilters = buildMicFilterChain({
+        offsetMs: opts.appAudioOffsetMs ?? 0,
+        normalize: false,
+        maxDurationSec: targetSec,
+      });
       await ffmpeg([
         "-i",
         opts.appAudioFile as string,
-        "-af",
-        `apad=whole_dur=${targetSec.toFixed(3)},atrim=0:${targetSec.toFixed(3)},asetpts=PTS-STARTPTS`,
+        ...(appFilters.length ? ["-af", appFilters.join(",")] : []),
         "-ac",
         "1",
         "-ar",
@@ -304,17 +310,22 @@ export class PresenterAudioReceiver {
         file: outFile,
         hasAudio: true,
         durationSec,
-        offsetMs: 0,
-        rawOffsetMs: 0,
+        offsetMs: effectiveAudioOffsetMs(opts.appAudioOffsetMs ?? 0),
+        rawOffsetMs: Math.round(opts.appAudioOffsetMs ?? 0),
         mixedAppAudio: true,
       };
     }
 
-    // Both mic and app audio present: align/normalize mic, gently duck app audio (-8 dB) and mix.
+    // Both mic and app audio present: align/normalize mic, align & gently duck app audio (-8 dB) and mix.
     const micFilters = buildMicFilterChain({ offsetMs, normalize, maxDurationSec: targetSec });
+    const appFilters = buildMicFilterChain({
+      offsetMs: opts.appAudioOffsetMs ?? 0,
+      normalize: false,
+      maxDurationSec: targetSec,
+    });
     const graph = [
       `[0:a]${micFilters.length ? `${micFilters.join(",")},` : ""}aformat=sample_rates=48000:channel_layouts=mono[mic]`,
-      `[1:a]volume=0.4,apad=whole_dur=${targetSec.toFixed(3)},atrim=0:${targetSec.toFixed(3)},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=mono[app]`,
+      `[1:a]volume=0.4,${appFilters.length ? `${appFilters.join(",")},` : ""}aformat=sample_rates=48000:channel_layouts=mono[app]`,
       "[mic][app]amix=inputs=2:duration=first:normalize=0[out]",
     ].join(";");
     await ffmpeg([

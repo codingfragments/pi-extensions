@@ -19,6 +19,7 @@
  *   into Annotations (incl. PII redactions & `{ word }` anchors), Render, and QA.
  */
 
+import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { CDPSession, Frame, Page } from "playwright";
@@ -41,6 +42,7 @@ import {
   suggestCutRanges,
 } from "../edit/coupled.ts";
 import type { Timeline } from "../edit/timeline.ts";
+import { ffmpeg } from "../media/ffmpeg.ts";
 import { type Box, EventLog, type TakeEvent, readEvents } from "../recorder/events.ts";
 import { LayoutRecorder, captureLayout } from "../recorder/layout.ts";
 import type { SceneSpan } from "../recorder/runner.ts";
@@ -58,6 +60,17 @@ import { writeVo } from "../vo/store.ts";
 import { readState } from "../workdir/state.ts";
 import { createNextNumberedDir, writeFileAtomic, writeNextVersion } from "../workdir/versioning.ts";
 import { type AudioChunkAck, PresenterAudioReceiver, sliceSceneAudio } from "./audio.ts";
+import {
+  MacOsSckSession,
+  type SckCapability,
+  probeSckCapabilityAsync,
+  resolvePresenterBackend,
+} from "./capture-macos.ts";
+import {
+  type WindowMetrics,
+  computeSckOutputSize,
+  computeViewportSourceRect,
+} from "./macos-geometry.ts";
 import type { PresenterCue } from "./model.ts";
 import { clearPresenterOverlay } from "./overlay.ts";
 import type { PresenterSession } from "./session.ts";
@@ -67,15 +80,30 @@ export interface ManualRecordingOptions {
   session: PresenterSession;
   page: Page;
   config: DemoRecConfig;
-  /** Requested backend (`auto` resolves to CDP in PR 1; explicit `screencapturekit` rejected until PR 2). */
+  /** Requested backend (`auto` uses ScreenCaptureKit when headed + permitted on macOS, else CDP). */
   backend?: PresenterCaptureBackend;
   normalizeAudio?: boolean;
   showCursor?: boolean;
   captureAppAudio?: boolean;
+  /** True when the managed presenter browser is a visible headed OS window. */
+  headed?: boolean;
+  /** OS PID of the root Chromium process (used by macOS ScreenCaptureKit). */
+  chromiumPid?: number;
+  /** Current outer window + viewport metrics (or async reader invoked AFTER viewport setup). */
+  windowMetrics?: WindowMetrics;
+  readWindowMetrics?: () => Promise<WindowMetrics | undefined>;
   /** Override capture viewport CSS dimensions (default 1280×720). */
   viewport?: { width: number; height: number; dpr?: number };
-  /** Hook called right before CDP starts to invalidate pending overlays and verify clean DOM. */
+  /** Hook called right before capture starts to invalidate pending overlays and verify clean DOM. */
   prepareCleanCapture?: () => Promise<void>;
+  /** Hook invoked after debounced page scroll so the floating macOS HUD can re-align. */
+  onScroll?: () => void;
+  /** Hook invoked if native capture dies unexpectedly mid-recording so the server can abort cleanly. */
+  onCaptureFailed?: (takeId: string, reason: string) => void;
+  /** Test seam: override ScreenCaptureKit capability probe. */
+  probeSck?: () => SckCapability | Promise<SckCapability>;
+  /** Test seam: override ScreenCaptureKit child spawner. */
+  sckSpawnOverride?: (args: string[]) => ChildProcess;
   /** Test seam: override Whisper word transcription. */
   transcribe?: (wav: string, prompt: string, model: string) => Promise<TimedWord[]>;
 }
@@ -84,6 +112,7 @@ export interface ManualRecordingStatus {
   state: "idle" | "starting" | "recording" | "finalizing";
   takeId?: string;
   backend?: "cdp" | "screencapturekit";
+  fallbackReason?: string;
   startedAt?: string;
   elapsedMs?: number;
   audioBytes?: number;
@@ -433,17 +462,20 @@ interface ActiveManualCapture {
   page: Page;
   config: DemoRecConfig;
   backend: "cdp" | "screencapturekit";
+  fallbackReason?: string;
   takeId: string;
   takeDir: string;
   startedAt: string;
   t0: number;
   viewport: { width: number; height: number; dpr: number };
+  sourceSizeHint?: { w: number; h: number };
   fps: number;
   normalizeAudio: boolean;
   showCursor: boolean;
   captureAppAudio: boolean;
-  cdp: CDPSession;
-  screencast: Screencast;
+  cdp?: CDPSession;
+  screencast?: Screencast;
+  sck?: MacOsSckSession;
   log: EventLog;
   layout: LayoutRecorder;
   audio: PresenterAudioReceiver;
@@ -452,6 +484,7 @@ interface ActiveManualCapture {
   cutMarkers: CutMarkerHint[];
   currentSceneId: string;
   navListener: (frame: Frame) => void;
+  onScroll?: () => void;
   transcribe?: (wav: string, prompt: string, model: string) => Promise<TimedWord[]>;
 }
 
@@ -498,6 +531,7 @@ export class PresenterRecorderManager {
         state: "recording",
         takeId: this.active.takeId,
         backend: this.active.backend,
+        ...(this.active.fallbackReason ? { fallbackReason: this.active.fallbackReason } : {}),
         startedAt: this.active.startedAt,
         elapsedMs: Math.max(0, Date.now() - this.active.t0),
         audioBytes: this.active.audio.bytesReceived,
@@ -539,32 +573,71 @@ export class PresenterRecorderManager {
     }
 
     const requestedBackend = opts.backend ?? config.presenter.recording.backend;
-    if (requestedBackend === "screencapturekit") {
-      throw new Error(
-        'macOS ScreenCaptureKit capture is not enabled in this build yet — use backend "auto" or "cdp"',
-      );
+    const isHeaded = opts.headed === true;
+    // Bypass native ScreenCaptureKit probing entirely for explicit CDP or headless runs (no event-loop cost!).
+    let backend: "cdp" | "screencapturekit" = "cdp";
+    let fallbackReason: string | undefined;
+    if (requestedBackend !== "cdp") {
+      const probe: SckCapability = !isHeaded
+        ? {
+            available: false,
+            screenRecordingGranted: false,
+            reason: "presenter browser is headless",
+          }
+        : opts.probeSck
+          ? await opts.probeSck()
+          : await probeSckCapabilityAsync();
+      const resolved = resolvePresenterBackend(requestedBackend, {
+        headed: isHeaded,
+        ...(opts.chromiumPid !== undefined ? { pid: opts.chromiumPid } : {}),
+        probe,
+      });
+      backend = resolved.backend;
+      fallbackReason = resolved.fallbackReason;
     }
-    const backend: "cdp" | "screencapturekit" = "cdp";
     const normalizeAudio = opts.normalizeAudio ?? config.presenter.recording.normalizeAudio;
     const showCursor = opts.showCursor ?? config.presenter.recording.showCursor;
     const captureAppAudio = opts.captureAppAudio ?? config.presenter.recording.captureAppAudio;
 
     // Enter overlay-suppressed `starting` state BEFORE clearing overlays so no observer/resize
-    // callback can race and repaint an overlay while CDP is initializing!
+    // callback can race and repaint an overlay while capture is initializing!
     this.starting = true;
     let cdp: CDPSession | undefined;
     let screencast: Screencast | undefined;
+    let sck: MacOsSckSession | undefined;
     let takeDir: string | undefined;
     let navListener: ((frame: Frame) => void) | undefined;
     let audio: PresenterAudioReceiver | undefined;
 
     try {
-      // Lock capture viewport for pixel-exact annotation mapping.
-      const existingVp = page.viewportSize();
-      const width = opts.viewport?.width ?? existingVp?.width ?? DEFAULT_MANUAL_VIEWPORT.width;
-      const height = opts.viewport?.height ?? existingVp?.height ?? DEFAULT_MANUAL_VIEWPORT.height;
-      const dpr = opts.viewport?.dpr ?? 1;
-      await page.setViewportSize({ width, height });
+      // For CDP or explicit viewport overrides, lock viewport size cleanly; for headed ScreenCaptureKit
+      // without an explicit override, keep the real OS window viewport (avoiding Playwright `viewport: null`
+      // emulation mismatch where CSS viewport shrinks without resizing the native OS window!).
+      if (opts.viewport || backend === "cdp") {
+        const existingVp = page.viewportSize();
+        const reqW = opts.viewport?.width ?? existingVp?.width ?? DEFAULT_MANUAL_VIEWPORT.width;
+        const reqH = opts.viewport?.height ?? existingVp?.height ?? DEFAULT_MANUAL_VIEWPORT.height;
+        await page.setViewportSize({ width: reqW, height: reqH });
+      }
+
+      // Measure trustworthy window & viewport geometry AFTER viewport setup!
+      const liveMetrics = opts.readWindowMetrics
+        ? await opts.readWindowMetrics()
+        : opts.windowMetrics;
+      const vpNow = page.viewportSize();
+      const width = Math.round(
+        liveMetrics?.innerWidth ??
+          opts.viewport?.width ??
+          vpNow?.width ??
+          DEFAULT_MANUAL_VIEWPORT.width,
+      );
+      const height = Math.round(
+        liveMetrics?.innerHeight ??
+          opts.viewport?.height ??
+          vpNow?.height ??
+          DEFAULT_MANUAL_VIEWPORT.height,
+      );
+      const dpr = opts.viewport?.dpr ?? liveMetrics?.dpr ?? 1;
 
       // Invalidate pending overlay lookups, clear DOM overlay, and verify zero overlay hosts remain.
       if (opts.prepareCleanCapture) {
@@ -591,16 +664,89 @@ export class PresenterRecorderManager {
 
       const startedAt = new Date().toISOString();
       const fps = config.fps;
-      const captureOpts: ScreencastOptions = {
-        quality: config.capture.quality,
-        ...(config.capture.maxWidth ? { maxWidth: config.capture.maxWidth } : {}),
-        ...(config.capture.maxHeight ? { maxHeight: config.capture.maxHeight } : {}),
-        prefix: "m1-",
-      };
+      let t0 = 0;
+      let sourceSizeHint: { w: number; h: number } | undefined;
+      let sckPrematureFailure: string | undefined;
 
-      cdp = await page.context().newCDPSession(page);
-      screencast = new Screencast(cdp, framesDir, captureOpts);
-      const t0 = await screencast.start();
+      if (backend === "screencapturekit") {
+        // Never fabricate window bounds for ScreenCaptureKit — require measured outer/inner geometry!
+        const metricsError = !liveMetrics
+          ? "could not measure Chromium outer window bounds for ScreenCaptureKit crop"
+          : liveMetrics.outerWidth < liveMetrics.innerWidth ||
+              liveMetrics.outerHeight < liveMetrics.innerHeight
+            ? `measured viewport (${liveMetrics.innerWidth}x${liveMetrics.innerHeight}) exceeds outer OS window (${liveMetrics.outerWidth}x${liveMetrics.outerHeight})`
+            : undefined;
+        if (metricsError) {
+          if (requestedBackend === "screencapturekit") {
+            throw new Error(`ScreenCaptureKit capture unavailable: ${metricsError}`);
+          }
+          backend = "cdp";
+          fallbackReason = `${metricsError}; fell back to CDP`;
+        } else {
+          const win = liveMetrics as WindowMetrics;
+          const crop = computeViewportSourceRect(win);
+          const sckSize = computeSckOutputSize(crop, dpr, {
+            ...(config.capture.maxWidth ? { maxWidth: config.capture.maxWidth } : {}),
+            ...(config.capture.maxHeight ? { maxHeight: config.capture.maxHeight } : {}),
+          });
+          const titleHint = await page.title().catch(() => "");
+          const candidate = new MacOsSckSession();
+          try {
+            // Write native VFR output to `raw-vfr.mp4`; normalized to exact CFR `raw.mp4` on stop!
+            const startedSck = await candidate.start({
+              pid: opts.chromiumPid as number,
+              outFile: path.join(takeDir, "raw-vfr.mp4"),
+              fps,
+              crop,
+              windowBounds: {
+                x: win.screenX,
+                y: win.screenY,
+                w: win.outerWidth,
+                h: win.outerHeight,
+              },
+              ...(titleHint ? { titleHint } : {}),
+              width: sckSize.width,
+              height: sckSize.height,
+              showCursor,
+              ...(captureAppAudio ? { appAudioFile: path.join(takeDir, "app-audio.wav") } : {}),
+              onUnexpectedExit: (reason) => {
+                // Latch premature exit even if it happens BEFORE `this.active = rec` is assigned!
+                sckPrematureFailure = reason;
+                if (this.active?.takeId !== takeId) return;
+                void this.abort(`ScreenCaptureKit terminated unexpectedly: ${reason}`).finally(
+                  () => {
+                    opts.onCaptureFailed?.(takeId, reason);
+                  },
+                );
+              },
+              ...(opts.sckSpawnOverride ? { spawnOverride: opts.sckSpawnOverride } : {}),
+            });
+            sck = candidate;
+            t0 = startedSck.t0;
+            sourceSizeHint = { w: startedSck.width, h: startedSck.height };
+          } catch (sckErr) {
+            await candidate.abort().catch(() => {});
+            if (requestedBackend === "screencapturekit") {
+              throw sckErr;
+            }
+            // Under `auto`, fall back cleanly to CDP if window capture failed (e.g. minimized/ambiguous window).
+            backend = "cdp";
+            fallbackReason = `ScreenCaptureKit failed to start (${(sckErr as Error).message}); fell back to CDP`;
+          }
+        }
+      }
+
+      if (backend === "cdp") {
+        const captureOpts: ScreencastOptions = {
+          quality: config.capture.quality,
+          ...(config.capture.maxWidth ? { maxWidth: config.capture.maxWidth } : {}),
+          ...(config.capture.maxHeight ? { maxHeight: config.capture.maxHeight } : {}),
+          prefix: "m1-",
+        };
+        cdp = await page.context().newCDPSession(page);
+        screencast = new Screencast(cdp, framesDir, captureOpts);
+        t0 = await screencast.start();
+      }
 
       const myGen = ++this.gen;
       const log = new EventLog(path.join(takeDir, "events.jsonl"));
@@ -619,6 +765,7 @@ export class PresenterRecorderManager {
         take: takeId,
         source: "manual" as const,
         captureBackend: backend,
+        ...(fallbackReason ? { fallbackReason } : {}),
         presenterSessionId: snap.runId,
         storyboardVersion: snap.deck.storyboardVersion,
         baseUrl: page.url(),
@@ -651,6 +798,12 @@ export class PresenterRecorderManager {
       await page.evaluate(PASSIVE_OBSERVER_SCRIPT).catch(() => {});
       page.on("framenavigated", navListener);
 
+      // Re-check latched premature SCK crash BEFORE committing `this.active` so a helper that died
+      // during binding/init-script installation NEVER publishes an active dead recording!
+      if (sckPrematureFailure) {
+        throw new Error(`ScreenCaptureKit terminated during startup: ${sckPrematureFailure}`);
+      }
+
       const rec: ActiveManualCapture = {
         gen: myGen,
         projectDir,
@@ -658,17 +811,20 @@ export class PresenterRecorderManager {
         page,
         config,
         backend,
+        ...(fallbackReason ? { fallbackReason } : {}),
         takeId,
         takeDir,
         startedAt,
         t0,
         viewport: { width, height, dpr },
+        ...(sourceSizeHint ? { sourceSizeHint } : {}),
         fps,
         normalizeAudio,
         showCursor,
         captureAppAudio,
-        cdp,
-        screencast,
+        ...(cdp ? { cdp } : {}),
+        ...(screencast ? { screencast } : {}),
+        ...(sck ? { sck } : {}),
         log,
         layout,
         audio,
@@ -677,6 +833,7 @@ export class PresenterRecorderManager {
         cutMarkers: [],
         currentSceneId: initialScene.id,
         navListener,
+        ...(opts.onScroll ? { onScroll: opts.onScroll } : {}),
         ...(opts.transcribe ? { transcribe: opts.transcribe } : {}),
       };
       this.active = rec;
@@ -698,6 +855,7 @@ export class PresenterRecorderManager {
           // ignore
         }
       }
+      if (sck) await sck.abort().catch(() => {});
       if (screencast) await screencast.stop(true).catch(() => {});
       if (cdp) await cdp.detach().catch(() => {});
       audio?.cleanupRaw();
@@ -839,8 +997,9 @@ export class PresenterRecorderManager {
       } catch {
         // page may already be closed
       }
-      await rec.screencast.stop(true).catch(() => {});
-      await rec.cdp.detach().catch(() => {});
+      if (rec.sck) await rec.sck.abort().catch(() => {});
+      if (rec.screencast) await rec.screencast.stop(true).catch(() => {});
+      if (rec.cdp) await rec.cdp.detach().catch(() => {});
       rec.audio.cleanupRaw();
       try {
         const metaPath = path.join(rec.takeDir, "take.json");
@@ -899,18 +1058,107 @@ export class PresenterRecorderManager {
       rec.log.log("scene-end", { scene: rec.currentSceneId }, endNow);
       rec.log.log("take-end", {}, endNow);
 
-      opts.onProgress?.("capturing", "stopping screencast");
-      let capture: CaptureResult;
-      try {
-        capture = await rec.screencast.stop(true);
-        captureStopped = true;
-      } finally {
-        await rec.cdp.detach().catch(() => {});
-        cdpDetached = true;
-        this.stopping = false;
+      opts.onProgress?.("capturing", `stopping ${rec.backend} capture`);
+      let captureT0 = rec.t0;
+      let captureEndTs = Date.now();
+      let measuredDurationMs: number | undefined;
+      let encodeMs = 0;
+      let captureStats: Record<string, unknown> = {};
+      let sourceSize: { w: number; h: number } = rec.sourceSizeHint ?? {
+        w: rec.viewport.width,
+        h: rec.viewport.height,
+      };
+      let appAudioFile: string | undefined;
+      let appAudioOffsetMs = 0;
+
+      if (rec.sck) {
+        let sckRes: Awaited<ReturnType<MacOsSckSession["stop"]>>;
+        try {
+          sckRes = await rec.sck.stop();
+          captureStopped = true;
+        } finally {
+          cdpDetached = true;
+          this.stopping = false;
+        }
+        captureEndTs = sckRes.endTs;
+        measuredDurationMs = sckRes.durationMs;
+        appAudioFile = sckRes.appAudioFile;
+        appAudioOffsetMs = sckRes.appAudioOffsetMs;
+        const sckDurMs = Math.max(200, measuredDurationMs);
+        // Normalize sparse VFR ScreenCaptureKit footage to exact CFR `raw.mp4` so downstream
+        // piecewise trimming (`src/edit/render.ts`) always has dense frames across static stretches!
+        opts.onProgress?.("encoding", `normalizing ${rec.takeId}/raw.mp4 to ${rec.fps} fps CFR`);
+        const rawVideo = path.join(rec.takeDir, "raw.mp4");
+        const cfrStart = Date.now();
+        await ffmpeg(
+          [
+            "-i",
+            sckRes.rawVideo,
+            "-vf",
+            `fps=${rec.fps},tpad=stop_mode=clone:stop_duration=0.5`,
+            "-t",
+            (sckDurMs / 1000).toFixed(3),
+            "-fps_mode",
+            "cfr",
+            "-r",
+            String(rec.fps),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-an",
+            rawVideo,
+          ],
+          opts.signal ? { signal: opts.signal } : {},
+        );
+        encodeMs = Date.now() - cfrStart;
+        fs.rmSync(sckRes.rawVideo, { force: true });
+        captureStats = {
+          frames: sckRes.frames,
+          durationMs: sckDurMs,
+          avgFps: +(sckRes.frames / (sckDurMs / 1000)).toFixed(1),
+          width: sourceSize.w,
+          height: sourceSize.h,
+        };
+      } else {
+        let capture: CaptureResult;
+        try {
+          capture = await (rec.screencast as Screencast).stop(true);
+          captureStopped = true;
+        } finally {
+          if (rec.cdp) await rec.cdp.detach().catch(() => {});
+          cdpDetached = true;
+          this.stopping = false;
+        }
+        captureT0 = capture.t0;
+        captureEndTs = capture.endTs;
+        fs.writeFileSync(
+          path.join(rec.takeDir, "frames.jsonl"),
+          `${capture.frames.map((f) => JSON.stringify(f)).join("\n")}\n`,
+        );
+        // Encode CFR master raw.mp4
+        opts.onProgress?.("encoding", `encoding ${rec.takeId}/raw.mp4`);
+        const rawVideo = path.join(rec.takeDir, "raw.mp4");
+        encodeMs = await encodeMaster(rec.takeDir, capture, rawVideo, {
+          fps: rec.fps,
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+        if (!rec.config.recording.keepFrames) {
+          fs.rmSync(path.join(rec.takeDir, "frames"), { recursive: true, force: true });
+        }
+        captureStats = capture.stats as unknown as Record<string, unknown>;
+        if (capture.stats.width && capture.stats.height) {
+          sourceSize = { w: capture.stats.width, h: capture.stats.height };
+        }
       }
 
-      const durationMs = Math.max(200, capture.endTs - capture.t0);
+      const durationMs = Math.max(200, measuredDurationMs ?? captureEndTs - captureT0);
       const lastVisit = rec.visits.at(-1);
       if (lastVisit && lastVisit.end === undefined) lastVisit.end = durationMs;
       const scenes = canonicalizeSceneSpans(rec.visits, durationMs);
@@ -921,38 +1169,20 @@ export class PresenterRecorderManager {
       writeFileAtomic(eventsPath, `${canonicalEvents.map((e) => JSON.stringify(e)).join("\n")}\n`);
 
       fs.writeFileSync(
-        path.join(rec.takeDir, "frames.jsonl"),
-        `${capture.frames.map((f) => JSON.stringify(f)).join("\n")}\n`,
-      );
-      fs.writeFileSync(
         path.join(rec.takeDir, "scenes.json"),
         `${JSON.stringify(scenes, null, 2)}\n`,
       );
 
-      // Encode CFR master raw.mp4
-      opts.onProgress?.("encoding", `encoding ${rec.takeId}/raw.mp4`);
-      const rawVideo = path.join(rec.takeDir, "raw.mp4");
-      const encodeMs = await encodeMaster(rec.takeDir, capture, rawVideo, {
-        fps: rec.fps,
-        ...(opts.signal ? { signal: opts.signal } : {}),
-      });
-      if (!rec.config.recording.keepFrames) {
-        fs.rmSync(path.join(rec.takeDir, "frames"), { recursive: true, force: true });
-      }
-
-      // Finalize mic audio -> mic.wav
+      // Finalize mic audio -> mic.wav (mixing optional native app audio aligned by first-frame PTS offset)
       opts.onProgress?.("audio", "finalizing microphone track");
       const finalizedAudio = await rec.audio.finalize({
-        takeT0: capture.t0,
+        takeT0: captureT0,
         durationMs,
         normalize: rec.normalizeAudio,
+        ...(appAudioFile ? { appAudioFile, appAudioOffsetMs } : {}),
       });
 
       const suggestedCuts = suggestCutRanges(rec.cutMarkers, durationMs);
-      const sourceSize =
-        capture.stats.width && capture.stats.height
-          ? { w: capture.stats.width, h: capture.stats.height }
-          : { w: rec.viewport.width, h: rec.viewport.height };
 
       // Keep public status as `"finalizing"` (NOT `"ok"`) until analysis, slicing, Whisper,
       // VO script, and manifest are ALL committed — prevents premature approval or orphaned `"ok"` on crash!
@@ -961,6 +1191,7 @@ export class PresenterRecorderManager {
         take: rec.takeId,
         source: "manual",
         captureBackend: rec.backend,
+        ...(rec.fallbackReason ? { fallbackReason: rec.fallbackReason } : {}),
         presenterSessionId: rec.session.snapshot().runId,
         storyboardVersion: rec.session.deck.storyboardVersion,
         baseUrl: rec.page.isClosed() ? "" : rec.page.url(),
@@ -968,12 +1199,13 @@ export class PresenterRecorderManager {
         sourceSize,
         fps: rec.fps,
         startedAt: rec.startedAt,
-        t0: capture.t0,
+        t0: captureT0,
         durationMs,
         encodeMs,
-        capture: capture.stats,
+        capture: captureStats,
         audioFile: "mic.wav",
         hasAudio: finalizedAudio.hasAudio,
+        mixedAppAudio: finalizedAudio.mixedAppAudio,
         audioOffsetMs: finalizedAudio.offsetMs,
         audioRawOffsetMs: finalizedAudio.rawOffsetMs,
         normalizeAudio: rec.normalizeAudio,
@@ -1108,9 +1340,10 @@ export class PresenterRecorderManager {
       throw err;
     } finally {
       if (!captureStopped) {
-        await rec.screencast.stop(true).catch(() => {});
+        if (rec.sck) await rec.sck.abort().catch(() => {});
+        if (rec.screencast) await rec.screencast.stop(true).catch(() => {});
       }
-      if (!cdpDetached) {
+      if (!cdpDetached && rec.cdp) {
         await rec.cdp.detach().catch(() => {});
       }
       this.stopping = false;
@@ -1169,6 +1402,7 @@ export class PresenterRecorderManager {
         now,
       );
       void this.captureLayoutBestEffort(rec, "settle", ev.t);
+      rec.onScroll?.();
     }
   }
 

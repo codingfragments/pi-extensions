@@ -1,0 +1,99 @@
+# Dogfoodable Storyboard for the Manual Recording Tutorial Video (Item 36b PR 3)
+#
+# How to record this tutorial video using demo-recording itself:
+#   1. Seed or open a sample project in the Control Room (see docs/TUTORIAL-101.md Part A).
+#   2. Load this storyboard (`demo_rec_storyboard write`) pointing at your local Control Room URL
+#      (e.g. http://127.0.0.1:3777/?token=<TOKEN>), or present it directly from Storyboard → Storybook…
+#   3. Open Live Presenter Companion → Launch app → toggle Live overlays: ON → Record take!
+#   4. Review any [CUT] markers in Recording → Build coupled edit & draft → Annotations → Branded Final Render.
+
+version: 1
+title: "Manual Recording: Live Voice, Clean Overlays & Render"
+start_url: "/#/storyboard"
+scenes:
+  - id: 01-intro-presenter
+    title: "Launch Live Presenter from Storyboard"
+    goal: "Show how any existing storyboard opens directly into Live Presenter Companion with Follow/Drive modes and clean recording controls"
+    time: 20s
+    emphasis: "Open Storybook… -> Launch Live Presenter -> Launch app window"
+    steps:
+      - do: click
+        target: { role: button, name: "Storybook…" }
+        mark: storybook-modal
+        emphasis: "Point out that you reuse the exact same storyboard you already reviewed"
+      - do: click
+        target: { role: button, name: "Present live" }
+        mark: presenter-open
+        emphasis: "Show Wide Strip / Sidebar layout, mic picker, and Record take button"
+
+  - id: 02-clean-overlays
+    title: "Live Floating HUD Overlays (Invisible to Capture)"
+    goal: "Demonstrate toggling Live overlays ON and starting a manual recording with native macOS ScreenCaptureKit + capture-excluded floating HUD"
+    time: 25s
+    emphasis: "Highlight that the presenter sees rings & pills while the recorded app DOM stays 100% clean"
+    steps:
+      - do: click
+        target: { role: button, name: "Live overlays: OFF" }
+        mark: overlays-enabled
+        emphasis: "Explain sharingType = .none floating NSWindow on macOS (invisible to both SCK and CDP)"
+      - do: click
+        target: { role: button, name: "● Record take" }
+        mark: recording-started
+        emphasis: "Point to the live VU meter, locked session controls, and Clean/Native capture badge"
+
+  - id: 03-hybrid-follow-drive
+    title: "Mix Follow (Manual) and Drive (Co-Pilot) in One Take"
+    goal: "Show switching seamlessly between manual clicking in Follow mode and automated step execution in Drive mode while narrating live"
+    time: 30s
+    emphasis: "Drive repetitive setup steps automatically, then switch back to Follow to click & explain freely"
+    steps:
+      - do: click
+        target: { role: button, name: "Mode: Follow" }
+        mark: mode-drive
+        emphasis: "Switch to Drive / Assist mode"
+      - do: click
+        target: { role: button, name: "Next" }
+        mark: driven-cue
+        emphasis: "Let the co-pilot execute safe setup steps and pause on the settled screen"
+      - do: click
+        target: { role: button, name: "Mode: Drive / Assist" }
+        mark: mode-follow
+        emphasis: "Take manual control back in Follow mode"
+
+  - id: 04-cut-markers-and-trim
+    title: "Recover From Stumbles with [CUT] Markers & Cut-Trim Review"
+    goal: "Demonstrate dropping a [CUT] marker mid-take, stopping to transcribe via local Whisper, trimming the stumble in Recording, and building the coupled 1:1 edit"
+    time: 35s
+    emphasis: "One stumble never ruins a take — video and voice cut cleanly together at speed 1.0"
+    steps:
+      - do: click
+        target: { role: button, name: "Cut marker" }
+        mark: cut-dropped
+        emphasis: "Drop a timestamped [CUT] marker (or press Ctrl+Opt+M globally)"
+      - do: click
+        target: { role: button, name: "Stop & save" }
+        mark: take-saved
+        emphasis: "Local faster-whisper aligns spoken words into VO vN (kind: recorded)"
+      - do: click
+        target: { role: link, name: "Review & build edit" }
+        mark: cut-trim-open
+        emphasis: "Show synced raw video + mic.wav playback and editable [start, end] cut ranges"
+      - do: click
+        target: { role: button, name: "Build coupled edit & draft" }
+        mark: coupled-edit-built
+        emphasis: "Coupled 1:1 timeline + Draft preview ready in seconds"
+
+  - id: 05-annotations-render-branch
+    title: "Full Annotations, Branded Render & Optional TTS Branch"
+    goal: "Show that manual takes plug straight into Annotations ({word} anchors & PII redactions), Branded Final Render + Interactive HTML, and optional TTS re-voicing on a branch"
+    time: 30s
+    emphasis: "Full post-production polish on your own live voice — plus non-destructive branching if you ever want TTS later"
+    steps:
+      - do: click
+        target: { role: link, name: "Open Annotations" }
+        mark: annotations-tab
+        emphasis: "Point out {text}, {mark}, and spoken {word} anchors plus automatic PII redactions"
+      - do: click
+        target: { role: link, name: "Open Render" }
+        mark: render-tab
+        emphasis: "Final branded MP4, VTT/SRT subtitles, Interactive HTML walkthrough, and automatic QA"

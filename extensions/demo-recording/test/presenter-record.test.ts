@@ -19,6 +19,7 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -68,6 +69,7 @@ async function chromium() {
   }
 }
 const browserType = await chromium();
+const hasFfmpeg = spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0;
 
 const FIXTURE_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -276,7 +278,7 @@ test("cut-trim-core pure helpers format, parse, edit, and merge overlapping cuts
 
 test(
   "Item 36b PR 1 Chromium E2E: manual recording hides DOM overlays, captures video+mic+layout, builds coupled edit + draft, and resolves annotations",
-  { skip: !browserType && "Playwright Chromium not installed" },
+  { skip: (!browserType || !hasFfmpeg) && "needs Playwright Chromium + ffmpeg" },
   async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demo-rec-manual-e2e-"));
     const srv = http.createServer((_req, res) => {
